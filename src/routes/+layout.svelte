@@ -8,10 +8,17 @@
   import TopAppBar from '~/components/TopAppBar.svelte';
   import { pwa_state } from '~/state/main.svelte';
   import '@fontsource/roboto/latin.css';
-  import CookieCacheRefresh from '~/lib/CookieCacheRefresh.svelte';
-  import InitUserState from './InitUserState.svelte';
+  import { page } from '$app/state';
+  import { user_access, user_info } from '~/state/user.svelte';
 
   let { children }: { children: Snippet } = $props();
+
+  $user_info = page.data.user_info;
+  $user_access = page.data.user_access;
+  $effect(() => {
+    $user_info = page.data.user_info;
+    $user_access = page.data.user_access;
+  });
 
   const queryClient = new QueryClient({
     defaultOptions: {
@@ -36,6 +43,3 @@
     {@render children()}
   </QueryClientProvider>
 </div>
-
-<InitUserState />
-<CookieCacheRefresh />

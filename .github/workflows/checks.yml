@@ -4,7 +4,7 @@ on:
   - push
 
 env:
-  PUBLIC_BETTER_AUTH_URL: http://localhost:3030
+  PUBLIC_BETTER_AUTH_URL: http://localhost:5199
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -13,12 +13,12 @@ jobs:
       - name: Use Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
 
-      - uses: pnpm/action-setup@v3
+      - uses: pnpm/action-setup@v4
         name: Install pnpm
         with:
-          version: 8
+          version: 12
           run_install: true
 
       - run: pnpm check

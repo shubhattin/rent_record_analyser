@@ -1,4 +1,4 @@
-import { protectedProcedure, t, protectedAdminProcedure } from '~/api/trpc_init';
+import { protectedAdderProcedure, t, protectedAdminProcedure } from '~/api/trpc_init';
 import { db } from '~/db/db';
 import { z } from 'zod';
 import { rent_data, verification_requests } from '~/db/schema';
@@ -6,7 +6,7 @@ import { eq, inArray } from 'drizzle-orm';
 import { RentDataSchemaZod } from '~/db/schema_zod';
 import { delay } from '~/tools/delay';
 
-export const add_data_router = protectedProcedure
+export const add_data_router = protectedAdderProcedure
   .input(
     z.object({
       data: RentDataSchemaZod.omit({ id: true, user_id: true, created_at: true, updated_at: true })
@@ -22,7 +22,7 @@ export const add_data_router = protectedProcedure
       input: {
         data: { month, amount, date, rent_type }
       },
-      ctx: { user }
+      ctx: { user, access }
     }) => {
       await delay(500);
 
@@ -39,7 +39,7 @@ export const add_data_router = protectedProcedure
 
       const id = returned_data[0].id;
 
-      if (rent_type !== 'electricity' && user.role !== 'admin')
+      if (rent_type !== 'electricity' && access !== 'admin')
         await db.insert(verification_requests).values({
           id: id
         });
@@ -67,7 +67,7 @@ export const edit_data_router = protectedAdminProcedure
       status: z.union([z.literal('success'), z.literal('failed')])
     })
   )
-  .mutation(async ({ input, ctx: { user } }) => {
+  .mutation(async ({ input }) => {
     await delay(500);
     const { to_change, to_delete, to_verify } = input;
     const operations: Promise<any>[] = [];

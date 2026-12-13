@@ -1,14 +1,12 @@
 import { dbClient_ext as db, queryClient } from './client';
 import { readFile } from 'fs/promises';
 import { dbMode, take_input } from '~/tools/kry_server';
-import { rent_data, others, verification_requests, user, account, verification } from '~/db/schema';
+import { rent_data, others, verification_requests, user_permissions } from '~/db/schema';
 import {
   RentDataSchemaZod,
   OthersSchemaZod,
-  UserSchemaZod,
-  AccountSchemaZod,
-  VerificationSchemaZod,
-  VerficationRequestsSchemaZod
+  VerficationRequestsSchemaZod,
+  UserPermissionsSchemaZod
 } from '~/db/schema_zod';
 import { z } from 'zod';
 import { sql } from 'drizzle-orm';
@@ -32,53 +30,22 @@ const main = async () => {
 
   const data = z
     .object({
-      user: UserSchemaZod.array(),
-      account: AccountSchemaZod.array(),
-      verification: VerificationSchemaZod.array(),
       rent_data: RentDataSchemaZod.array(),
       others: OthersSchemaZod.array(),
-      verification_requests: VerficationRequestsSchemaZod.array()
+      verification_requests: VerficationRequestsSchemaZod.array(),
+      user_permissions: UserPermissionsSchemaZod.array().default([])
     })
     .parse(JSON.parse((await readFile(`./out/${in_file_name}`)).toString()));
 
   // deleting all the tables initially
   try {
-    await db.delete(user);
-    await db.delete(account);
-    await db.delete(verification);
+    await db.delete(user_permissions);
     await db.delete(rent_data);
     await db.delete(others);
     await db.delete(verification_requests);
     console.log(chalk.green('✓ Deleted All Tables Successfully'));
   } catch (e) {
     console.log(chalk.red('✗ Error while deleting tables:'), chalk.yellow(e));
-  }
-
-  // inserting user
-  try {
-    await db.insert(user).values(data.user);
-    console.log(chalk.green('✓ Successfully added values into table'), chalk.blue('`user`'));
-  } catch (e) {
-    console.log(chalk.red('✗ Error while inserting user:'), chalk.yellow(e));
-  }
-
-  // inserting account
-  try {
-    await db.insert(account).values(data.account);
-    console.log(chalk.green('✓ Successfully added values into table'), chalk.blue('`account`'));
-  } catch (e) {
-    console.log(chalk.red('✗ Error while inserting account:'), chalk.yellow(e));
-  }
-
-  // inserting verification
-  try {
-    await db.insert(verification).values(data.verification);
-    console.log(
-      chalk.green('✓ Successfully added values into table'),
-      chalk.blue('`verification`')
-    );
-  } catch (e) {
-    console.log(chalk.red('✗ Error while inserting verification:'), chalk.yellow(e));
   }
 
   // inserting rent_data
@@ -98,6 +65,18 @@ const main = async () => {
     );
   } catch (e) {
     console.log(chalk.red('✗ Error while inserting verification_requests:'), chalk.yellow(e));
+  }
+
+  // inserting user_permissions
+  try {
+    if (data.user_permissions.length)
+      await db.insert(user_permissions).values(data.user_permissions);
+    console.log(
+      chalk.green('✓ Successfully added values into table'),
+      chalk.blue('`user_permissions`')
+    );
+  } catch (e) {
+    console.log(chalk.red('✗ Error while inserting user_permissions:'), chalk.yellow(e));
   }
 
   // inserting others

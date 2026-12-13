@@ -12,9 +12,11 @@ import {
   check
 } from 'drizzle-orm/pg-core';
 import { relations, sql } from 'drizzle-orm';
-import { user } from './auth-schema';
 
-export * from './auth-schema';
+/*
+ * Users live in the shared auth server's database (PUBLIC_BETTER_AUTH_URL), so the
+ * `user_id` columns below hold its user ids but cannot carry a cross-database FK.
+ */
 
 export const rentTypeEnum = pgEnum('rent_type', ['rent', 'electricity']);
 
@@ -29,9 +31,7 @@ export const rent_data = pgTable(
       .notNull()
       .$onUpdate(() => new Date()),
     date: date({ mode: 'string' }).notNull(),
-    user_id: text()
-      .notNull()
-      .references(() => user.id, { onDelete: 'set null' }),
+    user_id: text().notNull(), // auth server user id
     rent_type: rentTypeEnum().default('rent').notNull()
   },
   ({ date, month }) => [
@@ -52,16 +52,22 @@ export const verification_requests = pgTable('verification_requests', {
     .references(() => rent_data.id, { onDelete: 'cascade' })
 });
 
+/**
+ * Access for non-admin users. Auth-server admins (`role: 'admin'`) have full access and
+ * are the only ones who can approve records, so they need no row here.
+ * - `adder`: view + add records (additions need admin approval)
+ * - `viewer`: view only
+ */
+export const user_permissions = pgTable('user_permissions', {
+  user_id: text().primaryKey(), // auth server user id
+  role: text().$type<'adder' | 'viewer'>().notNull(),
+  created_at: timestamp({ withTimezone: true }).notNull().defaultNow()
+});
+
 /* The relations defined below are only for the `query` API of drizzle */
 
 export const dataRelation = relations(rent_data, ({ one }) => ({
-  user: one(user, { fields: [rent_data.user_id], references: [user.id] }),
   verification_request: one(verification_requests)
-}));
-
-export const userRelation = relations(user, ({ many }) => ({
-  rent_data: many(rent_data)
-  // here relation was auto-inferred as rent_data.user_id -> users.id
 }));
 
 export const verificationRelation = relations(verification_requests, ({ one }) => ({

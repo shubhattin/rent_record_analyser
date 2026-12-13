@@ -7,6 +7,7 @@
   import { AiOutlineUser } from 'svelte-icons-pack/ai';
   import { createMutation } from '@tanstack/svelte-query';
   import { authClient } from '$lib/auth-client';
+  import { goto } from '$app/navigation';
 
   let user_info_popover_status = $state(false);
   let logout_modal_status = $state(false);
@@ -15,7 +16,9 @@
     mutationFn: async () => {
       await authClient.signOut();
     },
-    onSuccess() {}
+    async onSuccess() {
+      await goto('/login', { invalidateAll: true });
+    }
   });
 
   const log_out_func = async () => {

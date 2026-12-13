@@ -5,7 +5,7 @@
   import { slide } from 'svelte/transition';
   import { FiEdit3 } from 'svelte-icons-pack/fi';
   import Icon from '~/tools/Icon.svelte';
-  import { user_info } from '~/state/user.svelte';
+  import { user_access } from '~/state/user.svelte';
   import { createMutation } from '@tanstack/svelte-query';
   import { client } from '~/api/client';
   import { deepCopy } from '~/tools/kry';
@@ -78,7 +78,7 @@
     </div>
   {/if}
 </div>
-{#if !editable && $user_info && $user_info.role === 'admin'}
+{#if !editable && $user_access === 'admin'}
   <button
     transition:slide
     class="fixed right-2 bottom-2 cursor-default text-3xl"

@@ -8,7 +8,7 @@
   import { TiFlashOutline } from 'svelte-icons-pack/ti';
   import Icon from '~/tools/Icon.svelte';
   import { AiOutlineHome } from 'svelte-icons-pack/ai';
-  import { user_info } from '~/state/user.svelte';
+  import { user_access } from '~/state/user.svelte';
   import { get_date_list } from '~/api/routers/rent_filters';
   import { createMutation } from '@tanstack/svelte-query';
   import { client } from '~/api/client';
@@ -107,7 +107,7 @@
 </svelte:head>
 
 {#snippet rent_table_list(yr: number, mn: number, type: 'rent' | 'electricity')}
-  {#if $user_info}
+  {#if $user_access}
     {@const date_records = get_date_list(rent_data, yr, mn)}
     <table>
       <tbody>
@@ -125,7 +125,8 @@
               </td>
               <td class="space-x-1 px-1 py-0.5 text-start text-sm">
                 {#each rent_records_filtered as record, i}
-                  <span class:underline={!!record.verification_request}
+                  <!-- unverified records are only marked (underlined) on the /list page for now -->
+                  <span
                     >₹ {record.amount}{#if i !== rent_records_filtered.length - 1},{/if}</span
                   >
                 {/each}
