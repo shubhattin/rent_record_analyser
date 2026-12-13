@@ -8,33 +8,33 @@ export const t = initTRPC.context<Context>().create({
 
 export const publicProcedure = t.procedure;
 
+/** Signed in and has some access (admin, adder or viewer). */
 export const protectedProcedure = publicProcedure.use(async function isAuthed({
   next,
-  ctx: { user }
+  ctx: { user, access, cookie }
 }) {
-  if (!user || !user.is_approved) throw new TRPCError({ code: 'UNAUTHORIZED' });
+  if (!user || !access) throw new TRPCError({ code: 'UNAUTHORIZED' });
   return next({
-    ctx: { user }
+    ctx: { user, access, cookie }
   });
 });
 
-export const protectedUnverifiedProcedure = publicProcedure.use(async function isAuthed({
+/** Can add records (admin or adder). */
+export const protectedAdderProcedure = protectedProcedure.use(async function isAdder({
   next,
-  ctx: { user }
+  ctx
 }) {
-  if (!user) throw new TRPCError({ code: 'UNAUTHORIZED' });
-  return next({
-    ctx: { user }
-  });
+  if (ctx.access !== 'admin' && ctx.access !== 'adder')
+    throw new TRPCError({ code: 'FORBIDDEN', message: 'Not allowed to add records' });
+  return next({ ctx });
 });
 
-export const protectedAdminProcedure = protectedProcedure.use(async function isAuthed({
+/** Can edit/approve/delete records (auth-server admins only). */
+export const protectedAdminProcedure = protectedProcedure.use(async function isAdmin({
   next,
-  ctx: { user }
+  ctx
 }) {
-  if (user.role !== 'admin')
+  if (ctx.access !== 'admin')
     throw new TRPCError({ code: 'UNAUTHORIZED', message: 'Not a Admin User' });
-  return next({
-    ctx: { user }
-  });
+  return next({ ctx });
 });

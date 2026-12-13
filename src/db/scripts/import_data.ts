@@ -7,21 +7,16 @@ const main = async () => {
 
   console.log(`Fetching Data from ${dbMode} Database...`);
 
-  const user = await db.query.user.findMany();
-  const account = await db.query.account.findMany();
-  const verification = await db.query.verification.findMany();
-
   const rent_data = await db.query.rent_data.findMany();
   const others = await db.query.others.findMany();
   const verification_requests = await db.query.verification_requests.findMany();
+  const user_permissions = await db.query.user_permissions.findMany();
 
   const json_data = {
-    user,
-    account,
-    verification,
     others,
     rent_data,
-    verification_requests
+    verification_requests,
+    user_permissions
   };
 
   await make_dir('./out');

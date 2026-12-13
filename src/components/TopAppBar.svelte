@@ -12,7 +12,8 @@
   import { FiEdit } from 'svelte-icons-pack/fi';
   import { pwa_state } from '~/state/main.svelte';
   import { OiDownload24 } from 'svelte-icons-pack/oi';
-  import { user_info } from '~/state/user.svelte';
+  import { user_access, user_info } from '~/state/user.svelte';
+  import UserControls from './UserControls.svelte';
 
   let { start, headline, end }: { start?: Snippet; headline?: Snippet; end?: Snippet } = $props();
 
@@ -56,7 +57,7 @@
     {#if end}
       {@render end()}
     {:else}
-      {#if route_id !== '/add'}
+      {#if ($user_access === 'admin' || $user_access === 'adder') && route_id !== '/add'}
         <a class="text-xl" href="/add">
           <Icon
             src={RiSystemAddLargeLine}
@@ -64,11 +65,14 @@
           />
         </a>
       {/if}
-      {#if $user_info && route_id !== '/list'}
+      {#if $user_access && route_id !== '/list'}
         <a class="text-xl" href="/list">
           <Icon src={FiEdit} class="text-2xl hover:text-zinc-400 active:text-blue-600" />
         </a>
       {/if}
+    {/if}
+    {#if $user_info && route_id !== '/login'}
+      <UserControls />
     {/if}
     <Popover
       open={app_bar_popover_status}

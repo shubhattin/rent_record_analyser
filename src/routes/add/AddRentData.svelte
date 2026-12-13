@@ -11,7 +11,7 @@
   import { TrOutlineArrowBigRight } from 'svelte-icons-pack/tr';
   import { OiHome16 } from 'svelte-icons-pack/oi';
   import { TiFlashOutline } from 'svelte-icons-pack/ti';
-  import { user_info } from '~/state/user.svelte';
+  import { user_access } from '~/state/user.svelte';
 
   const todays_date = new Date();
   const current_month = todays_date.getMonth() + 1;
@@ -67,7 +67,7 @@
       add_data_modal_state = true;
     }}
   >
-    {#if $user_info && $user_info.role === 'admin'}
+    {#if $user_access === 'admin'}
       <div class="mt-2 space-x-3">
         <label class="inline-flex items-center space-x-2">
           <input

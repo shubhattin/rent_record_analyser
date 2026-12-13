@@ -1,5 +1,6 @@
 import z from 'zod';
-import { protectedProcedure, publicProcedure, t } from '~/api/trpc_init';
+import { protectedProcedure, t } from '~/api/trpc_init';
+import { getUserNames } from '$lib/auth.server';
 import { rent_data } from '~/db/schema';
 import { desc, count } from 'drizzle-orm';
 import { db } from '~/db/db';
@@ -14,28 +15,26 @@ type GetDataOptions = {
   limit: number;
   lastDate?: string | null;
   listID?: number | null;
+  /** caller's cookie, forwarded to the auth server to resolve "added by" names */
+  cookie: string | null;
 };
 
 export const get_rent_data_page = async ({
   limit,
   lastDate = null,
-  listID = null
+  listID = null,
+  cookie
 }: GetDataOptions) => {
-  const data = await db.query.rent_data.findMany({
+  const rows = await db.query.rent_data.findMany({
     columns: {
       id: true,
       amount: true,
       date: true,
       month: true,
-      rent_type: true
+      rent_type: true,
+      user_id: true
     },
     with: {
-      user: {
-        columns: {
-          id: true,
-          name: true
-        }
-      },
       verification_request: true
     },
     where: (table, { or, and, eq, lt }) => {
@@ -48,6 +47,15 @@ export const get_rent_data_page = async ({
     limit
   });
 
+  const names = await getUserNames(
+    rows.map((row) => row.user_id),
+    cookie
+  );
+  const data = rows.map(({ user_id, ...row }) => ({
+    ...row,
+    user: names.get(user_id) ?? { id: user_id, name: user_id }
+  }));
+
   return {
     data,
     lastID: data.length > 0 ? data[data.length - 1].id : null,
@@ -57,10 +65,13 @@ export const get_rent_data_page = async ({
 
 export type RentDataPageType = Awaited<ReturnType<typeof get_rent_data_page>>;
 
-export const get_rent_data_analysis_page = async (
-  { month_fetched, next_month_limit }: { month_fetched: number; next_month_limit: number },
-  is_user_authed: boolean = false
-) => {
+export const get_rent_data_analysis_page = async ({
+  month_fetched,
+  next_month_limit
+}: {
+  month_fetched: number;
+  next_month_limit: number;
+}) => {
   const group_by_month = await db
     .select({
       month: rent_data.month,
@@ -136,7 +147,7 @@ export const get_rent_data_analysis_page = async (
         (total, item) => total + item.amount * (item.rent_type === 'rent' ? 1 : -1),
         0
       ),
-      rent_data: is_user_authed ? rent_data_ : []
+      rent_data: rent_data_
     },
     month_fetched: month_fetched + next_month_limit,
     all_months_fetched: month_fetched + next_month_limit >= group_by_month.length
@@ -152,20 +163,20 @@ const get_paginated_rent_data_route = protectedProcedure
       limit: z.coerce.number().int()
     })
   )
-  .query(async ({ input: { lastDate, lastID, limit } }) => {
-    const out = await get_rent_data_page({ lastDate, listID: lastID, limit });
+  .query(async ({ input: { lastDate, lastID, limit }, ctx: { cookie } }) => {
+    const out = await get_rent_data_page({ lastDate, listID: lastID, limit, cookie });
     return out;
   });
 
-const get_paginated_rent_data_analysis_route = publicProcedure
+const get_paginated_rent_data_analysis_route = protectedProcedure
   .input(
     z.object({
       month_fetched: z.coerce.number().int(),
       next_month_limit: z.coerce.number().int()
     })
   )
-  .query(async ({ input: { month_fetched, next_month_limit }, ctx: { user } }) => {
-    const out = await get_rent_data_analysis_page({ month_fetched, next_month_limit }, !!user);
+  .query(async ({ input: { month_fetched, next_month_limit } }) => {
+    const out = await get_rent_data_analysis_page({ month_fetched, next_month_limit });
     return out;
   });
 
