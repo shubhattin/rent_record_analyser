@@ -1,5 +1,5 @@
 //! Records tab: every payment in a table, newest first, with a type filter and
-//! "Load more". Admins get a per-row menu: approve (pending rows), edit (dialog
+//! "Load more". Admins get a per-row menu: approve (pending rows; alert dialog), edit (dialog
 //! with a confirmation step; Save only enabled after a change) and delete
 //! (alert dialog).
 //!
@@ -162,6 +162,13 @@ pub async fn records_panel(
   let d_id = signal(cx, || 0i32);
   let d_summary = signal(cx, String::new);
   let d_added_by = signal(cx, String::new);
+
+  // Approve confirmation.
+  let approve_open = signal(cx, || false);
+  let approving = signal(cx, || false);
+  let a_id = signal(cx, || 0i32);
+  let a_summary = signal(cx, String::new);
+  let a_added_by = signal(cx, String::new);
 
   Ok(view! {
     <div class="flex flex-col gap-4">
@@ -361,28 +368,11 @@ pub async fn records_panel(
                                                             close: Some(&menu),
                                                             attrs: attributes! {
                                                                 class="text-emerald-700 dark:text-emerald-400"
-                                                                @click=$(async |_e: Event| {
-                                                                    let result = approve_record(id).await;
-                                                                    if result.is_ok() {
-                                                                        toast.set(
-                                                                            Toast {
-                                                                                seq: toast.get().seq + 1,
-                                                                                kind: "success".to_owned(),
-                                                                                title: "Record approved".to_owned(),
-                                                                                description: result.unwrap(),
-                                                                            },
-                                                                        );
-                                                                        version.increment();
-                                                                    } else {
-                                                                        toast.set(
-                                                                            Toast {
-                                                                                seq: toast.get().seq + 1,
-                                                                                kind: "error".to_owned(),
-                                                                                title: "Could not approve".to_owned(),
-                                                                                description: result.unwrap_err(),
-                                                                            },
-                                                                        );
-                                                                    }
+                                                                @click=$(|_e: Event| {
+                                                                    a_id.set(id);
+                                                                    a_summary.set(summary.clone());
+                                                                    a_added_by.set(added_by_first.clone());
+                                                                    approve_open.set(true);
                                                                 })
                                                             },
                                                             icon(data: iconify_icon!("lucide:badge-check"))
@@ -605,6 +595,110 @@ pub async fn records_panel(
                         "Confirm"
                     )
                 </div>
+            )
+        )
+    )
+
+    // ---------------- Approve ----------------
+    alert_dialog(
+        open: $(approve_open.get()),
+        attrs: attributes! {
+            id="approve-record-dialog"
+            aria-labelledby="approve-record-title"
+            aria-describedby="approve-record-description"
+            @keydown=$(|e: Event| if e.key == "Escape" {
+                if !approving.get() {
+                    approve_open.set(false);
+                }
+            })
+        },
+        dialog_content(
+            attrs: attributes! { class="sm:max-w-md" },
+            dialog_header(
+                <div class="flex items-start gap-3">
+                    <span
+                        class="inline-flex size-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/10 text-emerald-700 dark:text-emerald-400"
+                    >
+                        icon(
+                            data: iconify_icon!("lucide:badge-check"),
+                            attrs: attributes! { class="size-4" }
+                        )
+                    </span>
+                    <div class="flex flex-col gap-1.5">
+                        dialog_title(
+                            attrs: attributes! { id="approve-record-title" },
+                            "Approve this payment?"
+                        )
+                        dialog_description(
+                            attrs: attributes! { id="approve-record-description" },
+                            <span class="font-medium text-foreground">
+                                $(a_summary.get())
+                            </span>
+                            ", added by "
+                            <span class="font-medium text-foreground">
+                                $(a_added_by.get())
+                            </span>
+                            "."
+                        )
+                    </div>
+                </div>
+            )
+            dialog_footer(
+                button(
+                    variant: ButtonVariant::Outline,
+                    attrs: attributes! {
+                        type="button"
+                        :disabled=$(approving.get())
+                        @click=$(|_e: Event| approve_open.set(false))
+                    },
+                    "Cancel"
+                )
+                button(
+                    attrs: attributes! {
+                        type="button"
+                        class="gap-2"
+                        :disabled=$(approving.get())
+                        @click=$(async |_e: Event| {
+                            approving.set(true);
+                            let result = approve_record(a_id.get()).await;
+                            approving.set(false);
+                            approve_open.set(false);
+                            if result.is_ok() {
+                                toast.set(
+                                    Toast {
+                                        seq: toast.get().seq + 1,
+                                        kind: "success".to_owned(),
+                                        title: "Record approved".to_owned(),
+                                        description: result.unwrap(),
+                                    },
+                                );
+                                version.increment();
+                            } else {
+                                toast.set(
+                                    Toast {
+                                        seq: toast.get().seq + 1,
+                                        kind: "error".to_owned(),
+                                        title: "Could not approve".to_owned(),
+                                        description: result.unwrap_err(),
+                                    },
+                                );
+                            }
+                        })
+                    },
+                    <span class="contents" :hidden=$(!approving.get())>
+                        icon(
+                            data: iconify_icon!("lucide:loader-circle"),
+                            attrs: attributes! { class="size-4 animate-spin" }
+                        )
+                    </span>
+                    <span class="contents" :hidden=$(approving.get())>
+                        icon(
+                            data: iconify_icon!("lucide:check"),
+                            attrs: attributes! { class="size-4" }
+                        )
+                    </span>
+                    "Approve"
+                )
             )
         )
     )
