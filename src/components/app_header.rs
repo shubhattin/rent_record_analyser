@@ -1,0 +1,201 @@
+//! Sticky top bar: brand, account popover, theme menu.
+//!
+//! Theme changes and sign-out are plain form POSTs (no client code).
+
+use topcoat::{
+  Result,
+  context::Cx,
+  icon::{icon, iconify::iconify_icon},
+  router::{href, request::original_uri},
+  view::{View, attributes, component, element_id, view},
+};
+
+use super::auth_screens::brand_mark;
+use super::badge::{BadgeVariant, badge};
+use super::button::{ButtonSize, ButtonVariant, button, button_variants};
+use super::dropdown_menu::{dropdown_menu, dropdown_menu_content, dropdown_menu_trigger};
+use super::floating::FloatingAlign;
+use super::popover::{popover, popover_content, popover_trigger};
+use super::separator::separator;
+use crate::features::auth::Viewer;
+use crate::features::theme::{Theme, theme};
+
+const MENU_ITEM: &str = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-sm \
+  whitespace-nowrap outline-none hover:bg-foreground/5 focus-visible:bg-foreground/5 \
+  active:bg-foreground/10 disabled:pointer-events-none disabled:opacity-50 \
+  [&_svg]:size-4 [&_svg]:shrink-0";
+
+/// Initials for the avatar (`Shubham Anand` → `SA`).
+fn initials(name: &str) -> String {
+  let letters: String = name
+    .split_whitespace()
+    .filter_map(|w| w.chars().next())
+    .take(2)
+    .collect();
+  if letters.is_empty() {
+    "?".to_owned()
+  } else {
+    letters.to_uppercase()
+  }
+}
+
+/// Light / dark / system switcher (form POST to `/api/theme`).
+#[component]
+pub async fn theme_menu(cx: &Cx) -> Result<impl View> {
+  let current = theme(cx);
+  let uri = original_uri(cx);
+  let return_to = uri
+    .path_and_query()
+    .map_or_else(|| "/".to_owned(), ToString::to_string);
+  let theme_menu = element_id(cx);
+
+  Ok(view! {
+    dropdown_menu(
+        dropdown_menu_trigger(
+            target: &theme_menu,
+            attrs: attributes! {
+                aria-label="Toggle theme"
+                class=(button_variants(ButtonVariant::Ghost, ButtonSize::Icon))
+            },
+            match current {
+                Theme::Dark => {
+                    icon(
+                        data: iconify_icon!("lucide:moon"),
+                        attrs: attributes! { class="size-4" }
+                    )
+                }
+                Theme::Light => {
+                    icon(
+                        data: iconify_icon!("lucide:sun"),
+                        attrs: attributes! { class="size-4" }
+                    )
+                }
+                Theme::System => {
+                    icon(
+                        data: iconify_icon!("lucide:monitor"),
+                        attrs: attributes! { class="size-4" }
+                    )
+                }
+            }
+        )
+        dropdown_menu_content(
+            id: &theme_menu,
+            align: FloatingAlign::End,
+            <form method="post" action=(href!(crate::features::theme::set_theme))>
+                <input type="hidden" name="return_to" value=(&return_to)>
+                for option in [Theme::Light, Theme::Dark, Theme::System] {
+                    <button
+                        type="submit"
+                        name="theme"
+                        value=(option.slug())
+                        class=(MENU_ITEM)
+                        aria-pressed=(if option == current { "true" } else { "false" })
+                    >
+                        match option {
+                            Theme::System => {
+                                icon(data: iconify_icon!("lucide:monitor"))
+                            }
+                            Theme::Light => {
+                                icon(data: iconify_icon!("lucide:sun"))
+                            }
+                            Theme::Dark => {
+                                icon(data: iconify_icon!("lucide:moon"))
+                            }
+                        }
+                        (option.label())
+                        if option == current {
+                            <span class="ml-auto pl-4 text-muted-foreground">
+                                "✓"
+                            </span>
+                        }
+                    </button>
+                }
+            </form>
+        )
+    )
+})
+}
+
+#[component]
+pub async fn app_header(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
+  let account_menu = element_id(cx);
+  let user = &viewer.user;
+  let initials = initials(&user.name);
+
+  Ok(view! {
+    <header
+        class="sticky top-0 z-40 w-full border-b border-border/70 bg-background/80 backdrop-blur supports-[backdrop-filter]:bg-background/60"
+    >
+        <div class="mx-auto flex h-14 max-w-5xl items-center gap-3 px-4">
+            <a href="/" class="flex items-center gap-2.5 font-semibold tracking-tight">
+                brand_mark()
+                <span>"Rent Record"</span>
+            </a>
+
+            <div class="flex-1"></div>
+
+            <nav class="flex items-center gap-1">
+                theme_menu()
+                popover(
+                    popover_trigger(
+                        target: &account_menu,
+                        attrs: attributes! {
+                            aria-label="Account menu"
+                            class="ml-1 inline-flex size-9 cursor-pointer items-center justify-center rounded-full bg-secondary text-xs font-semibold text-secondary-foreground ring-offset-background transition-shadow outline-none hover:ring-2 hover:ring-ring/30 focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                        },
+                        (&initials)
+                    )
+                    popover_content(
+                        id: &account_menu,
+                        align: FloatingAlign::End,
+                        attrs: attributes! { class="w-72 p-0" },
+                        <div class="flex flex-col">
+                            <div class="flex items-center gap-3 p-4">
+                                <span
+                                    class="brand-gradient inline-flex size-10 shrink-0 items-center justify-center rounded-full text-sm font-semibold text-primary-foreground"
+                                >
+                                    (&initials)
+                                </span>
+                                <div class="flex min-w-0 flex-col gap-0.5">
+                                    <p class="truncate leading-tight font-medium">
+                                        (&user.name)
+                                    </p>
+                                    <p class="truncate text-xs text-muted-foreground">
+                                        (&user.email)
+                                    </p>
+                                </div>
+                            </div>
+                            separator()
+                            <div
+                                class="flex items-center justify-between px-4 py-3 text-sm"
+                            >
+                                <span class="text-muted-foreground">"Access"</span>
+                                badge(
+                                    variant: BadgeVariant::Secondary,
+                                    (viewer.access.label())
+                                )
+                            </div>
+                            separator()
+                            <form
+                                method="post"
+                                action=(href!(crate::features::auth::sign_out))
+                                class="p-2"
+                            >
+                                button(
+                                    variant: ButtonVariant::Ghost,
+                                    attrs: attributes! { type="submit" class="w-full justify-start gap-2" },
+                                    icon(
+                                        data: iconify_icon!("lucide:log-out"),
+                                        attrs: attributes! { class="size-4" }
+                                    )
+                                    "Sign out"
+                                )
+                            </form>
+                        </div>
+                    )
+                )
+            </nav>
+        </div>
+    </header>
+})
+}

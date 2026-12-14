@@ -1,24 +1,15 @@
-name: TS & Svelte Check
+name: Checks
 
 on:
   - push
 
-env:
-  PUBLIC_BETTER_AUTH_URL: http://localhost:5199
 jobs:
   check:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Use Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - uses: pnpm/action-setup@v4
-        name: Install pnpm
-        with:
-          version: 12
-          run_install: true
-
-      - run: pnpm check
+      # rust-toolchain.toml pins the toolchain; add clippy on top of it.
+      - run: rustup component add clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
