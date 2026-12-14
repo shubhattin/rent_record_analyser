@@ -1,5 +1,5 @@
-//! The ledger page body (`/`): header, summary tiles, the add button and three
-//! tabs (Monthly, Records, Trends).
+//! The ledger page body (`/`): top bar, three tabs (Monthly, Records, Trends),
+//! a one-line summary footer and, for admins and adders, a floating add button.
 //!
 //! Data flow: every section that shows records is a **shard** (rendered on the
 //! server, re-rendered on its own when the signals it reads change). They all
@@ -21,7 +21,7 @@ use crate::components::toast::{Toast, toaster};
 use crate::features::auth::Viewer;
 use crate::views::add_record::add_record;
 use crate::views::charts::trends_panel;
-use crate::views::overview::{overview_panel, summary_tiles};
+use crate::views::overview::{overview_panel, summary_footer, summary_tiles};
 use crate::views::records_table::records_panel;
 
 /// The tabs: query value, label, icon.
@@ -57,39 +57,15 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
   let toast = signal(cx, Toast::default);
   let can_add = viewer.access.can_add();
   let is_admin = viewer.access.is_admin();
-  let first_name = viewer
-    .user
-    .name
-    .split_whitespace()
-    .next()
-    .unwrap_or("there")
-    .to_owned();
 
   Ok(view! {
     <div class="app-backdrop flex min-h-svh flex-col bg-background text-foreground">
         app_header(viewer: viewer)
         <main
-            class="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 px-4 pt-8 pb-16"
+            class="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 px-4 pt-6 pb-24"
         >
-            <section class="fade-in flex flex-wrap items-end justify-between gap-4">
-                <div class="flex flex-col gap-1">
-                    <p class="text-sm text-muted-foreground">
-                        "Hello, "
-                        (&first_name)
-                    </p>
-                    <h1 class="text-gradient text-3xl font-semibold tracking-tight">
-                        "Rent record"
-                    </h1>
-                </div>
-                if can_add {
-                    add_record(version: &version, toast: &toast, is_admin: is_admin)
-                }
-            </section>
-
-            summary_tiles(version: version.clone())
-
             tabs(
-                attrs: attributes! { class="fade-in gap-5" style="animation-delay: 80ms" },
+                attrs: attributes! { class="fade-in gap-5" },
                 <div class="overflow-x-auto">
                     tabs_list(
                         attrs: attributes! { class="bg-card/70 shadow-xs backdrop-blur" },
@@ -122,11 +98,20 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                 )
                 tabs_content(
                     attrs: attributes! { :hidden=$(tab.get() != "trends") },
-                    trends_panel(version: version.clone())
+                    <div class="flex flex-col gap-5">
+                        summary_tiles(version: version.clone())
+                        trends_panel(version: version.clone())
+                    </div>
                 )
             )
         </main>
+        summary_footer(version: version.clone())
     </div>
+    // Outside every animated wrapper: a transformed ancestor would break its
+    // fixed positioning (see styles.css).
+    if can_add {
+        add_record(version: &version, toast: &toast, is_admin: is_admin)
+    }
     toaster(toast: &toast)
 })
 }

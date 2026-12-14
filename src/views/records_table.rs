@@ -35,6 +35,7 @@ use crate::features::auth::{require_access, require_admin, user_names};
 use crate::features::records::{self, MONTH_NAMES, RecordInput, inr, month_label};
 use crate::state::AppState;
 use crate::views::add_record::{record_fields, record_summary};
+use crate::views::overview::PENDING_MARK;
 
 /// Rows shown at first, and added by each "Load more".
 const PAGE: usize = 25;
@@ -149,6 +150,7 @@ pub async fn records_panel(
   let e_date = signal(cx, String::new);
   let e_month = signal(cx, String::new);
   let e_amount = signal(cx, String::new);
+  let e_added_by = signal(cx, String::new);
   let o_kind = signal(cx, String::new);
   let o_date = signal(cx, String::new);
   let o_month = signal(cx, String::new);
@@ -159,6 +161,7 @@ pub async fn records_panel(
   let deleting = signal(cx, || false);
   let d_id = signal(cx, || 0i32);
   let d_summary = signal(cx, String::new);
+  let d_added_by = signal(cx, String::new);
 
   Ok(view! {
     <div class="flex flex-col gap-4">
@@ -258,9 +261,13 @@ pub async fn records_panel(
                                     .get(&row.user_id)
                                     .cloned()
                                     .unwrap_or_else(|| "Unknown".to_owned());
+                                let added_by_first = added_by
+                                    .split_whitespace()
+                                    .next()
+                                    .unwrap_or("Unknown")
+                                    .to_owned();
                                 let menu = element_id(cx);
                                 table_row(
-                                    attrs: attributes! { class=(if row.pending { "bg-amber-500/5" } else { "" }) },
                                     table_cell(
                                         attrs: attributes! { class="whitespace-nowrap tabular-nums" },
                                         <div class="flex flex-col">
@@ -304,19 +311,6 @@ pub async fn records_panel(
                                                     "Electricity"
                                                 )
                                             }
-                                            if row.pending {
-                                                badge(
-                                                    variant: BadgeVariant::Outline,
-                                                    attrs: attributes! {
-                                                        class="gap-1 border-amber-500/40 text-amber-700 dark:text-amber-300"
-                                                    },
-                                                    icon(
-                                                        data: iconify_icon!("lucide:hourglass"),
-                                                        attrs: attributes! { class="size-3" }
-                                                    )
-                                                    "Pending"
-                                                )
-                                            }
                                         </div>
                                     )
                                     table_cell(
@@ -326,6 +320,10 @@ pub async fn records_panel(
                                         if row.rent_type == RentType::Electricity {
                                             <span class="text-amber-700 dark:text-amber-300">
                                                 "−"
+                                                (inr(row.amount.into()))
+                                            </span>
+                                        } else if row.pending {
+                                            <span class=(PENDING_MARK) title="Awaiting approval">
                                                 (inr(row.amount.into()))
                                             </span>
                                         } else {
@@ -400,6 +398,7 @@ pub async fn records_panel(
                                                                 e_date.set(date_s.clone());
                                                                 e_month.set(month_s.clone());
                                                                 e_amount.set(amount_s.clone());
+                                                                e_added_by.set(added_by.clone());
                                                                 o_kind.set(kind_s.clone());
                                                                 o_date.set(date_s.clone());
                                                                 o_month.set(month_s.clone());
@@ -419,6 +418,7 @@ pub async fn records_panel(
                                                             @click=$(|_e: Event| {
                                                                 d_id.set(id);
                                                                 d_summary.set(summary.clone());
+                                                                d_added_by.set(added_by_first.clone());
                                                                 delete_open.set(true);
                                                             })
                                                         },
@@ -484,12 +484,8 @@ pub async fn records_panel(
                     <span :hidden=$(!edit_confirming.get())>"Save these changes?"</span>
                 )
                 dialog_description(
-                    <span :hidden=$(edit_confirming.get())>
-                        "Change the amount, month, date or type."
-                    </span>
-                    <span :hidden=$(!edit_confirming.get())>
-                        "The record will be updated as shown below."
-                    </span>
+                    "Added by "
+                    <span class="font-medium text-foreground">$(e_added_by.get())</span>
                 )
             )
             <form
@@ -645,11 +641,14 @@ pub async fn records_panel(
                         )
                         dialog_description(
                             attrs: attributes! { id="delete-record-description" },
-                            "This permanently deletes the record of "
                             <span class="font-medium text-foreground">
                                 $(d_summary.get())
                             </span>
-                            ". Monthly totals and charts change with it. This cannot be undone."
+                            ", added by "
+                            <span class="font-medium text-foreground">
+                                $(d_added_by.get())
+                            </span>
+                            ". This cannot be undone."
                         )
                     </div>
                 </div>

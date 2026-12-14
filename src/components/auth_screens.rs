@@ -64,83 +64,17 @@ pub async fn brand_mark(cx: &Cx, #[default] large: bool) -> Result<impl View> {
 })
 }
 
-/// Full-page frame for the auth screens: a warm brand panel beside the form
-/// (stacked on small screens).
+/// Full-page frame for the auth screens: a centered column with the theme menu
+/// in the corner.
 #[component]
 pub async fn auth_shell(cx: &Cx, #[default] child: Child<'_>) -> Result<impl View> {
   Ok(view! {
-    <div
-        class="app-backdrop relative grid min-h-svh bg-background lg:grid-cols-[1.1fr_1fr]"
-    >
-        <aside
-            class="brand-gradient relative hidden overflow-hidden p-10 text-primary-foreground lg:flex lg:flex-col"
-        >
-            <div
-                class="pointer-events-none absolute -top-24 -right-24 size-96 rounded-full bg-white/10 blur-3xl"
-            ></div>
-            <div
-                class="pointer-events-none absolute -bottom-32 -left-16 size-[28rem] rounded-full bg-black/10 blur-3xl"
-            ></div>
-            <div
-                class="relative flex items-center gap-3 text-lg font-semibold tracking-tight"
-            >
-                <span
-                    class="inline-flex size-10 items-center justify-center rounded-xl bg-white/15 ring-1 ring-white/25 backdrop-blur"
-                >
-                    icon(
-                        data: iconify_icon!("lucide:house"),
-                        attrs: attributes! { class="size-5" }
-                    )
-                </span>
-                "Rent Record"
-            </div>
-            <div class="relative mt-auto flex max-w-md flex-col gap-6">
-                <h2 class="text-4xl leading-tight font-semibold tracking-tight">
-                    "Every payment, month by month."
-                </h2>
-                <p class="text-base/relaxed opacity-85">
-                    "Rent and electricity in one ledger: monthly totals, a full record table and trends over time."
-                </p>
-                <ul class="flex flex-col gap-3 text-sm opacity-90">
-                    <li class="flex items-center gap-3">
-                        icon(
-                            data: iconify_icon!("lucide:calendar-range"),
-                            attrs: attributes! { class="size-4" }
-                        )
-                        "Month-wise totals with every payment date"
-                    </li>
-                    <li class="flex items-center gap-3">
-                        icon(
-                            data: iconify_icon!("lucide:zap"),
-                            attrs: attributes! { class="size-4" }
-                        )
-                        "Electricity bills netted against rent"
-                    </li>
-                    <li class="flex items-center gap-3">
-                        icon(
-                            data: iconify_icon!("lucide:chart-column"),
-                            attrs: attributes! { class="size-4" }
-                        )
-                        "Trends across months and years"
-                    </li>
-                </ul>
-            </div>
-        </aside>
-        <main class="relative flex min-h-svh flex-col">
-            <div class="flex items-center justify-between p-4">
-                <div
-                    class="flex items-center gap-2 font-semibold tracking-tight lg:invisible"
-                >
-                    brand_mark()
-                    "Rent Record"
-                </div>
-                theme_menu()
-            </div>
-            <div class="flex flex-1 items-center justify-center px-4 pb-16">
-                <div class="rise w-full max-w-sm">(child)</div>
-            </div>
-        </main>
-    </div>
+    <main class="app-backdrop relative flex min-h-svh flex-col bg-background">
+        <div class="flex justify-end p-4">theme_menu()</div>
+        <div class="flex flex-1 items-center justify-center px-4 pb-20">
+            <div class="rise w-full max-w-sm">(child)</div>
+        </div>
+    </main>
 })
 }
 
@@ -151,11 +85,9 @@ pub async fn sign_in_card(cx: &Cx, error: Option<&str>, email: &str) -> Result<i
 
   Ok(view! {
     <div class="flex flex-col gap-6">
-        <div class="flex flex-col gap-2">
-            <h1 class="text-2xl font-semibold tracking-tight">"Welcome back"</h1>
-            <p class="text-sm text-muted-foreground">
-                "Sign in to see the rent record."
-            </p>
+        <div class="flex flex-col items-center gap-3">
+            brand_mark(large: true)
+            <h1 class="text-xl font-semibold tracking-tight">"Rent Record"</h1>
         </div>
         <a
             href=(href!(crate::features::auth::google))
@@ -242,9 +174,6 @@ pub async fn sign_in_card(cx: &Cx, error: Option<&str>, email: &str) -> Result<i
                 </span>
             )
         </form>
-        <p class="text-center text-xs text-muted-foreground">
-            "Accounts are managed on the shared sign-in server."
-        </p>
     </div>
 })
 }
@@ -265,9 +194,9 @@ pub async fn no_access(cx: &Cx, user: &User) -> Result<impl View> {
         <div class="flex flex-col gap-2">
             <h1 class="text-2xl font-semibold tracking-tight">"No access yet"</h1>
             <p class="text-sm text-muted-foreground">
-                "You're signed in as "
+                "Signed in as "
                 <span class="font-medium text-foreground">(&user.email)</span>
-                ", but this account can't view the rent record. Ask an admin to give it access."
+                " has no access here."
             </p>
         </div>
         <form

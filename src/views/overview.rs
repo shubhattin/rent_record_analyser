@@ -1,9 +1,11 @@
-//! Monthly tab and the summary tiles.
+//! Monthly tab and the summary numbers.
 //!
-//! - [`summary_tiles`]: four headline numbers above the tabs.
 //! - [`overview_panel`]: years → months (accordion) → payments by date, for the
 //!   most recent months; "Show more" grows the window on the server (the shard
 //!   re-renders with the new `months` value, no client-side data handling).
+//!   Pending (unapproved) payments are underlined, for admins only.
+//! - [`summary_tiles`]: headline numbers (Trends tab).
+//! - [`summary_footer`]: the same numbers as one line at the bottom of the page.
 
 use topcoat::{
   Result,
@@ -27,14 +29,58 @@ const MONTH_STEP: usize = 4;
 /// Upper bound for the client-controlled window (50 years).
 const MONTHS_MAX: usize = 600;
 
+/// Dashed amber underline marking a payment that waits for approval.
+pub const PENDING_MARK: &str =
+  "underline decoration-amber-500 decoration-dashed decoration-2 underline-offset-4";
+
 fn load_error(e: impl std::fmt::Display) -> String {
   eprintln!("loading records failed: {e}");
   "Database error, try again.".to_owned()
 }
 
 // ---------------------------------------------------------------------------
-// Summary tiles
+// Summary numbers
 // ---------------------------------------------------------------------------
+
+struct Summary {
+  /// Newest month with records and its net.
+  latest: Option<(String, i64)>,
+  year: String,
+  this_year: i64,
+  /// Average rent over the last (up to) 12 months that have records.
+  avg_rent: i64,
+  /// Records awaiting approval (admins only; 0 otherwise).
+  pending: u64,
+}
+
+async fn summary(cx: &Cx, is_admin: bool) -> std::result::Result<Summary, String> {
+  let db = &context::<AppState>(cx).db;
+  let totals = records::monthly_totals(db).await.map_err(load_error)?;
+  let pending = if is_admin {
+    records::pending_count(db).await.unwrap_or(0)
+  } else {
+    0
+  };
+  let year = today().format("%Y").to_string();
+  let this_year = totals
+    .iter()
+    .filter(|t| t.month.starts_with(&year))
+    .map(records::MonthTotal::net)
+    .sum();
+  let recent: Vec<_> = totals.iter().rev().take(12).collect();
+  let avg_rent = if recent.is_empty() {
+    0
+  } else {
+    recent.iter().map(|t| t.rent).sum::<i64>() / recent.len() as i64
+  };
+  Ok(Summary {
+    latest: totals.last().map(|t| (t.month.clone(), t.net())),
+    year,
+    this_year,
+    avg_rent,
+    pending,
+  })
+}
 
 struct Tile {
   label: &'static str,
@@ -48,90 +94,58 @@ struct Tile {
 pub async fn summary_tiles(cx: &Cx, version: Signal<usize>) -> Result<impl View> {
   let viewer = require_access(cx).await?;
   let _ = version.get();
-  let db = &context::<AppState>(cx).db;
-  let totals = records::monthly_totals(db).await;
-  let pending = if viewer.access.is_admin() {
-    records::pending_count(db).await.unwrap_or(0)
-  } else {
-    0
-  };
-
-  let tiles = match &totals {
-    Ok(totals) => {
-      let year = today().format("%Y").to_string();
-      let this_year: i64 = totals
-        .iter()
-        .filter(|t| t.month.starts_with(&year))
-        .map(records::MonthTotal::net)
-        .sum();
-      let last = totals.last();
-      let recent: Vec<_> = totals.iter().rev().take(12).collect();
-      let avg_rent = if recent.is_empty() {
-        0
-      } else {
-        recent.iter().map(|t| t.rent).sum::<i64>() / recent.len() as i64
-      };
-      let electricity_year: i64 = totals
-        .iter()
-        .filter(|t| t.month.starts_with(&year))
-        .map(|t| t.electricity)
-        .sum();
-      vec![
-        Tile {
-          label: "Latest month",
-          value: last.map_or_else(|| inr(0), |t| inr(t.net())),
-          hint: last.map_or_else(|| "No records yet".to_owned(), |t| month_label(&t.month)),
-          glyph: iconify_icon!("lucide:calendar-check"),
-          tone: "bg-primary/10 text-primary",
-        },
-        Tile {
-          label: "This year",
-          value: inr(this_year),
-          hint: format!("Net for {year}"),
-          glyph: iconify_icon!("lucide:wallet"),
-          tone: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
-        },
-        Tile {
-          label: "Average rent",
-          value: inr(avg_rent),
-          hint: format!("Per month, last {} months", recent.len()),
-          glyph: iconify_icon!("lucide:trending-up"),
-          tone: "bg-sky-500/10 text-sky-700 dark:text-sky-400",
-        },
-        if pending > 0 {
-          Tile {
-            label: "Awaiting approval",
-            value: pending.to_string(),
-            hint: "See the Records tab".to_owned(),
-            glyph: iconify_icon!("lucide:hourglass"),
-            tone: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
-          }
-        } else {
-          Tile {
-            label: "Electricity",
-            value: inr(electricity_year),
-            hint: format!("Bills paid in {year}"),
-            glyph: iconify_icon!("lucide:zap"),
-            tone: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
-          }
-        },
-      ]
+  let loaded = summary(cx, viewer.access.is_admin()).await;
+  let mut tiles = Vec::new();
+  if let Ok(s) = &loaded {
+    tiles.push(Tile {
+      label: "Latest month",
+      value: inr(s.latest.as_ref().map_or(0, |l| l.1)),
+      hint: s
+        .latest
+        .as_ref()
+        .map_or_else(String::new, |l| month_label(&l.0)),
+      glyph: iconify_icon!("lucide:calendar-check"),
+      tone: "bg-primary/10 text-primary",
+    });
+    tiles.push(Tile {
+      label: "This year",
+      value: inr(s.this_year),
+      hint: s.year.clone(),
+      glyph: iconify_icon!("lucide:wallet"),
+      tone: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+    });
+    tiles.push(Tile {
+      label: "Average rent",
+      value: inr(s.avg_rent),
+      hint: "Per month".to_owned(),
+      glyph: iconify_icon!("lucide:trending-up"),
+      tone: "bg-sky-500/10 text-sky-700 dark:text-sky-400",
+    });
+    if s.pending > 0 {
+      tiles.push(Tile {
+        label: "Awaiting approval",
+        value: s.pending.to_string(),
+        hint: "Records tab".to_owned(),
+        glyph: iconify_icon!("lucide:hourglass"),
+        tone: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
+      });
     }
-    Err(_) => Vec::new(),
+  }
+  let error = loaded.err();
+  let grid = if tiles.len() > 3 {
+    "grid grid-cols-2 gap-3 lg:grid-cols-4"
+  } else {
+    "grid grid-cols-2 gap-3 sm:grid-cols-3"
   };
-  let error = totals.err().map(load_error);
 
   Ok(view! {
-    <section
-        class="rise grid grid-cols-2 gap-3 lg:grid-cols-4"
-        style="animation-delay: 40ms"
-    >
+    <section class=(grid)>
         if let Some(error) = &error {
             <p class="col-span-full text-sm text-destructive">(error)</p>
         }
         for tile in tiles {
             <div
-                class="flex flex-col gap-3 rounded-xl border border-border/80 bg-card/80 p-4 shadow-xs backdrop-blur"
+                class="flex flex-col gap-3 rounded-xl border border-border/80 bg-card p-4 shadow-xs"
             >
                 <div class="flex items-center justify-between gap-2">
                     <span class="text-xs font-medium text-muted-foreground">
@@ -162,6 +176,47 @@ pub async fn summary_tiles(cx: &Cx, version: Signal<usize>) -> Result<impl View>
 })
 }
 
+#[shard]
+pub async fn summary_footer(cx: &Cx, version: Signal<usize>) -> Result<impl View> {
+  let viewer = require_access(cx).await?;
+  let _ = version.get();
+  let loaded = summary(cx, viewer.access.is_admin()).await.ok();
+
+  Ok(view! {
+    <footer class="border-t border-border/70">
+        <div
+            class="mx-auto flex max-w-5xl flex-wrap items-center gap-x-5 gap-y-1 px-4 py-4 text-xs text-muted-foreground"
+        >
+            if let Some(s) = &loaded {
+                if let Some((month, net)) = &s.latest {
+                    <span>
+                        (month_label(month))
+                        " "
+                        <span class="font-medium text-foreground tabular-nums">
+                            (inr(*net))
+                        </span>
+                    </span>
+                }
+                <span>
+                    (&s.year)
+                    " "
+                    <span class="font-medium text-foreground tabular-nums">
+                        (inr(s.this_year))
+                    </span>
+                </span>
+                <span>
+                    "Avg rent "
+                    <span class="font-medium text-foreground tabular-nums">
+                        (inr(s.avg_rent))
+                    </span>
+                    "/mo"
+                </span>
+            }
+        </div>
+    </footer>
+})
+}
+
 // ---------------------------------------------------------------------------
 // Monthly tab
 // ---------------------------------------------------------------------------
@@ -176,18 +231,10 @@ fn day_label(day: &DayGroup) -> String {
   )
 }
 
-fn amounts_label(day: &DayGroup) -> String {
-  day
-    .amounts
-    .iter()
-    .map(|a| inr((*a).into()))
-    .collect::<Vec<_>>()
-    .join(" + ")
-}
-
 #[shard]
 pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> {
-  require_access(cx).await?;
+  let viewer = require_access(cx).await?;
+  let mark_pending = viewer.access.is_admin();
   let _ = version.get();
   let months = signal(cx, || MONTH_STEP);
   let shown = months.get().clamp(1, MONTHS_MAX);
@@ -200,7 +247,6 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
   let error = loaded.err().map(load_error);
   let shown_months = shown.min(total_months);
   let remaining = total_months - shown_months;
-  let shown_net: i64 = years.iter().map(|y| y.net).sum();
   let more = MONTH_STEP.min(remaining);
 
   Ok(view! {
@@ -216,9 +262,6 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
             empty(
                 icon_data: iconify_icon!("lucide:inbox"),
                 title: "No records yet",
-                description: Some(
-                    "Payments show up here month by month once they are added.",
-                ),
                 attrs: attributes! { class="rounded-xl border border-dashed bg-card/60" }
             )
         }
@@ -227,28 +270,18 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
             <section
                 class="overflow-hidden rounded-xl border border-border/80 bg-card shadow-xs"
             >
-                <header
-                    class="flex items-center justify-between gap-3 border-b bg-muted/40 px-4 py-3"
-                >
-                    <div class="flex items-center gap-2">
-                        icon(
-                            data: iconify_icon!("lucide:calendar-range"),
-                            attrs: attributes! { class="size-4 text-muted-foreground" }
-                        )
-                        <h2 class="text-base font-semibold tracking-tight">
-                            (year.year)
-                        </h2>
-                    </div>
-                    <div class="flex items-baseline gap-2 text-sm">
-                        <span class="text-muted-foreground">"Net"</span>
-                        <span class="font-semibold tabular-nums">(inr(year.net))</span>
-                    </div>
+                <header class="flex items-center gap-2 border-b bg-muted/40 px-4 py-3">
+                    icon(
+                        data: iconify_icon!("lucide:calendar-range"),
+                        attrs: attributes! { class="size-4 text-muted-foreground" }
+                    )
+                    <h2 class="text-base font-semibold tracking-tight">(year.year)</h2>
                 </header>
                 accordion(
                     attrs: attributes! { class="px-4" },
                     for (mi, month) in year.months.iter().enumerate() {
                         let open = year_open && mi == 0;
-                        let is_latest = open;
+                        let has_electricity = month.electricity_total > 0;
                         accordion_item(
                             attrs: attributes! {
                                 open=(open.then_some(""))
@@ -259,35 +292,26 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                                 <div
                                     class="flex flex-1 flex-wrap items-center justify-between gap-x-4 gap-y-1"
                                 >
-                                    <span class="flex items-center gap-2">
-                                        <span
-                                            class=(if is_latest {
-                                                "font-semibold text-foreground"
-                                            } else {
-                                                "font-medium"
-                                            })
-                                        >
-                                            (month.name)
-                                        </span>
-                                        if is_latest {
-                                            <span
-                                                class="rounded-full bg-primary/10 px-2 py-0.5 text-[11px] font-medium text-primary"
-                                            >
-                                                "Latest"
-                                            </span>
-                                        }
+                                    <span
+                                        class=(if open {
+                                            "font-semibold text-foreground"
+                                        } else {
+                                            "font-medium"
+                                        })
+                                    >
+                                        (month.name)
                                     </span>
                                     <span
                                         class="flex items-center gap-3 text-xs text-muted-foreground"
                                     >
-                                        <span class="hidden items-center gap-1 sm:inline-flex">
-                                            icon(
-                                                data: iconify_icon!("lucide:house"),
-                                                attrs: attributes! { class="size-3.5 text-sky-600 dark:text-sky-400" }
-                                            )
-                                            (inr(month.rent_total))
-                                        </span>
-                                        if month.electricity_total > 0 {
+                                        if has_electricity {
+                                            <span class="hidden items-center gap-1 sm:inline-flex">
+                                                icon(
+                                                    data: iconify_icon!("lucide:house"),
+                                                    attrs: attributes! { class="size-3.5 text-sky-600 dark:text-sky-400" }
+                                                )
+                                                (inr(month.rent_total))
+                                            </span>
                                             <span class="hidden items-center gap-1 sm:inline-flex">
                                                 icon(
                                                     data: iconify_icon!("lucide:zap"),
@@ -305,81 +329,95 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                                 </div>
                             )
                             accordion_content(
-                                <div class="grid gap-3 sm:grid-cols-2">
+                                if has_electricity {
+                                    <div class="grid gap-3 sm:grid-cols-2">
+                                        month_column(
+                                            title: Some("Rent"),
+                                            total: month.rent_total,
+                                            days: &month.rent,
+                                            electricity: false,
+                                            mark_pending: mark_pending
+                                        )
+                                        month_column(
+                                            title: Some("Electricity"),
+                                            total: month.electricity_total,
+                                            days: &month.electricity,
+                                            electricity: true,
+                                            mark_pending: mark_pending
+                                        )
+                                    </div>
+                                } else {
                                     month_column(
-                                        title: "Rent",
+                                        title: None,
                                         total: month.rent_total,
                                         days: &month.rent,
-                                        electricity: false
+                                        electricity: false,
+                                        mark_pending: mark_pending
                                     )
-                                    month_column(
-                                        title: "Electricity",
-                                        total: month.electricity_total,
-                                        days: &month.electricity,
-                                        electricity: true
-                                    )
-                                </div>
+                                }
                             )
                         )
                     }
                 )
+                <div
+                    class="flex items-center justify-between gap-3 border-t bg-muted/30 px-4 py-2.5 text-sm"
+                >
+                    <span class="text-muted-foreground">"Total"</span>
+                    <span class="font-semibold tabular-nums">(inr(year.net))</span>
+                </div>
             </section>
         }
-        if !years.is_empty() {
+        if remaining > 0 {
             <div
-                class="flex flex-col items-center gap-3 rounded-xl border border-dashed bg-card/50 px-4 py-4 sm:flex-row sm:justify-between"
+                class="flex flex-col items-center gap-3 sm:flex-row sm:justify-between"
             >
-                <p class="text-sm text-muted-foreground">
-                    "Showing "
-                    <span class="font-medium text-foreground">(shown_months)</span>
+                <p class="text-xs text-muted-foreground">
+                    (shown_months)
                     " of "
-                    <span class="font-medium text-foreground">(total_months)</span>
-                    " months · net "
-                    <span class="font-medium text-foreground tabular-nums">
-                        (inr(shown_net))
-                    </span>
+                    (total_months)
+                    " months"
                 </p>
-                if remaining > 0 {
-                    <div class="flex items-center gap-2">
-                        button(
-                            variant: ButtonVariant::Outline,
-                            attrs: attributes! {
-                                type="button"
-                                class="gap-2"
-                                @click=$(|_e: Event| months.set(months.get() + MONTH_STEP))
-                            },
-                            icon(
-                                data: iconify_icon!("lucide:chevrons-down"),
-                                attrs: attributes! { class="size-4" }
-                            )
-                            "Show "
-                            (more)
-                            " more"
+                <div class="flex items-center gap-2">
+                    button(
+                        variant: ButtonVariant::Outline,
+                        attrs: attributes! {
+                            type="button"
+                            class="gap-2"
+                            @click=$(|_e: Event| months.set(months.get() + MONTH_STEP))
+                        },
+                        icon(
+                            data: iconify_icon!("lucide:chevrons-down"),
+                            attrs: attributes! { class="size-4" }
                         )
-                        button(
-                            variant: ButtonVariant::Ghost,
-                            attrs: attributes! {
-                                type="button"
-                                @click=$(|_e: Event| months.set(MONTHS_MAX))
-                            },
-                            "Show all"
-                        )
-                    </div>
-                }
+                        "Show "
+                        (more)
+                        " more"
+                    )
+                    button(
+                        variant: ButtonVariant::Ghost,
+                        attrs: attributes! {
+                            type="button"
+                            @click=$(|_e: Event| months.set(MONTHS_MAX))
+                        },
+                        "Show all"
+                    )
+                </div>
             </div>
         }
     </div>
 })
 }
 
-/// One side of an open month: rent or electricity payments by date.
+/// Payments by date for an open month. With a `title` (months that have
+/// electricity bills) it is a labelled card; without, just the list.
 #[topcoat::view::component]
 async fn month_column(
   cx: &Cx,
-  title: &str,
+  title: Option<&str>,
   total: i64,
   days: &[DayGroup],
   electricity: bool,
+  mark_pending: bool,
 ) -> Result<impl View> {
   let (tone, glyph) = if electricity {
     (
@@ -393,37 +431,56 @@ async fn month_column(
     )
   };
   Ok(view! {
-    <div class="flex flex-col gap-2 rounded-lg border bg-background/60 p-3">
-        <div class="flex items-center justify-between gap-2">
-            <span class="flex items-center gap-2 text-sm font-medium text-foreground">
-                <span
-                    class=(topcoat::view::class!(
-                        "inline-flex size-6 items-center justify-center rounded-md",
-                        tone,
-                    ))
-                >
-                    icon(data: glyph, attrs: attributes! { class="size-3.5" })
-                </span>
-                (title)
-            </span>
-            <span class="text-sm font-semibold text-foreground tabular-nums">
-                (inr(total))
-            </span>
-        </div>
-        if days.is_empty() {
-            <p class="text-xs text-muted-foreground">"Nothing this month"</p>
+    <div
+        class=(if title.is_some() {
+            "flex flex-col gap-2 rounded-lg border bg-background/60 p-3"
         } else {
-            <ul class="flex flex-col divide-y divide-border/60">
-                for day in days {
-                    <li class="flex items-center justify-between gap-3 py-1.5 text-sm">
-                        <span class="text-muted-foreground">(day_label(day))</span>
-                        <span class="text-foreground tabular-nums">
-                            (amounts_label(day))
-                        </span>
-                    </li>
-                }
-            </ul>
+            "flex flex-col"
+        })
+    >
+        if let Some(title) = title {
+            <div class="flex items-center justify-between gap-2">
+                <span
+                    class="flex items-center gap-2 text-sm font-medium text-foreground"
+                >
+                    <span
+                        class=(topcoat::view::class!(
+                            "inline-flex size-6 items-center justify-center rounded-md",
+                            tone,
+                        ))
+                    >
+                        icon(data: glyph, attrs: attributes! { class="size-3.5" })
+                    </span>
+                    (title)
+                </span>
+                <span class="text-sm font-semibold text-foreground tabular-nums">
+                    (inr(total))
+                </span>
+            </div>
         }
+        <ul class="flex flex-col divide-y divide-border/60">
+            for day in days {
+                <li class="flex items-center justify-between gap-3 py-1.5 text-sm">
+                    <span class="text-muted-foreground">(day_label(day))</span>
+                    <span
+                        class="flex flex-wrap justify-end gap-x-1.5 text-foreground tabular-nums"
+                    >
+                        for (i, (amount, pending)) in day.amounts.iter().enumerate() {
+                            if i > 0 {
+                                <span class="text-muted-foreground">"+"</span>
+                            }
+                            if *pending && mark_pending {
+                                <span class=(PENDING_MARK) title="Awaiting approval">
+                                    (inr((*amount).into()))
+                                </span>
+                            } else {
+                                <span>(inr((*amount).into()))</span>
+                            }
+                        }
+                    </span>
+                </li>
+            }
+        </ul>
     </div>
 })
 }

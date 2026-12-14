@@ -285,7 +285,8 @@ pub async fn pending_count(db: &DatabaseConnection) -> Result<u64, DbErr> {
 /// Payments of one kind on one day.
 pub struct DayGroup {
   pub date: NaiveDate,
-  pub amounts: Vec<i32>,
+  /// `(amount, pending approval)`, in record order.
+  pub amounts: Vec<(i32, bool)>,
 }
 
 pub struct MonthGroup {
@@ -305,7 +306,7 @@ pub struct YearGroup {
   pub months: Vec<MonthGroup>,
 }
 
-fn push_day(days: &mut Vec<DayGroup>, date: NaiveDate, amount: i32) {
+fn push_day(days: &mut Vec<DayGroup>, date: NaiveDate, amount: (i32, bool)) {
   match days.last_mut() {
     Some(day) if day.date == date => day.amounts.push(amount),
     _ => days.push(DayGroup {
@@ -348,11 +349,15 @@ pub fn group_by_year(records: &[Record]) -> Vec<YearGroup> {
     match record.rent_type {
       RentType::Rent => {
         m.rent_total += i64::from(record.amount);
-        push_day(&mut m.rent, record.date, record.amount);
+        push_day(&mut m.rent, record.date, (record.amount, record.pending));
       }
       RentType::Electricity => {
         m.electricity_total += i64::from(record.amount);
-        push_day(&mut m.electricity, record.date, record.amount);
+        push_day(
+          &mut m.electricity,
+          record.date,
+          (record.amount, record.pending),
+        );
       }
     }
   }
@@ -624,7 +629,7 @@ mod tests {
     assert_eq!(years[0].net, 5200);
     let feb = &years[0].months[0];
     assert_eq!(feb.rent.len(), 1);
-    assert_eq!(feb.rent[0].amounts, vec![5000, 1000]);
+    assert_eq!(feb.rent[0].amounts, vec![(5000, false), (1000, false)]);
     assert_eq!(feb.electricity_total, 800);
     assert_eq!(years[1].months[0].name, "December");
   }

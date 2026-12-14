@@ -1,4 +1,4 @@
-//! "Add payment": a button (admins and adders) that opens a dialog with the
+//! "Add payment": a floating round button (admins and adders) that opens a dialog with the
 //! record form, then a confirmation step. Also the form fields shared with the
 //! edit dialog ([`record_fields`]).
 //!
@@ -15,7 +15,7 @@ use topcoat::{
 
 use crate::components::button::{ButtonVariant, button};
 use crate::components::dialog::{
-  dialog, dialog_content, dialog_description, dialog_footer, dialog_header, dialog_title,
+  dialog, dialog_content, dialog_footer, dialog_header, dialog_title,
 };
 use crate::components::input::input;
 use crate::components::label::label;
@@ -261,7 +261,9 @@ pub async fn add_record(
     button(
         attrs: attributes! {
             type="button"
-            class="brand-gradient h-10 gap-2 rounded-xl border-0 px-4 shadow-md transition-[filter,box-shadow] hover:shadow-lg hover:brightness-110"
+            aria-label="Add payment"
+            title="Add payment"
+            class="brand-gradient fixed right-5 bottom-6 z-30 size-14 rounded-full border-0 p-0 shadow-lg transition-[filter,box-shadow,scale] hover:scale-105 hover:shadow-xl hover:brightness-110 sm:right-8 sm:bottom-8"
             @click=$(|_e: Event| {
                 kind.set("rent".to_owned());
                 date.set(today_s.clone());
@@ -272,8 +274,7 @@ pub async fn add_record(
                 open.set(true);
             })
         },
-        icon(data: iconify_icon!("lucide:plus"), attrs: attributes! { class="size-4" })
-        "Add payment"
+        icon(data: iconify_icon!("lucide:plus"), attrs: attributes! { class="size-6" })
     )
 
     dialog(
@@ -304,25 +305,11 @@ pub async fn add_record(
                             attrs: attributes! { class="size-4" }
                         )
                     </span>
-                    <div class="flex flex-col gap-1">
-                        dialog_title(
-                            attrs: attributes! { id="add-record-title" },
-                            <span :hidden=$(confirming.get())>"Add payment"</span>
-                            <span :hidden=$(!confirming.get())>"Confirm payment"</span>
-                        )
-                        dialog_description(
-                            <span :hidden=$(confirming.get())>
-                                if is_admin {
-                                    "Record a rent payment or an electricity bill."
-                                } else {
-                                    "Record a rent payment. An admin approves it."
-                                }
-                            </span>
-                            <span :hidden=$(!confirming.get())>
-                                "Check the details, then add."
-                            </span>
-                        )
-                    </div>
+                    dialog_title(
+                        attrs: attributes! { id="add-record-title" },
+                        <span :hidden=$(confirming.get())>"Add payment"</span>
+                        <span :hidden=$(!confirming.get())>"Confirm payment"</span>
+                    )
                 </div>
             )
             <form

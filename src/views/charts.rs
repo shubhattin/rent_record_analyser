@@ -122,8 +122,6 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
     .map(|(y, (r, e, n))| (*y, *r, *e, *n))
     .collect();
 
-  let window_rent: i64 = window.iter().map(|t| t.rent).sum();
-  let window_electricity: i64 = window.iter().map(|t| t.electricity).sum();
   let peak = window
     .iter()
     .max_by_key(|t| t.rent)
@@ -131,24 +129,7 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
 
   Ok(view! {
     <div class="flex flex-col gap-5">
-        <div class="flex flex-wrap items-center justify-between gap-3">
-            <p class="text-sm text-muted-foreground">
-                if window.is_empty() {
-                    "No data yet."
-                } else {
-                    "Rent "
-                    <span class="font-medium text-foreground tabular-nums">
-                        (inr(window_rent))
-                    </span>
-                    " · electricity "
-                    <span class="font-medium text-foreground tabular-nums">
-                        (inr(window_electricity))
-                    </span>
-                    " over "
-                    (window.len())
-                    " months"
-                }
-            </p>
+        <div class="flex flex-wrap items-center justify-end gap-3">
             <div
                 class="inline-flex items-center gap-1 rounded-lg border bg-muted/60 p-1"
                 role="group"
@@ -182,7 +163,6 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
             empty(
                 icon_data: iconify_icon!("lucide:chart-column-big"),
                 title: "Nothing to chart yet",
-                description: Some("Charts appear once records are added."),
                 attrs: attributes! { class="rounded-xl border border-dashed bg-card/60" }
             )
         } else {
@@ -203,9 +183,6 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
                             <h3 class="text-sm font-semibold">
                                 "Rent received per month"
                             </h3>
-                            <p class="text-xs text-muted-foreground">
-                                "By the month the payment is for"
-                            </p>
                         </div>
                     </div>
                     if let Some((label, amount)) = &peak {
@@ -241,9 +218,6 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
                             <h3 class="text-sm font-semibold">
                                 "Electricity bills per month"
                             </h3>
-                            <p class="text-xs text-muted-foreground">
-                                "Paid out of the rent"
-                            </p>
                         </div>
                     </div>
                     bar_chart(
@@ -264,12 +238,7 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
                                 attrs: attributes! { class="size-4" }
                             )
                         </span>
-                        <div>
-                            <h3 class="text-sm font-semibold">"Net per year"</h3>
-                            <p class="text-xs text-muted-foreground">
-                                "Rent minus electricity, all years"
-                            </p>
-                        </div>
+                        <div><h3 class="text-sm font-semibold">"Net per year"</h3></div>
                     </div>
                     bar_chart(
                         bars: &year_bars,
