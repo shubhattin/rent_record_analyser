@@ -56,7 +56,7 @@ sibling project `links_tool` uses the same stack and layout.
 
 ## Styling
 
-- `styles.css` is the tweakcn **Caffeine** theme (shadcn tokens). Don't
+- `styles.css` is the tweakcn **Solar Dusk** theme (shadcn tokens). Don't
   overwrite it with `topcoat ui init` / `update --theme`. Dark tokens exist
   twice (`.dark` and the `prefers-color-scheme` block); keep them in sync.
 - Focus styles on the registry components were changed to shadcn's

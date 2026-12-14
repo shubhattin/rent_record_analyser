@@ -104,6 +104,13 @@ async fn root(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
             <title>"Rent Record"</title>
             <link rel="icon" href="/favicon.ico">
             <link rel="manifest" href="/manifest.json">
+            // Solar Dusk theme fonts (styles.css `--font-sans` / `--font-mono`).
+            <link rel="preconnect" href="https://fonts.googleapis.com">
+            <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
+            <link
+                rel="stylesheet"
+                href="https://fonts.googleapis.com/css2?family=Oxanium:wght@400;500;600;700&family=Fira+Code:wght@400;500&display=swap"
+            >
             <link rel="stylesheet" href=(tailwind::stylesheet!())>
             topcoat::runtime::script()
             topcoat::dev::script()

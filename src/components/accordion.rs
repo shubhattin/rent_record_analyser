@@ -100,7 +100,7 @@ pub async fn accordion_trigger(
             data: iconify_icon!("lucide:chevron-down"),
             attrs: attributes! {
                 class="size-4 shrink-0 text-muted-foreground transition-transform \
-                                duration-200 ease-out group-open:rotate-180"
+                                  duration-200 ease-out group-open:rotate-180"
             }
         )
     </summary>
