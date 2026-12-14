@@ -1,5 +1,6 @@
 //! The ledger page body (`/`): top bar, three tabs (Monthly, Records, Trends),
-//! a one-line summary footer and, for admins and adders, a floating add button.
+//! a one-line summary footer and, for admins and adders, an add button beside the
+//! tabs.
 //!
 //! Data flow: every section that shows records is a **shard** (rendered on the
 //! server, re-rendered on its own when the signals it reads change). They all
@@ -62,31 +63,38 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
     <div class="app-backdrop flex min-h-svh flex-col bg-background text-foreground">
         app_header(viewer: viewer)
         <main
-            class="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 px-4 pt-6 pb-24"
+            class="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 px-4 pt-6 pb-12"
         >
             tabs(
                 attrs: attributes! { class="fade-in gap-5" },
-                <div class="overflow-x-auto">
-                    tabs_list(
-                        attrs: attributes! { class="bg-card/70 shadow-xs backdrop-blur" },
-                        for (value, text, glyph) in TABS {
-                            let target = value.to_owned();
-                            let href = format!("?tab={value}");
-                            tabs_trigger(
-                                active: $(tab.get() == value),
-                                attrs: attributes! {
-                                    href=(href)
-                                    class="gap-2 aria-[current=page]:bg-primary aria-[current=page]:text-primary-foreground aria-[current=page]:shadow-sm aria-[current=page]:hover:bg-primary"
-                                    @click=$(|e: Event| {
-                                        e.prevent_default();
-                                        tab.set(target.clone());
-                                    })
-                                },
-                                icon(data: glyph, attrs: attributes! { class="size-4" })
-                                (text)
-                            )
-                        }
-                    )
+                <div class="flex items-center justify-between gap-3">
+                    <div class="overflow-x-auto">
+                        tabs_list(
+                            attrs: attributes! { class="bg-card/70 shadow-xs backdrop-blur" },
+                            for (value, text, glyph) in TABS {
+                                let target = value.to_owned();
+                                let href = format!("?tab={value}");
+                                tabs_trigger(
+                                    active: $(tab.get() == value),
+                                    attrs: attributes! {
+                                        href=(href)
+                                        class="gap-2 aria-[current=page]:bg-primary aria-[current=page]:text-primary-foreground aria-[current=page]:shadow-sm aria-[current=page]:hover:bg-primary"
+                                        @click=$(|e: Event| {
+                                            e.prevent_default();
+                                            tab.set(target.clone());
+                                        })
+                                    },
+                                    icon(data: glyph, attrs: attributes! { class="size-4" })
+                                    (text)
+                                )
+                            }
+                        )
+                    </div>
+                    // The add dialog is inside `fade-in` (opacity only), which keeps its
+                    // fixed overlay working; never a transformed wrapper (styles.css).
+                    if can_add {
+                        add_record(version: &version, toast: &toast, is_admin: is_admin)
+                    }
                 </div>
                 tabs_content(
                     attrs: attributes! { :hidden=$(tab.get() != "monthly") },
@@ -107,11 +115,7 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
         </main>
         summary_footer(version: version.clone())
     </div>
-    // Outside every animated wrapper: a transformed ancestor would break its
-    // fixed positioning (see styles.css).
-    if can_add {
-        add_record(version: &version, toast: &toast, is_admin: is_admin)
-    }
+
     toaster(toast: &toast)
 })
 }

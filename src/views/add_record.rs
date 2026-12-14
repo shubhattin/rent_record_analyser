@@ -1,4 +1,4 @@
-//! "Add payment": a floating round button (admins and adders) that opens a dialog with the
+//! "Add payment": an icon button beside the tabs (admins and adders) that opens a dialog with the
 //! record form, then a confirmation step. Also the form fields shared with the
 //! edit dialog ([`record_fields`]).
 //!
@@ -263,7 +263,7 @@ pub async fn add_record(
             type="button"
             aria-label="Add payment"
             title="Add payment"
-            class="brand-gradient fixed right-5 bottom-6 z-30 size-14 rounded-full border-0 p-0 shadow-lg transition-[filter,box-shadow,scale] hover:scale-105 hover:shadow-xl hover:brightness-110 sm:right-8 sm:bottom-8"
+            class="brand-gradient size-10 shrink-0 rounded-xl border-0 p-0 shadow-md transition-[filter,box-shadow] hover:shadow-lg hover:brightness-110"
             @click=$(|_e: Event| {
                 kind.set("rent".to_owned());
                 date.set(today_s.clone());
@@ -274,7 +274,7 @@ pub async fn add_record(
                 open.set(true);
             })
         },
-        icon(data: iconify_icon!("lucide:plus"), attrs: attributes! { class="size-6" })
+        icon(data: iconify_icon!("lucide:plus"), attrs: attributes! { class="size-5" })
     )
 
     dialog(
