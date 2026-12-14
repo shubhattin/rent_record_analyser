@@ -1,0 +1,5 @@
+# Vercel builds from source (build.sh); never upload local build output or secrets.
+target
+dist
+.env*
+!.env.example

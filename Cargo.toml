@@ -18,7 +18,18 @@ sea-orm = { version = "2.0", default-features = false, features = [
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
-topcoat = { version = "0.12.1", features = ["icon-iconify", "tailwind", "ui"] }
+topcoat = { version = "0.12.1", default-features = false, features = [
+    "asset",
+    "cookie",
+    "discover",
+    "icon-iconify",
+    "router",
+    "runtime",
+    "serve",
+    "tailwind",
+    "ui",
+    "view",
+] }
 urlencoding = "2"
 
 # Vercel entry point only (`api/vercel.rs`): adapts `Router::handle` to
@@ -52,7 +63,9 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
+# Favor fast Vercel deploys (4-core builder) over single-threaded fat LTO:
+# ~3.5x faster incremental builds while keeping a small (~15 MB) stripped binary.
 [profile.release]
-codegen-units = 1
-lto = "fat"
-opt-level = 3
+opt-level = 2
+lto = false
+strip = "symbols"

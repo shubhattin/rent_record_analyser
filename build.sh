@@ -9,7 +9,15 @@
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
 
+# Drop stale debug artifacts from earlier Vercel caches: @vercel/rust's
+# prepareCache persists target/debug/build/** too, which slows cache restore/save.
+if [ -n "${VERCEL:-}" ]; then
+  rm -rf target/debug
+fi
+
 cargo build --release --bin vercel
 rm -rf dist/assets
-cargo run --quiet -p asset-bundle -- target/release/vercel dist/assets
+# Run asset-bundle in release mode so it reuses the dependencies already built
+# for `vercel` instead of compiling a duplicate target/debug/ tree.
+cargo run --release --quiet -p asset-bundle -- target/release/vercel dist/assets
 ls -la dist/assets
