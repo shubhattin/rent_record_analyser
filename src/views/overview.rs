@@ -231,6 +231,26 @@ fn day_label(day: &DayGroup) -> String {
   )
 }
 
+/// Payments in a month: `"3"`.
+fn payments(month: &records::MonthGroup) -> String {
+  let count: usize = month
+    .rent
+    .iter()
+    .chain(&month.electricity)
+    .map(|d| d.amounts.len())
+    .sum();
+  count.to_string()
+}
+
+/// `value` as a percentage of `max` (0–100; 0 for non-positive values).
+fn share(value: i64, max: i64) -> f64 {
+  if value <= 0 || max <= 0 {
+    0.0
+  } else {
+    (value as f64 / max as f64 * 100.0).clamp(2.0, 100.0)
+  }
+}
+
 #[shard]
 pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> {
   let viewer = require_access(cx).await?;
@@ -248,6 +268,12 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
   let shown_months = shown.min(total_months);
   let remaining = total_months - shown_months;
   let more = MONTH_STEP.min(remaining);
+  // Bars under each month are relative to the largest month shown.
+  let max_net = years
+    .iter()
+    .flat_map(|y| y.months.iter().map(|m| m.net))
+    .max()
+    .unwrap_or(0);
 
   Ok(view! {
     <div class="flex flex-col gap-6">
@@ -270,7 +296,9 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
             <section
                 class="overflow-hidden rounded-xl border border-border/80 bg-card shadow-xs"
             >
-                <header class="flex items-center gap-2 border-b bg-muted/40 px-4 py-3">
+                <header
+                    class="flex items-center gap-2 border-b bg-gradient-to-r from-secondary/60 via-muted/40 to-transparent px-4 py-3"
+                >
                     icon(
                         data: iconify_icon!("lucide:calendar-range"),
                         attrs: attributes! { class="size-4 text-muted-foreground" }
@@ -288,47 +316,66 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                                 id=(format!("month-{}", month.key))
                             },
                             accordion_trigger(
-                                attrs: attributes! { class="py-3.5 hover:text-foreground" },
-                                <div
-                                    class="flex flex-1 flex-wrap items-center justify-between gap-x-4 gap-y-1"
-                                >
+                                attrs: attributes! { class="py-3 hover:text-foreground" },
+                                <div class="flex min-w-0 flex-1 items-center gap-3">
                                     <span
-                                        class=(if open {
-                                            "font-semibold text-foreground"
-                                        } else {
-                                            "font-medium"
-                                        })
+                                        class=(topcoat::view::class!(
+                                            "flex size-10 shrink-0 flex-col items-center justify-center rounded-lg text-[10px] leading-none font-semibold tracking-wide uppercase",
+                                            if open {
+                                                "brand-gradient text-primary-foreground shadow-sm"
+                                            } else {
+                                                "bg-secondary/70 text-secondary-foreground"
+                                            },
+                                        ))
                                     >
-                                        (month.name)
+                                        (&month.name[..3])
                                     </span>
-                                    <span
-                                        class="flex items-center gap-3 text-xs text-muted-foreground"
-                                    >
-                                        if has_electricity {
-                                            <span class="hidden items-center gap-1 sm:inline-flex">
-                                                icon(
-                                                    data: iconify_icon!("lucide:house"),
-                                                    attrs: attributes! { class="size-3.5 text-sky-600 dark:text-sky-400" }
-                                                )
-                                                (inr(month.rent_total))
+                                    <div class="flex min-w-0 flex-1 flex-col gap-1.5">
+                                        <div class="flex items-baseline justify-between gap-3">
+                                            <span class="flex min-w-0 items-baseline gap-2">
+                                                <span
+                                                    class=(if open {
+                                                        "font-semibold text-foreground"
+                                                    } else {
+                                                        "font-medium text-foreground"
+                                                    })
+                                                >
+                                                    (month.name)
+                                                </span>
+                                                <span class="text-xs text-muted-foreground">
+                                                    (payments(month))
+                                                    " paid"
+                                                </span>
+                                                if has_electricity {
+                                                    icon(
+                                                        data: iconify_icon!("lucide:zap"),
+                                                        attrs: attributes! {
+                                                            class="size-3.5 self-center text-amber-600 dark:text-amber-400"
+                                                        }
+                                                    )
+                                                }
                                             </span>
-                                            <span class="hidden items-center gap-1 sm:inline-flex">
-                                                icon(
-                                                    data: iconify_icon!("lucide:zap"),
-                                                    attrs: attributes! { class="size-3.5 text-amber-600 dark:text-amber-400" }
-                                                )
-                                                (inr(month.electricity_total))
+                                            <span
+                                                class="text-sm font-semibold text-foreground tabular-nums"
+                                            >
+                                                (inr(month.net))
                                             </span>
-                                        }
-                                        <span
-                                            class="text-sm font-semibold text-foreground tabular-nums"
-                                        >
-                                            (inr(month.net))
-                                        </span>
-                                    </span>
+                                        </div>
+                                        <div class="h-1.5 overflow-hidden rounded-full bg-muted">
+                                            <div
+                                                class=(if open {
+                                                    "brand-gradient h-full rounded-full"
+                                                } else {
+                                                    "h-full rounded-full bg-primary/45"
+                                                })
+                                                style=(format!("width: {:.1}%", share(month.net, max_net)))
+                                            ></div>
+                                        </div>
+                                    </div>
                                 </div>
                             )
                             accordion_content(
+                                attrs: attributes! { class="sm:pl-13" },
                                 if has_electricity {
                                     <div class="grid gap-3 sm:grid-cols-2">
                                         month_column(

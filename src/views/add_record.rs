@@ -13,7 +13,7 @@ use topcoat::{
   view::{View, attributes, component, view},
 };
 
-use crate::components::button::{ButtonVariant, button};
+use crate::components::button::{ButtonSize, ButtonVariant, button};
 use crate::components::dialog::{
   dialog, dialog_content, dialog_footer, dialog_header, dialog_title,
 };
@@ -259,11 +259,12 @@ pub async fn add_record(
 
   Ok(view! {
     button(
+        size: ButtonSize::Icon,
         attrs: attributes! {
             type="button"
             aria-label="Add payment"
             title="Add payment"
-            class="brand-gradient size-10 shrink-0 rounded-xl border-0 p-0 shadow-md transition-[filter,box-shadow] hover:shadow-lg hover:brightness-110"
+            class="brand-gradient [&]:size-10 shrink-0 rounded-xl border-0 shadow-md ring-1 ring-primary/20 transition-[filter,box-shadow] hover:shadow-lg hover:brightness-110"
             @click=$(|_e: Event| {
                 kind.set("rent".to_owned());
                 date.set(today_s.clone());
