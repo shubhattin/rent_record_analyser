@@ -1,4 +1,5 @@
-/* Theme: tweakcn "Solar Dusk" (https://tweakcn.com/r/themes/solar-dusk.json), the
+/* Theme: tweakcn "Solar Dusk" (https://tweakcn.com/r/themes/solar-dusk.json) with
+   `--radius` raised from 0.3rem to 0.5rem; the
    shadcn token set Topcoat UI components read.
 
    Compiled by `build.rs` (Topcoat's Tailwind integration); Tailwind scans the
@@ -26,7 +27,7 @@
   --font-sans: Oxanium, sans-serif;
   --font-mono: Fira Code, monospace;
   --font-serif: Merriweather, serif;
-  --radius: 0.3rem;
+  --radius: 0.5rem;
   --tracking-tighter: calc(var(--tracking-normal) - 0.05em);
   --tracking-tight: calc(var(--tracking-normal) - 0.025em);
   --tracking-wide: calc(var(--tracking-normal) + 0.025em);
@@ -87,7 +88,7 @@
   --font-sans: Oxanium, sans-serif;
   --font-mono: Fira Code, monospace;
   --font-serif: Merriweather, serif;
-  --radius: 0.3rem;
+  --radius: 0.5rem;
   --tracking-tighter: calc(var(--tracking-normal) - 0.05em);
   --tracking-tight: calc(var(--tracking-normal) - 0.025em);
   --tracking-wide: calc(var(--tracking-normal) + 0.025em);
@@ -147,7 +148,7 @@
     --font-sans: Oxanium, sans-serif;
     --font-mono: Fira Code, monospace;
     --font-serif: Merriweather, serif;
-    --radius: 0.3rem;
+    --radius: 0.5rem;
     --tracking-tighter: calc(var(--tracking-normal) - 0.05em);
     --tracking-tight: calc(var(--tracking-normal) - 0.025em);
     --tracking-wide: calc(var(--tracking-normal) + 0.025em);
