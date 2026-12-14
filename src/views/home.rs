@@ -17,6 +17,7 @@ use topcoat::{
 };
 
 use crate::components::app_header::app_header;
+use crate::components::pwa_install::pwa_install;
 use crate::components::tabs::{tabs, tabs_content, tabs_list, tabs_trigger};
 use crate::components::toast::{Toast, toaster};
 use crate::features::auth::Viewer;
@@ -116,6 +117,7 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                 )
             )
         </main>
+        pwa_install()
     </div>
 
     toaster(toast: &toast)

@@ -21,4 +21,5 @@ pub mod app_header;
 pub mod auth_screens;
 pub mod charts;
 pub mod empty;
+pub mod pwa_install;
 pub mod toast;

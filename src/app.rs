@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use topcoat::{
   Result,
-  asset::{AssetBundle, RouterBuilderAssetExt},
+  asset::{AssetBundle, RouterBuilderAssetExt, asset},
   context::Cx,
   cookie::CookieLayer,
   router::{Router, RouterBuilderDiscoverExt, Slot, error::redirect, layout, module_router, page},
@@ -104,6 +104,11 @@ async fn root(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
             <title>"Rent Record"</title>
             <link rel="icon" href="/favicon.ico">
             <link rel="manifest" href="/manifest.json">
+            <link rel="apple-touch-icon" href="/img/icon_192.png">
+            <meta name="apple-mobile-web-app-capable" content="yes">
+            <meta name="mobile-web-app-capable" content="yes">
+            <meta name="apple-mobile-web-app-title" content="Rent">
+            <meta name="theme-color" content="#2b2523">
             // Solar Dusk theme fonts (styles.css `--font-sans` / `--font-mono`).
             <link rel="preconnect" href="https://fonts.googleapis.com">
             <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
@@ -112,6 +117,8 @@ async fn root(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                 href="https://fonts.googleapis.com/css2?family=Oxanium:wght@400;500;600;700&family=Fira+Code:wght@400;500&display=swap"
             >
             <link rel="stylesheet" href=(tailwind::stylesheet!())>
+            // PWA install prompt (Chromium `beforeinstallprompt`, iOS steps).
+            <script src=(asset!("../assets/pwa.js"))></script>
             topcoat::runtime::script()
             topcoat::dev::script()
         </head>

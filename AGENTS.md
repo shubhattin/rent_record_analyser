@@ -14,7 +14,10 @@ sibling project `links_tool` uses the same stack and layout.
   EXISTS`), so on a database created by the old app `up` only records it.
 - Auth is the shared Better Auth server (`PUBLIC_BETTER_AUTH_URL`, repo
   `my_auth`): no user/session tables here.
-- No JS/TS, no axum. Rust toolchain pinned in `rust-toolchain.toml`.
+- No JS/TS, no axum, with one exception: `assets/pwa.js` (served as a Topcoat
+  asset) handles the PWA install prompt (`beforeinstallprompt`, the iOS steps
+  dialog), which the runtime expressions can't express. `public/manifest.json`
+  and the icons are served by Vercel's CDN, not by the local dev server. Rust toolchain pinned in `rust-toolchain.toml`.
 
 ## Where things go
 
