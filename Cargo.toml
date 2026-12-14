@@ -1,0 +1,58 @@
+[package]
+name = "rent_record"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dotenvy = "0.15"
+http = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sea-orm = { version = "2.0", default-features = false, features = [
+    "macros",
+    "runtime-tokio-rustls",
+    "sqlx-postgres",
+    "with-chrono",
+] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
+topcoat = { version = "0.12.1", features = ["icon-iconify", "tailwind", "ui"] }
+urlencoding = "2"
+
+# Vercel entry point only (`api/vercel.rs`): adapts `Router::handle` to
+# `vercel_runtime` and streams response bodies.
+bytes = "1"
+http-body = "1"
+http-body-util = "0.1"
+vercel_runtime = "2"
+
+[build-dependencies]
+topcoat = { version = "0.12.1", default-features = false, features = ["icon-iconify", "tailwind"] }
+
+# Local server: `topcoat dev --bin main` (or `cargo run --bin main` after `topcoat asset bundle`).
+[[bin]]
+name = "main"
+path = "src/main.rs"
+
+# Vercel function (see vercel.json and build.sh).
+[[bin]]
+name = "vercel"
+path = "api/vercel.rs"
+
+[workspace]
+members = ["migration", "tools/asset-bundle"]
+resolver = "3"
+
+# Speed up dev compiles while keeping file/line numbers in backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+opt-level = 3

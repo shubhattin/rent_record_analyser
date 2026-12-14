@@ -1,6 +1,0 @@
-minimumReleaseAge: 1440 # Delays(minutes) updates until packages are at least 24 hours old
-
-allowBuilds:
-  '@parcel/watcher': true
-  '@tailwindcss/oxide': true
-  esbuild: true
