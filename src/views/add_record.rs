@@ -264,7 +264,7 @@ pub async fn add_record(
             type="button"
             aria-label="Add payment"
             title="Add payment"
-            class="brand-gradient [&]:h-auto [&]:min-h-12 [&]:w-12 shrink-0 self-stretch rounded-xl border-0 shadow-md ring-1 ring-primary/20 transition-[filter,box-shadow] hover:shadow-lg hover:brightness-110"
+            class="brand-gradient shrink-0 self-center rounded-lg border-0 shadow-sm transition-[filter,box-shadow] hover:shadow-lg hover:brightness-110"
             @click=$(|_e: Event| {
                 kind.set("rent".to_owned());
                 date.set(today_s.clone());
@@ -275,7 +275,7 @@ pub async fn add_record(
                 open.set(true);
             })
         },
-        icon(data: iconify_icon!("lucide:plus"), attrs: attributes! { class="size-5" })
+        icon(data: iconify_icon!("lucide:plus"), attrs: attributes! { class="size-4" })
     )
 
     dialog(
