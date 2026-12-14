@@ -1,6 +1,6 @@
 //! The ledger page body (`/`): top bar, three tabs (Monthly, Records, Trends),
-//! a one-line summary footer and, for admins and adders, an add button beside the
-//! tabs.
+//! and above them a row of compact stats with, for admins and adders, the add
+//! button.
 //!
 //! Data flow: every section that shows records is a **shard** (rendered on the
 //! server, re-rendered on its own when the signals it reads change). They all
@@ -22,7 +22,7 @@ use crate::components::toast::{Toast, toaster};
 use crate::features::auth::Viewer;
 use crate::views::add_record::add_record;
 use crate::views::charts::trends_panel;
-use crate::views::overview::{overview_panel, summary_footer, summary_tiles};
+use crate::views::overview::{overview_panel, summary_strip, summary_tiles};
 use crate::views::records_table::records_panel;
 
 /// The tabs: query value, label, icon.
@@ -63,8 +63,16 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
     <div class="app-backdrop flex min-h-svh flex-col bg-background text-foreground">
         app_header(viewer: viewer)
         <main
-            class="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-6 px-4 pt-6 pb-12"
+            class="mx-auto flex w-full max-w-5xl flex-1 flex-col gap-4 px-4 pt-5 pb-12"
         >
+            // Stats and the add button. The add dialog must not sit inside a
+            // transformed wrapper (styles.css); this row has none.
+            <div class="flex items-stretch gap-2">
+                summary_strip(version: version.clone())
+                if can_add {
+                    add_record(version: &version, toast: &toast, is_admin: is_admin)
+                }
+            </div>
             tabs(
                 attrs: attributes! { class="fade-in gap-5" },
                 <div class="flex items-center justify-between gap-3">
@@ -90,11 +98,6 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                             }
                         )
                     </div>
-                    // The add dialog is inside `fade-in` (opacity only), which keeps its
-                    // fixed overlay working; never a transformed wrapper (styles.css).
-                    if can_add {
-                        add_record(version: &version, toast: &toast, is_admin: is_admin)
-                    }
                 </div>
                 tabs_content(
                     attrs: attributes! { :hidden=$(tab.get() != "monthly") },
@@ -113,7 +116,6 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                 )
             )
         </main>
-        summary_footer(version: version.clone())
     </div>
 
     toaster(toast: &toast)

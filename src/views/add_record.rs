@@ -264,7 +264,7 @@ pub async fn add_record(
             type="button"
             aria-label="Add payment"
             title="Add payment"
-            class="brand-gradient [&]:size-10 shrink-0 rounded-xl border-0 shadow-md ring-1 ring-primary/20 transition-[filter,box-shadow] hover:shadow-lg hover:brightness-110"
+            class="brand-gradient [&]:h-auto [&]:min-h-12 [&]:w-12 shrink-0 self-stretch rounded-xl border-0 shadow-md ring-1 ring-primary/20 transition-[filter,box-shadow] hover:shadow-lg hover:brightness-110"
             @click=$(|_e: Event| {
                 kind.set("rent".to_owned());
                 date.set(today_s.clone());

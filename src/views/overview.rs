@@ -5,7 +5,8 @@
 //!   re-renders with the new `months` value, no client-side data handling).
 //!   Pending (unapproved) payments are underlined, for admins only.
 //! - [`summary_tiles`]: headline numbers (Trends tab).
-//! - [`summary_footer`]: the same numbers as one line at the bottom of the page.
+//! - [`summary_strip`]: compact stats in the row above the tabs (beside the add
+//!   button).
 
 use topcoat::{
   Result,
@@ -176,45 +177,75 @@ pub async fn summary_tiles(cx: &Cx, version: Signal<usize>) -> Result<impl View>
 })
 }
 
+/// One compact stat in the strip above the tabs.
+struct Stat {
+  label: String,
+  value: String,
+  tone: &'static str,
+}
+
 #[shard]
-pub async fn summary_footer(cx: &Cx, version: Signal<usize>) -> Result<impl View> {
+pub async fn summary_strip(cx: &Cx, version: Signal<usize>) -> Result<impl View> {
   let viewer = require_access(cx).await?;
   let _ = version.get();
   let loaded = summary(cx, viewer.access.is_admin()).await.ok();
+  let mut stats = Vec::new();
+  if let Some(s) = &loaded {
+    stats.push(Stat {
+      label: "Avg / month".to_owned(),
+      value: inr(s.avg_rent),
+      tone: "text-sky-700 dark:text-sky-300",
+    });
+    stats.push(Stat {
+      label: s.year.clone(),
+      value: inr(s.this_year),
+      tone: "text-emerald-700 dark:text-emerald-300",
+    });
+    if let Some((month, net)) = &s.latest {
+      stats.push(Stat {
+        label: short_month_label(month),
+        value: inr(*net),
+        tone: "text-primary",
+      });
+    }
+    if s.pending > 0 {
+      stats.push(Stat {
+        label: "Pending".to_owned(),
+        value: s.pending.to_string(),
+        tone: "text-amber-700 dark:text-amber-300",
+      });
+    }
+  }
 
   Ok(view! {
-    <footer class="border-t border-border/70">
-        <div
-            class="mx-auto flex max-w-5xl flex-wrap items-center gap-x-5 gap-y-1 px-4 py-4 text-xs text-muted-foreground"
-        >
-            if let Some(s) = &loaded {
-                if let Some((month, net)) = &s.latest {
-                    <span>
-                        (month_label(month))
-                        " "
-                        <span class="font-medium text-foreground tabular-nums">
-                            (inr(*net))
-                        </span>
-                    </span>
-                }
-                <span>
-                    (&s.year)
-                    " "
-                    <span class="font-medium text-foreground tabular-nums">
-                        (inr(s.this_year))
-                    </span>
+    <div class="flex min-w-0 flex-1 gap-2 overflow-x-auto">
+        for stat in stats {
+            <div
+                class="flex min-w-0 flex-1 flex-col justify-center gap-0.5 rounded-xl border border-border/80 bg-card/80 px-3 py-2 shadow-xs"
+            >
+                <span class="truncate text-[11px] font-medium text-muted-foreground">
+                    (&stat.label)
                 </span>
-                <span>
-                    "Avg rent "
-                    <span class="font-medium text-foreground tabular-nums">
-                        (inr(s.avg_rent))
-                    </span>
-                    "/mo"
+                <span
+                    class=(topcoat::view::class!(
+                        "truncate text-sm font-semibold tabular-nums sm:text-base",
+                        stat.tone,
+                    ))
+                >
+                    (&stat.value)
                 </span>
-            }
-        </div>
-    </footer>
+            </div>
+        }
+    </div>
 })
+}
+
+/// `2026-11` → `Nov 2026`.
+fn short_month_label(month: &str) -> String {
+  match records::parse_month(month) {
+    Some((year, m)) => format!("{} {year}", &MONTH_NAMES[m as usize - 1][..3]),
+    None => month.to_owned(),
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -242,15 +273,6 @@ fn payments(month: &records::MonthGroup) -> String {
   count.to_string()
 }
 
-/// `value` as a percentage of `max` (0–100; 0 for non-positive values).
-fn share(value: i64, max: i64) -> f64 {
-  if value <= 0 || max <= 0 {
-    0.0
-  } else {
-    (value as f64 / max as f64 * 100.0).clamp(2.0, 100.0)
-  }
-}
-
 #[shard]
 pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> {
   let viewer = require_access(cx).await?;
@@ -268,12 +290,6 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
   let shown_months = shown.min(total_months);
   let remaining = total_months - shown_months;
   let more = MONTH_STEP.min(remaining);
-  // Bars under each month are relative to the largest month shown.
-  let max_net = years
-    .iter()
-    .flat_map(|y| y.months.iter().map(|m| m.net))
-    .max()
-    .unwrap_or(0);
 
   Ok(view! {
     <div class="flex flex-col gap-6">
@@ -330,47 +346,37 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                                     >
                                         (&month.name[..3])
                                     </span>
-                                    <div class="flex min-w-0 flex-1 flex-col gap-1.5">
-                                        <div class="flex items-baseline justify-between gap-3">
-                                            <span class="flex min-w-0 items-baseline gap-2">
-                                                <span
-                                                    class=(if open {
-                                                        "font-semibold text-foreground"
-                                                    } else {
-                                                        "font-medium text-foreground"
-                                                    })
-                                                >
-                                                    (month.name)
-                                                </span>
-                                                <span class="text-xs text-muted-foreground">
-                                                    (payments(month))
-                                                    " paid"
-                                                </span>
-                                                if has_electricity {
-                                                    icon(
-                                                        data: iconify_icon!("lucide:zap"),
-                                                        attrs: attributes! {
-                                                            class="size-3.5 self-center text-amber-600 dark:text-amber-400"
-                                                        }
-                                                    )
-                                                }
-                                            </span>
+                                    <div
+                                        class="flex min-w-0 flex-1 items-center justify-between gap-3"
+                                    >
+                                        <span class="flex min-w-0 items-center gap-2">
                                             <span
-                                                class="text-sm font-semibold text-foreground tabular-nums"
-                                            >
-                                                (inr(month.net))
-                                            </span>
-                                        </div>
-                                        <div class="h-1.5 overflow-hidden rounded-full bg-muted">
-                                            <div
                                                 class=(if open {
-                                                    "brand-gradient h-full rounded-full"
+                                                    "font-semibold text-foreground"
                                                 } else {
-                                                    "h-full rounded-full bg-primary/45"
+                                                    "font-medium text-foreground"
                                                 })
-                                                style=(format!("width: {:.1}%", share(month.net, max_net)))
-                                            ></div>
-                                        </div>
+                                            >
+                                                (month.name)
+                                            </span>
+                                            <span class="text-xs text-muted-foreground">
+                                                (payments(month))
+                                                " paid"
+                                            </span>
+                                            if has_electricity {
+                                                icon(
+                                                    data: iconify_icon!("lucide:zap"),
+                                                    attrs: attributes! {
+                                                        class="size-3.5 self-center text-amber-600 dark:text-amber-400"
+                                                    }
+                                                )
+                                            }
+                                        </span>
+                                        <span
+                                            class="text-sm font-semibold text-foreground tabular-nums"
+                                        >
+                                            (inr(month.net))
+                                        </span>
                                     </div>
                                 </div>
                             )
