@@ -50,6 +50,12 @@ sibling project `links_tool` uses the same stack and layout.
   `require_admin`.**
 - Non-admin additions are rent only and get a `verification_requests` row;
   admins approve them from the Records tab.
+- Adders can edit rent records (Records tab menu, `records::update` with
+  `is_admin = false`): an approved record they change gets a
+  `verification_requests` row again (the dialog warns first); pending ones stay
+  pending. Electricity records and type changes are admin only. Admin edits keep
+  the approval status.
+- The Records tab filters by type and by approval (`records::Status`).
 
 ## Data flow
 

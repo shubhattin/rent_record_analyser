@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use chrono::{Datelike, FixedOffset, NaiveDate, Utc};
 use sea_orm::{
-  ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-  QuerySelect, Set, TransactionTrait,
-  sea_query::{Expr, ExprTrait},
+  ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+  QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+  sea_query::{Expr, ExprTrait, Query},
 };
 
 use crate::entities::rent_data::{self, RentType};
@@ -161,18 +161,46 @@ async fn with_pending(
   )
 }
 
+/// Approval filter for [`latest`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+  All,
+  Approved,
+  Pending,
+}
+
+impl Status {
+  /// `approved` / `pending`; anything else is [`Status::All`].
+  pub fn parse(raw: &str) -> Self {
+    match raw {
+      "approved" => Self::Approved,
+      "pending" => Self::Pending,
+      _ => Self::All,
+    }
+  }
+}
+
 /// Newest records first (by payment date, then id), at most `limit`, optionally of
-/// one type, plus the total count for that filter.
+/// one type and approval status, plus the total count for that filter.
 pub async fn latest(
   db: &DatabaseConnection,
   limit: u64,
   kind: Option<RentType>,
+  status: Status,
 ) -> Result<(Vec<Record>, u64), DbErr> {
   let filtered = || {
-    let query = rent_data::Entity::find();
-    match kind {
-      Some(kind) => query.filter(rent_data::Column::RentType.eq(kind)),
-      None => query,
+    let mut query = rent_data::Entity::find();
+    if let Some(kind) = kind {
+      query = query.filter(rent_data::Column::RentType.eq(kind));
+    }
+    let pending_ids = Query::select()
+      .column(verification_requests::Column::Id)
+      .from(verification_requests::Entity)
+      .to_owned();
+    match status {
+      Status::All => query,
+      Status::Pending => query.filter(rent_data::Column::Id.in_subquery(pending_ids)),
+      Status::Approved => query.filter(rent_data::Column::Id.not_in_subquery(pending_ids)),
     }
   };
   let total = filtered()
@@ -467,7 +495,7 @@ pub async fn create(
   ))
 }
 
-async fn find(db: &DatabaseConnection, id: i32) -> Result<rent_data::Model, String> {
+async fn find(db: &impl ConnectionTrait, id: i32) -> Result<rent_data::Model, String> {
   rent_data::Entity::find_by_id(id)
     .one(db)
     .await
@@ -475,14 +503,37 @@ async fn find(db: &DatabaseConnection, id: i32) -> Result<rent_data::Model, Stri
     .ok_or_else(|| "This record no longer exists".to_owned())
 }
 
-/// Update every field of record `id`.
+/// Update every field of record `id`. Admins edit anything and the approval
+/// status is kept. Adders edit rent records only; an approved record they change
+/// goes back to awaiting approval. Returns a short description for the toast.
 pub async fn update(
   db: &DatabaseConnection,
   id: i32,
+  is_admin: bool,
   input: &RecordInput,
 ) -> Result<String, String> {
   let valid = input.validate()?;
-  let existing = find(db, id).await?;
+  let txn = db.begin().await.map_err(|e| db_error("begin", e))?;
+  let existing = find(&txn, id).await?;
+  let summary = format!(
+    "{} for {}",
+    inr(valid.amount.into()),
+    month_label(&valid.month)
+  );
+  if !is_admin {
+    if existing.rent_type != RentType::Rent {
+      return Err("Only admins can edit electricity records".to_owned());
+    }
+    if valid.rent_type != RentType::Rent {
+      return Err("Only admins can add electricity records".to_owned());
+    }
+    let unchanged = existing.amount == valid.amount
+      && existing.date == valid.date
+      && existing.month.trim() == valid.month;
+    if unchanged {
+      return Ok(summary);
+    }
+  }
   let mut active: rent_data::ActiveModel = existing.into();
   active.amount = Set(valid.amount);
   active.date = Set(valid.date);
@@ -490,14 +541,29 @@ pub async fn update(
   active.rent_type = Set(valid.rent_type);
   active.updated_at = Set(now());
   active
-    .update(db)
+    .update(&txn)
     .await
     .map_err(|e| db_error("update record", e))?;
-  Ok(format!(
-    "{} for {}",
-    inr(valid.amount.into()),
-    month_label(&valid.month)
-  ))
+  let mut reopened = false;
+  if !is_admin {
+    let pending = verification_requests::Entity::find_by_id(id)
+      .one(&txn)
+      .await
+      .map_err(|e| db_error("find verification request", e))?;
+    if pending.is_none() {
+      verification_requests::ActiveModel { id: Set(id) }
+        .insert(&txn)
+        .await
+        .map_err(|e| db_error("insert verification request", e))?;
+      reopened = true;
+    }
+  }
+  txn.commit().await.map_err(|e| db_error("commit", e))?;
+  Ok(if reopened {
+    format!("{summary}. It now awaits approval again.")
+  } else {
+    summary
+  })
 }
 
 /// Delete record `id` (its verification request goes with it).
@@ -604,6 +670,14 @@ mod tests {
         .validate()
         .is_err()
     );
+  }
+
+  #[test]
+  fn parses_status() {
+    assert_eq!(Status::parse("approved"), Status::Approved);
+    assert_eq!(Status::parse("pending"), Status::Pending);
+    assert_eq!(Status::parse("all"), Status::All);
+    assert_eq!(Status::parse("junk"), Status::All);
   }
 
   #[test]

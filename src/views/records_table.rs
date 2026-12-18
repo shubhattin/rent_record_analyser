@@ -1,9 +1,10 @@
-//! Records tab: every payment in a table, newest first, with a type filter and
-//! "Load more". Admins get a per-row menu: approve (pending rows; alert dialog), edit (dialog
-//! with a confirmation step; Save only enabled after a change) and delete
-//! (alert dialog).
+//! Records tab: every payment in a table, newest first, with type and approval
+//! filters and "Load more". Admins get a per-row menu: approve (pending rows; alert
+//! dialog), edit (dialog with a confirmation step; Save only enabled after a
+//! change) and delete (alert dialog). Adders get Edit on rent rows; editing an
+//! approved row sends it back for approval (the dialog warns).
 //!
-//! The table is a shard: the filter, the row limit and `version` are signals it
+//! The table is a shard: the filters, the row limit and `version` are signals it
 //! reads on the server, so changing any of them re-renders it there.
 
 use chrono::Datelike;
@@ -31,8 +32,8 @@ use crate::components::table::{
 };
 use crate::components::toast::Toast;
 use crate::entities::rent_data::RentType;
-use crate::features::auth::{require_access, require_admin, user_names};
-use crate::features::records::{self, MONTH_NAMES, RecordInput, inr, month_label};
+use crate::features::auth::{require_access, require_adder, require_admin, user_names};
+use crate::features::records::{self, MONTH_NAMES, RecordInput, Status, inr, month_label};
 use crate::state::AppState;
 use crate::views::add_record::{record_fields, record_summary};
 use crate::views::overview::PENDING_MARK;
@@ -46,6 +47,12 @@ const FILTERS: [(&str, &str); 3] = [
   ("all", "All"),
   ("rent", "Rent"),
   ("electricity", "Electricity"),
+];
+
+const STATUS_FILTERS: [(&str, &str); 3] = [
+  ("all", "All"),
+  ("approved", "Approved"),
+  ("pending", "Pending"),
 ];
 
 const FILTER_BUTTON: &str = "inline-flex cursor-pointer items-center rounded-md px-3 py-1 text-xs \
@@ -66,7 +73,8 @@ async fn update_record(
   month: String,
   amount: String,
 ) -> Result<std::result::Result<String, String>> {
-  require_admin(cx).await?;
+  let viewer = require_adder(cx).await?;
+  let is_admin = viewer.access.is_admin();
   let state = context::<AppState>(cx);
   let input = RecordInput {
     rent_type,
@@ -74,7 +82,7 @@ async fn update_record(
     month,
     amount,
   };
-  Ok(records::update(&state.db, id, &input).await)
+  Ok(records::update(&state.db, id, is_admin, &input).await)
 }
 
 #[procedure]
@@ -121,13 +129,15 @@ pub async fn records_panel(
 ) -> Result<impl View> {
   let viewer = require_access(cx).await?;
   let is_admin = viewer.access.is_admin();
+  let can_edit = viewer.access.can_add();
   let _ = version.get();
   let limit = signal(cx, || PAGE);
   let filter = signal(cx, || "all".to_owned());
+  let status = signal(cx, || "all".to_owned());
   let shown = limit.get().clamp(1, LIMIT_MAX);
   let kind = RentType::parse(&filter.get());
   let db = &context::<AppState>(cx).db;
-  let loaded = records::latest(db, shown as u64, kind).await;
+  let loaded = records::latest(db, shown as u64, kind, Status::parse(&status.get())).await;
   let (rows, total) = match &loaded {
     Ok((rows, total)) => (rows.clone(), *total),
     Err(_) => (Vec::new(), 0),
@@ -151,6 +161,7 @@ pub async fn records_panel(
   let e_month = signal(cx, String::new);
   let e_amount = signal(cx, String::new);
   let e_added_by = signal(cx, String::new);
+  let e_pending = signal(cx, || false);
   let o_kind = signal(cx, String::new);
   let o_date = signal(cx, String::new);
   let o_month = signal(cx, String::new);
@@ -189,6 +200,29 @@ pub async fn records_panel(
                         })
                         @click=$(|_e: Event| {
                             filter.set(value.to_owned());
+                            limit.set(PAGE);
+                        })
+                    >
+                        (text)
+                    </button>
+                }
+            </div>
+            <div
+                class="inline-flex items-center gap-1 rounded-lg border bg-muted/60 p-1"
+                role="group"
+                aria-label="Filter by approval"
+            >
+                for (value, text) in STATUS_FILTERS {
+                    <button
+                        type="button"
+                        class=(FILTER_BUTTON)
+                        :aria-pressed=$(if status.get() == value {
+                            "true"
+                        } else {
+                            "false"
+                        })
+                        @click=$(|_e: Event| {
+                            status.set(value.to_owned());
                             limit.set(PAGE);
                         })
                     >
@@ -237,7 +271,7 @@ pub async fn records_panel(
                                     attrs: attributes! { class="max-sm:hidden" },
                                     "Added by"
                                 )
-                                if is_admin {
+                                if can_edit {
                                     table_head(
                                         attrs: attributes! { class="w-12" },
                                         <span class="sr-only">"Actions"</span>
@@ -273,6 +307,12 @@ pub async fn records_panel(
                                     .next()
                                     .unwrap_or("Unknown")
                                     .to_owned();
+                                let pending = row.pending;
+                                let editable = if is_admin {
+                                    true
+                                } else {
+                                    row.rent_type == RentType::Rent
+                                };
                                 let menu = element_id(cx);
                                 table_row(
                                     table_cell(
@@ -341,82 +381,87 @@ pub async fn records_panel(
                                         attrs: attributes! { class="max-sm:hidden text-muted-foreground" },
                                         (&added_by)
                                     )
-                                    if is_admin {
+                                    if can_edit {
                                         table_cell(
                                             attrs: attributes! { class="text-right" },
-                                            dropdown_menu(
-                                                dropdown_menu_trigger(
-                                                    target: &menu,
-                                                    attrs: attributes! {
-                                                        aria-label="Record actions"
-                                                        class=(topcoat::view::class!(
-                                                            button_variants(ButtonVariant::Ghost, ButtonSize::Icon),
-                                                            "[&]:size-8",
-                                                        ))
-                                                    },
-                                                    icon(
-                                                        data: iconify_icon!("lucide:ellipsis-vertical"),
-                                                        attrs: attributes! { class="size-4" }
+                                            if editable {
+                                                dropdown_menu(
+                                                    dropdown_menu_trigger(
+                                                        target: &menu,
+                                                        attrs: attributes! {
+                                                            aria-label="Record actions"
+                                                            class=(topcoat::view::class!(
+                                                                button_variants(ButtonVariant::Ghost, ButtonSize::Icon),
+                                                                "[&]:size-8",
+                                                            ))
+                                                        },
+                                                        icon(
+                                                            data: iconify_icon!("lucide:ellipsis-vertical"),
+                                                            attrs: attributes! { class="size-4" }
+                                                        )
                                                     )
-                                                )
-                                                dropdown_menu_content(
-                                                    id: &menu,
-                                                    align: FloatingAlign::End,
-                                                    attrs: attributes! { class="w-44" },
-                                                    if row.pending {
+                                                    dropdown_menu_content(
+                                                        id: &menu,
+                                                        align: FloatingAlign::End,
+                                                        attrs: attributes! { class="w-44" },
+                                                        if is_admin && row.pending {
+                                                            dropdown_menu_item(
+                                                                close: Some(&menu),
+                                                                attrs: attributes! {
+                                                                    class="text-emerald-700 dark:text-emerald-400"
+                                                                    @click=$(|_e: Event| {
+                                                                        a_id.set(id);
+                                                                        a_summary.set(summary.clone());
+                                                                        a_added_by.set(added_by_first.clone());
+                                                                        approve_open.set(true);
+                                                                    })
+                                                                },
+                                                                icon(data: iconify_icon!("lucide:badge-check"))
+                                                                "Approve"
+                                                            )
+                                                        }
                                                         dropdown_menu_item(
                                                             close: Some(&menu),
                                                             attrs: attributes! {
-                                                                class="text-emerald-700 dark:text-emerald-400"
                                                                 @click=$(|_e: Event| {
-                                                                    a_id.set(id);
-                                                                    a_summary.set(summary.clone());
-                                                                    a_added_by.set(added_by_first.clone());
-                                                                    approve_open.set(true);
+                                                                    e_id.set(id);
+                                                                    e_kind.set(kind_s.clone());
+                                                                    e_date.set(date_s.clone());
+                                                                    e_month.set(month_s.clone());
+                                                                    e_amount.set(amount_s.clone());
+                                                                    e_added_by.set(added_by.clone());
+                                                                    e_pending.set(pending);
+                                                                    o_kind.set(kind_s.clone());
+                                                                    o_date.set(date_s.clone());
+                                                                    o_month.set(month_s.clone());
+                                                                    o_amount.set(amount_s.clone());
+                                                                    edit_error.set("".to_owned());
+                                                                    edit_confirming.set(false);
+                                                                    edit_open.set(true);
                                                                 })
                                                             },
-                                                            icon(data: iconify_icon!("lucide:badge-check"))
-                                                            "Approve"
+                                                            icon(data: iconify_icon!("lucide:pencil"))
+                                                            "Edit"
                                                         )
-                                                    }
-                                                    dropdown_menu_item(
-                                                        close: Some(&menu),
-                                                        attrs: attributes! {
-                                                            @click=$(|_e: Event| {
-                                                                e_id.set(id);
-                                                                e_kind.set(kind_s.clone());
-                                                                e_date.set(date_s.clone());
-                                                                e_month.set(month_s.clone());
-                                                                e_amount.set(amount_s.clone());
-                                                                e_added_by.set(added_by.clone());
-                                                                o_kind.set(kind_s.clone());
-                                                                o_date.set(date_s.clone());
-                                                                o_month.set(month_s.clone());
-                                                                o_amount.set(amount_s.clone());
-                                                                edit_error.set("".to_owned());
-                                                                edit_confirming.set(false);
-                                                                edit_open.set(true);
-                                                            })
-                                                        },
-                                                        icon(data: iconify_icon!("lucide:pencil"))
-                                                        "Edit"
-                                                    )
-                                                    dropdown_menu_item(
-                                                        close: Some(&menu),
-                                                        attrs: attributes! {
-                                                            class="text-destructive hover:bg-destructive/10"
-                                                            @click=$(|_e: Event| {
-                                                                d_id.set(id);
-                                                                d_summary.set(summary.clone());
-                                                                d_added_by.set(added_by_first.clone());
-                                                                delete_open.set(true);
-                                                            })
-                                                        },
-                                                        icon(data: iconify_icon!("lucide:trash-2"))
-                                                        "Delete"
+                                                        if is_admin {
+                                                            dropdown_menu_item(
+                                                                close: Some(&menu),
+                                                                attrs: attributes! {
+                                                                    class="text-destructive hover:bg-destructive/10"
+                                                                    @click=$(|_e: Event| {
+                                                                        d_id.set(id);
+                                                                        d_summary.set(summary.clone());
+                                                                        d_added_by.set(added_by_first.clone());
+                                                                        delete_open.set(true);
+                                                                    })
+                                                                },
+                                                                icon(data: iconify_icon!("lucide:trash-2"))
+                                                                "Delete"
+                                                            )
+                                                        }
                                                     )
                                                 )
-                                            )
+                                            }
                                         )
                                     }
                                 )
@@ -493,7 +538,7 @@ pub async fn records_panel(
                     date: &e_date,
                     month: &e_month,
                     amount: &e_amount,
-                    show_kind: true
+                    show_kind: is_admin
                 )
             </form>
             <div :hidden=$(!edit_confirming.get())>
@@ -504,6 +549,23 @@ pub async fn records_panel(
                     amount: &e_amount
                 )
             </div>
+            if !is_admin {
+                <p
+                    class="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-sm text-amber-800 dark:text-amber-300"
+                    role="note"
+                    :hidden=$(e_pending.get())
+                >
+                    icon(
+                        data: iconify_icon!("lucide:triangle-alert"),
+                        attrs: attributes! { class="mt-0.5 size-4 shrink-0" }
+                    )
+                    <span>
+                        "This payment is approved. Saving a change moves it back to "
+                        <span class="font-medium">"awaiting approval"</span>
+                        " until an admin approves it again."
+                    </span>
+                </p>
+            }
             <p
                 class="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
                 role="alert"

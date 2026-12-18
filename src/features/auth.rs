@@ -113,7 +113,8 @@ pub async fn current_user(cx: &Cx) -> Result<Option<User>> {
 pub enum Access {
   /// Auth-server admin: everything, including edit, delete and approve.
   Admin,
-  /// Can view and add records (rent additions wait for an admin's approval).
+  /// Can view, add and edit rent records (their additions and edits of approved
+  /// records wait for an admin's approval).
   Adder,
   /// Can only view.
   Viewer,
@@ -214,7 +215,7 @@ pub async fn require_adder(cx: &Cx) -> Result<&Viewer> {
   Ok(viewer)
 }
 
-/// Guard for editing, deleting and approving records.
+/// Guard for deleting and approving records (and admin-only edits).
 pub async fn require_admin(cx: &Cx) -> Result<&Viewer> {
   let viewer = require_access(cx).await?;
   if !viewer.access.is_admin() {
