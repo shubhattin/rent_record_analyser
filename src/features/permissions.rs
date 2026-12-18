@@ -9,6 +9,9 @@ use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, QueryOrder, Set
 
 use crate::entities::user_permissions;
 
+/// Roles a newly added user can get.
+pub const GRANTABLE: [&str; 2] = ["adder", "viewer"];
+
 /// The roles an admin can set.
 pub const ROLES: [&str; 3] = ["adder", "viewer", "none"];
 
@@ -59,6 +62,47 @@ pub async fn set_role(
     active.update(db).await.map_err(db_error)?;
   }
   Ok(format!("Access set to {}.", role_label(role)))
+}
+
+fn db_error(e: sea_orm::DbErr) -> String {
+  eprintln!("permission change failed: {e}");
+  "Database error, try again.".to_owned()
+}
+
+/// Add `user_id` with `role` (`adder` / `viewer`). The caller checks that the user exists
+/// on the auth server and is not an admin.
+pub async fn add(db: &DatabaseConnection, user_id: &str, role: &str) -> Result<String, String> {
+  if !GRANTABLE.contains(&role) {
+    return Err("Pick Adder or Viewer.".to_owned());
+  }
+  let existing = user_permissions::Entity::find_by_id(user_id.to_owned())
+    .one(db)
+    .await
+    .map_err(db_error)?;
+  if existing.is_some() {
+    return Err("This user is already listed.".to_owned());
+  }
+  user_permissions::ActiveModel {
+    user_id: Set(user_id.to_owned()),
+    role: Set(role.to_owned()),
+    created_at: Set(chrono::Utc::now().fixed_offset()),
+  }
+  .insert(db)
+  .await
+  .map_err(db_error)?;
+  Ok(format!("Added as {}.", role_label(role)))
+}
+
+/// Remove `user_id`'s row: they lose access and leave the list.
+pub async fn remove(db: &DatabaseConnection, user_id: &str) -> Result<String, String> {
+  let deleted = user_permissions::Entity::delete_by_id(user_id.to_owned())
+    .exec(db)
+    .await
+    .map_err(db_error)?;
+  if deleted.rows_affected == 0 {
+    return Err("This user is no longer listed.".to_owned());
+  }
+  Ok("Removed from the list.".to_owned())
 }
 
 #[cfg(test)]

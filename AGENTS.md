@@ -22,10 +22,10 @@ sibling project `links_tool` uses the same stack and layout.
 ## Where things go
 
 - `src/app.rs` + `src/app/`: the module tree **is** the URL tree
-  (`module_router!()`): `/` (ledger) and `/login`. Keep page functions here.
+  (`module_router!()`): `/` (ledger), `/login` and `/users` (admins only). Keep page functions here.
 - `src/views/`: page bodies, their **shards** and procedures (`home`,
   `overview` (Monthly tab + summary tiles), `records_table`, `charts`,
-  `add_record`, `users` (admin-only Users tab)).
+  `add_record`, `users` (the `/users` page, linked from the account menu)).
 - `src/features/`: server logic with no markup (`auth`, `permissions`, `records`, `theme`)
   and the form `#[route]`s.
 - `src/entities/`: SeaORM models. `src/utils/`: env config, DB pool.
@@ -38,9 +38,13 @@ sibling project `links_tool` uses the same stack and layout.
 - `features::auth::current_viewer` = auth-server user + `Access`: `Admin`
   (auth role `admin`), else the `user_permissions` row (`adder` / `viewer`),
   else no access (`/` redirects to `/login`, which shows "No access").
-- Admins change a listed user's role from the Users tab (`adder` / `viewer` /
-  `none`). `none` is just a text value (no schema change): access revoked, row
-  kept so the user stays listed. New users are still added to the table by hand.
+- Admins manage `user_permissions` on `/users` ("Manage users" in the account
+  menu): change a role (`adder` /
+  `viewer` / `none`; `none` is just a text value, no schema change: access
+  revoked, row kept), remove a row, or add a user found through the auth
+  server's admin-only `POST /api/users/search` (it never returns admins and
+  takes the listed ids as `exclude`). The rent app needs that `my_auth` route
+  deployed.
 - Shards and procedures have their own endpoints and skip page guards:
   **every shard calls `require_access`, every procedure `require_adder` or
   `require_admin`.**

@@ -25,10 +25,9 @@ use crate::views::add_record::add_record;
 use crate::views::charts::trends_panel;
 use crate::views::overview::{overview_panel, summary_strip, summary_tiles};
 use crate::views::records_table::records_panel;
-use crate::views::users::users_panel;
 
-/// The tabs: query value, label, icon. `users` is shown to admins only.
-const TABS: [(&str, &str, IconData); 4] = [
+/// The tabs: query value, label, icon.
+const TABS: [(&str, &str, IconData); 3] = [
   ("monthly", "Monthly", iconify_icon!("lucide:calendar-days")),
   (
     "records",
@@ -36,7 +35,6 @@ const TABS: [(&str, &str, IconData); 4] = [
     iconify_icon!("lucide:table-properties"),
   ),
   ("trends", "Trends", iconify_icon!("lucide:chart-column-big")),
-  ("users", "Users", iconify_icon!("lucide:users")),
 ];
 
 #[query_params]
@@ -49,15 +47,11 @@ pub struct HomeQuery {
 pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
   let can_add = viewer.access.can_add();
   let is_admin = viewer.access.is_admin();
-  let tabs: Vec<(&str, &str, IconData)> = TABS
-    .into_iter()
-    .filter(|(value, _, _)| is_admin || *value != "users")
-    .collect();
   let initial_tab = match query_params::<HomeQuery>(cx) {
     Ok(q) => q
       .tab
       .as_deref()
-      .filter(|t| tabs.iter().any(|(v, _, _)| v == t))
+      .filter(|t| TABS.iter().any(|(v, _, _)| v == t))
       .unwrap_or("monthly")
       .to_owned(),
     Err(_) => "monthly".to_owned(),
@@ -86,7 +80,7 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                     <div class="overflow-x-auto">
                         tabs_list(
                             attrs: attributes! { class="bg-card/70 shadow-xs backdrop-blur" },
-                            for (value, text, glyph) in tabs {
+                            for (value, text, glyph) in TABS {
                                 let target = value.to_owned();
                                 let href = format!("?tab={value}");
                                 tabs_trigger(
@@ -121,12 +115,6 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                         trends_panel(version: version.clone())
                     </div>
                 )
-                if is_admin {
-                    tabs_content(
-                        attrs: attributes! { :hidden=$(tab.get() != "users") },
-                        users_panel(toast: toast.clone())
-                    )
-                }
             )
         </main>
         pwa_install()

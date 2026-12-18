@@ -489,6 +489,70 @@ pub async fn user_profiles(cx: &Cx, ids: &[&str]) -> HashMap<String, Profile> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// User search (auth server, admins only)
+// ---------------------------------------------------------------------------
+
+/// A user found by [`search_users`].
+#[derive(Clone, Debug, Deserialize)]
+pub struct FoundUser {
+  pub id: String,
+  pub name: String,
+  pub email: String,
+  #[serde(default)]
+  pub username: Option<String>,
+}
+
+/// One page of [`search_users`] results.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SearchPage {
+  pub users: Vec<FoundUser>,
+  pub total: u64,
+}
+
+/// What to search for (`POST {auth}/api/users/search`). Admins and banned users are
+/// never returned.
+#[derive(Serialize)]
+pub struct UserSearch<'a> {
+  /// Substring of name, email or username (case-insensitive).
+  pub query: &'a str,
+  /// Only these ids (`None`: any).
+  #[serde(skip_serializing_if = "Option::is_none")]
+  pub ids: Option<&'a [&'a str]>,
+  /// Leave these ids out.
+  pub exclude: &'a [&'a str],
+  pub limit: u64,
+  pub offset: u64,
+}
+
+/// Search the auth server's users as the signed-in admin (the caller's cookie is
+/// forwarded; the auth server checks the admin role itself).
+pub async fn search_users(
+  cx: &Cx,
+  search: &UserSearch<'_>,
+) -> std::result::Result<SearchPage, String> {
+  let Some(cookie) = request_cookie(cx) else {
+    return Err("Signed out.".to_owned());
+  };
+  let result = async {
+    state(cx)
+      .http
+      .post(auth_url(cx, "/api/users/search"))
+      .header(COOKIE, cookie)
+      .json(search)
+      .send()
+      .await?
+      .error_for_status()?
+      .json::<SearchPage>()
+      .await
+  }
+  .await;
+  result.map_err(|e| {
+    eprintln!("user search failed: {e}");
+    "Couldn't reach the auth server, try again.".to_owned()
+  })
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;

@@ -2,11 +2,13 @@
 //!
 //! - `/`: the ledger ([`home`]); needs access, otherwise redirects to `/login`
 //! - `/login`: sign-in / no-access screen ([`login`])
+//! - `/users`: manage user access, admins only ([`users`])
 //!
 //! Form routes (`/api/auth/*`, `/api/theme`), shards and procedures live in
 //! [`crate::features`] / [`crate::views`] and are registered by `.discover()`.
 
 pub mod login;
+pub mod users;
 
 use std::path::PathBuf;
 use std::sync::Arc;

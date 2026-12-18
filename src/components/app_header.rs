@@ -1,4 +1,4 @@
-//! Sticky top bar: brand, account popover, theme menu.
+//! Sticky top bar: brand, account popover (admins also get "Manage users"), theme menu.
 //!
 //! Theme changes and sign-out are plain form POSTs (no client code).
 
@@ -176,6 +176,23 @@ pub async fn app_header(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                                 )
                             </div>
                             separator()
+                            if viewer.access.is_admin() {
+                                <div class="p-2 pb-0">
+                                    <a
+                                        href="/users"
+                                        class=(topcoat::view::class!(
+                                            button_variants(ButtonVariant::Ghost, ButtonSize::Md),
+                                            "w-full justify-start gap-2",
+                                        ))
+                                    >
+                                        icon(
+                                            data: iconify_icon!("lucide:users"),
+                                            attrs: attributes! { class="size-4" }
+                                        )
+                                        "Manage users"
+                                    </a>
+                                </div>
+                            }
                             <form
                                 method="post"
                                 action=(href!(crate::features::auth::sign_out))
