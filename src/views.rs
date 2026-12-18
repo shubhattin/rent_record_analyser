@@ -5,3 +5,4 @@ pub mod charts;
 pub mod home;
 pub mod overview;
 pub mod records_table;
+pub mod users;
