@@ -25,8 +25,8 @@ sibling project `links_tool` uses the same stack and layout.
   (`module_router!()`): `/` (ledger) and `/login`. Keep page functions here.
 - `src/views/`: page bodies, their **shards** and procedures (`home`,
   `overview` (Monthly tab + summary tiles), `records_table`, `charts`,
-  `add_record`).
-- `src/features/`: server logic with no markup (`auth`, `records`, `theme`)
+  `add_record`, `users` (admin-only Users tab)).
+- `src/features/`: server logic with no markup (`auth`, `permissions`, `records`, `theme`)
   and the form `#[route]`s.
 - `src/entities/`: SeaORM models. `src/utils/`: env config, DB pool.
 - `src/components/`: Topcoat UI components (`topcoat ui add`, tracked in
@@ -38,6 +38,9 @@ sibling project `links_tool` uses the same stack and layout.
 - `features::auth::current_viewer` = auth-server user + `Access`: `Admin`
   (auth role `admin`), else the `user_permissions` row (`adder` / `viewer`),
   else no access (`/` redirects to `/login`, which shows "No access").
+- Admins change a listed user's role from the Users tab (`adder` / `viewer` /
+  `none`). `none` is just a text value (no schema change): access revoked, row
+  kept so the user stays listed. New users are still added to the table by hand.
 - Shards and procedures have their own endpoints and skip page guards:
   **every shard calls `require_access`, every procedure `require_adder` or
   `require_admin`.**

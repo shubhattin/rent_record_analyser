@@ -256,6 +256,9 @@ pub(crate) fn error_redirect(code: &str) -> SeeOther {
 /// Human-readable form of an `?error=` code (`invalid_credentials` /
 /// `INVALID_USERNAME_OR_PASSWORD` → lower-case words).
 pub fn error_message(code: &str) -> String {
+  if code == "too_many_attempts" {
+    return "too many attempts. Wait 10 seconds and try again.".to_owned();
+  }
   code.replace('_', " ").to_lowercase()
 }
 
@@ -314,15 +317,17 @@ pub struct SignInForm {
 #[route(POST "/api/auth/sign-in")]
 pub async fn sign_in(cx: &Cx, Form(form): Form<SignInForm>) -> Result<SeeOther> {
   let identifier = form.email.trim();
+  // Passwords pasted from a chat often carry a trailing space or newline.
+  let password = form.password.trim();
   let (path, body) = if identifier.contains('@') {
     (
       "/api/auth/sign-in/email",
-      json!({ "email": identifier, "password": form.password }),
+      json!({ "email": identifier, "password": password }),
     )
   } else {
     (
       "/api/auth/sign-in/username",
-      json!({ "username": identifier, "password": form.password }),
+      json!({ "username": identifier, "password": password }),
     )
   };
   let result = state(cx)
@@ -339,6 +344,10 @@ pub async fn sign_in(cx: &Cx, Form(form): Form<SignInForm>) -> Result<SeeOther> 
       relay_set_cookies(cx, &response);
       prefill.remove();
       return Ok(see_other("/"));
+    }
+    // The auth server allows a few sign-in attempts per 10 s; its 429 has no `code`.
+    Ok(response) if response.status() == http::StatusCode::TOO_MANY_REQUESTS => {
+      "too_many_attempts".to_owned()
     }
     Ok(response) => response
       .json::<AuthError>()
@@ -407,12 +416,30 @@ struct NamesPayload {
 struct NameEntry {
   id: String,
   name: String,
+  #[serde(default)]
+  username: Option<String>,
 }
 
-/// Display names for auth-server user ids (forwards the caller's cookie to
-/// `GET {auth}/api/users/names`). Names are cosmetic: on failure the map is empty
-/// and callers fall back to something generic.
+/// Public profile of an auth-server user.
+#[derive(Clone, Debug)]
+pub struct Profile {
+  pub name: String,
+  pub username: Option<String>,
+}
+
+/// Display names for auth-server user ids. See [`user_profiles`].
 pub async fn user_names(cx: &Cx, ids: &[&str]) -> HashMap<String, String> {
+  user_profiles(cx, ids)
+    .await
+    .into_iter()
+    .map(|(id, p)| (id, p.name))
+    .collect()
+}
+
+/// Names and usernames for auth-server user ids (forwards the caller's cookie to
+/// `GET {auth}/api/users/names`). Cosmetic: on failure the map is empty and callers fall
+/// back to something generic.
+pub async fn user_profiles(cx: &Cx, ids: &[&str]) -> HashMap<String, Profile> {
   let mut unique: Vec<&str> = ids.to_vec();
   unique.sort_unstable();
   unique.dedup();
@@ -442,7 +469,19 @@ pub async fn user_names(cx: &Cx, ids: &[&str]) -> HashMap<String, String> {
   }
   .await;
   match result {
-    Ok(payload) => payload.users.into_iter().map(|u| (u.id, u.name)).collect(),
+    Ok(payload) => payload
+      .users
+      .into_iter()
+      .map(|u| {
+        (
+          u.id,
+          Profile {
+            name: u.name,
+            username: u.username,
+          },
+        )
+      })
+      .collect(),
     Err(e) => {
       eprintln!("user name lookup failed: {e}");
       HashMap::new()
@@ -461,6 +500,7 @@ mod tests {
       error_message("INVALID_USERNAME_OR_PASSWORD"),
       "invalid username or password"
     );
+    assert!(error_message("too_many_attempts").contains("Wait 10 seconds"));
   }
 
   #[test]
