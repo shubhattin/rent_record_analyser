@@ -16,10 +16,16 @@ Sign-in goes through the shared auth server (`PUBLIC_BETTER_AUTH_URL`, repo
 
 Everyone else is sent to `/login`.
 
+**Rooms** (`/rooms`): an interactive floor plan of the house (occupied / vacant /
+not for rent), a rooms table, renters with their photo and identity documents
+(Aadhaar, PAN, voter ID, other; cropped and compressed to WebP in the browser,
+stored privately on Cloudflare R2), stays with room transfers, and an activity
+log of who changed what. Everyone with access can look; admins and adders manage.
+
 #### Running locally
 
 ```sh
-cp .env.example .env                     # PG_DATABASE_URL, PUBLIC_BETTER_AUTH_URL
+cp .env.example .env                     # PG_DATABASE_URL, PUBLIC_BETTER_AUTH_URL, S3_* (uploads)
 cargo run -p migration -- up             # create / record the schema
 PORT=5780 topcoat dev --bin main         # http://localhost:5780 (needs the topcoat CLI 0.12.1)
 ```

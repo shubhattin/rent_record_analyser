@@ -1,4 +1,5 @@
-//! Sticky top bar: brand, account popover (admins also get "Manage users"), theme menu.
+//! Sticky top bar: brand, Ledger / Rooms links, theme menu, account popover (admins
+//! also get "Manage users").
 //!
 //! Theme changes and sign-out are plain form POSTs (no client code).
 
@@ -117,8 +118,24 @@ pub async fn theme_menu(cx: &Cx) -> Result<impl View> {
 }
 
 #[component]
-pub async fn app_header(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
+pub async fn app_header(
+  cx: &Cx,
+  viewer: &Viewer,
+  /// Match the wider `max-w-6xl` pages (`/rooms`).
+  #[default]
+  wide: bool,
+) -> Result<impl View> {
   let account_menu = element_id(cx);
+  let path = original_uri(cx).path().to_owned();
+  let nav_link = |href: &str| {
+    if path == href {
+      "inline-flex h-9 items-center gap-2 rounded-lg bg-muted px-2.5 text-sm font-medium text-foreground"
+    } else {
+      "inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+    }
+  };
+  let ledger_class = nav_link("/");
+  let rooms_class = nav_link("/rooms");
   let user = &viewer.user;
   let initials = initials(&user.name);
 
@@ -126,7 +143,13 @@ pub async fn app_header(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
     <header
         class="sticky top-0 z-40 w-full border-b border-border/70 bg-background/80 backdrop-blur supports-[backdrop-filter]:bg-background/60"
     >
-        <div class="mx-auto flex h-14 max-w-5xl items-center gap-3 px-4">
+        <div
+            class=(if wide {
+                "mx-auto flex h-14 max-w-6xl items-center gap-3 px-4"
+            } else {
+                "mx-auto flex h-14 max-w-5xl items-center gap-3 px-4"
+            })
+        >
             <a href="/" class="flex items-center gap-2.5 font-semibold tracking-tight">
                 brand_mark()
                 <span>"Rent Record"</span>
@@ -135,6 +158,20 @@ pub async fn app_header(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
             <div class="flex-1"></div>
 
             <nav class="flex items-center gap-1">
+                <a href="/" class=(ledger_class) aria-label="Ledger" title="Ledger">
+                    icon(
+                        data: iconify_icon!("lucide:receipt-indian-rupee"),
+                        attrs: attributes! { class="size-4" }
+                    )
+                    <span class="max-sm:hidden">"Ledger"</span>
+                </a>
+                <a href="/rooms" class=(rooms_class) aria-label="Rooms" title="Rooms">
+                    icon(
+                        data: iconify_icon!("lucide:house"),
+                        attrs: attributes! { class="size-4" }
+                    )
+                    <span class="max-sm:hidden">"Rooms"</span>
+                </a>
                 theme_menu()
                 popover(
                     popover_trigger(
