@@ -146,10 +146,9 @@ pub async fn rooms_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                                 )
                             </div>
                         </div>
-                        <aside
-                            id="room-panel"
-                            class="min-w-0 scroll-mt-20 lg:sticky lg:top-20"
-                        >
+                        // Not sticky: a sticky ancestor is a stacking context, which
+                        // would draw the panel's dialogs under the plan and the header.
+                        <aside id="room-panel" class="min-w-0 scroll-mt-20">
                             room_panel::room_panel(
                                 version: version.clone(),
                                 room_sel: room_sel.clone(),

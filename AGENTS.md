@@ -110,9 +110,14 @@ sibling project `links_tool` uses the same stack and layout.
 - Focus styles on the registry components were changed to shadcn's
   (`focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50`);
   re-apply after `topcoat ui update`.
-- **Never put a transform on an ancestor of a dialog** (that includes the
-  `rise` animation, whose end state is an identity transform): it becomes the
+- **Never put a transform on an ancestor of a dialog**: it becomes the
   containing block of the `position: fixed` overlay. Use `fade-in` there.
+- **No stacking context around dialogs either**: `position: sticky`, a
+  `z-index` on a positioned ancestor, `opacity`/`filter`/`backdrop-filter`, or
+  an animation that keeps applying after it ends. The dialog's `z-50` would then
+  only count inside that ancestor, so the sticky header or a positioned sibling
+  (e.g. the selected room on the plan, `z-10`) is drawn over it. `rise` and
+  `fade-in` use fill mode `backwards` for this reason.
 
 ## Commands
 

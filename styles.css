@@ -277,7 +277,14 @@
 
 /* Shared entrance motion: staggered rise for cards and list items.
    Keep to transform/opacity only (no layout animation). Stagger via inline
-   `animation-delay`; honor reduced-motion below. */
+   `animation-delay`; honor reduced-motion below.
+
+   Fill mode is `backwards`, not `both`: the end values equal the natural
+   ones, and an animation that keeps applying after it ends (`forwards`)
+   leaves the element a stacking context (and, for `rise`, the containing
+   block of `position: fixed` children). Dialogs inside would then sit under
+   the sticky header and under positioned siblings such as a selected room
+   on the plan. */
 @keyframes rise {
   from {
     opacity: 0;
@@ -300,14 +307,13 @@
 
 @layer utilities {
   .rise {
-    animation: rise 0.35s cubic-bezier(0.22, 1, 0.36, 1) both;
+    animation: rise 0.35s cubic-bezier(0.22, 1, 0.36, 1) backwards;
   }
-  /* Opacity only: use on anything that contains dialogs. A transformed
-     ancestor (even an identity transform left by `rise`) becomes the
-     containing block of `position: fixed` children, so dialogs would scroll
-     with the page instead of covering the viewport. */
+  /* Opacity only: use on anything that contains dialogs. While it runs, a
+     transformed ancestor becomes the containing block of `position: fixed`
+     children, so dialogs opened mid-animation would scroll with the page. */
   .fade-in {
-    animation: fade-in 0.35s ease-out both;
+    animation: fade-in 0.35s ease-out backwards;
   }
 }
 
