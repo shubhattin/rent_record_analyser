@@ -2,11 +2,15 @@
 //!
 //! - `PUBLIC_BETTER_AUTH_URL` (required): base URL of the shared Better Auth server
 //!   (e.g. `https://auth.shubhattin.in`). Sessions are resolved there.
+//! - `S3_*` (optional): R2 bucket for renter photos and documents
+//!   ([`crate::utils::storage`]). Without it uploads are refused.
 
 #[derive(Clone, Debug)]
 pub struct EnvConfig {
   /// Shared auth server origin, without a trailing slash.
   pub auth_url: String,
+  /// Object storage for renter files (`None` = not configured).
+  pub storage: Option<crate::utils::storage::Storage>,
 }
 
 fn optional_var(name: &str) -> Option<String> {
@@ -31,6 +35,7 @@ impl EnvConfig {
     })?;
     Ok(Self {
       auth_url: http_origin("PUBLIC_BETTER_AUTH_URL", &raw)?,
+      storage: crate::utils::storage::Storage::from_env()?,
     })
   }
 }

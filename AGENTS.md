@@ -14,21 +14,28 @@ sibling project `links_tool` uses the same stack and layout.
   EXISTS`), so on a database created by the old app `up` only records it.
 - Auth is the shared Better Auth server (`PUBLIC_BETTER_AUTH_URL`, repo
   `my_auth`): no user/session tables here.
-- No JS/TS, no axum, with one exception: `assets/pwa.js` (served as a Topcoat
-  asset) handles the PWA install prompt (`beforeinstallprompt`, the iOS steps
-  dialog), which the runtime expressions can't express. `public/manifest.json`
+- No JS/TS, no axum, with two exceptions (served as Topcoat assets), for what
+  the runtime expressions can't express: `assets/pwa.js` handles the PWA
+  install prompt (`beforeinstallprompt`, the iOS steps dialog), and
+  `assets/cropper.js` the photo/document cropper on `/rooms` (file reading,
+  canvas crop/rotate/resize, WebP encoding, upload). `public/manifest.json`
   and the icons are served by Vercel's CDN, not by the local dev server. Rust toolchain pinned in `rust-toolchain.toml`.
 
 ## Where things go
 
 - `src/app.rs` + `src/app/`: the module tree **is** the URL tree
-  (`module_router!()`): `/` (ledger), `/login` and `/users` (admins only). Keep page functions here.
+  (`module_router!()`): `/` (ledger), `/rooms` (rooms and renters), `/login`
+  and `/users` (admins only). Keep page functions here.
 - `src/views/`: page bodies, their **shards** and procedures (`home`,
   `overview` (Monthly tab + summary tiles), `records_table`, `charts`,
-  `add_record`, `users` (the `/users` page, linked from the account menu)).
-- `src/features/`: server logic with no markup (`auth`, `permissions`, `records`, `theme`)
-  and the form `#[route]`s.
-- `src/entities/`: SeaORM models. `src/utils/`: env config, DB pool.
+  `add_record`, `users` (the `/users` page, linked from the account menu),
+  `rooms` (the `/rooms` page: `plan`, `room_panel`, `renters`, `renter_panel`,
+  `activity`, `widgets`)).
+- `src/features/`: server logic with no markup (`auth`, `permissions`, `records`,
+  `rooms`, `floor_plan`, `theme`), the form `#[route]`s and the upload routes
+  (`uploads`).
+- `src/entities/`: SeaORM models. `src/utils/`: env config, DB pool, R2
+  storage (`storage`).
 - `src/components/`: Topcoat UI components (`topcoat ui add`, tracked in
   `components.toml`) plus app ones (`app_header`, `auth_screens`, `charts`,
   `toast`, `empty`).
@@ -57,10 +64,35 @@ sibling project `links_tool` uses the same stack and layout.
   the approval status.
 - The Records tab filters by type and by approval (`records::Status`).
 
+## Rooms and renters (`/rooms`)
+
+- Room codes are the floor digit + the floor-indexed number (`01`–`07` ground,
+  `11`–`16` first; `012` would be ground-floor room 12). Rooms are seeded by
+  the `m20261224000000_rooms_renters` migration; 11 and 16 start not rentable.
+- Only rooms live in the database. Bathrooms, kitchen, puja room, stairs etc.
+  exist only in the drawing, `features/floor_plan.rs` (feet from each floor's
+  top-left corner; drafted in an external drag/resize editor).
+- Stays (`tenancies`): `start_date = NULL` means since before records,
+  `end_date = NULL` still living there. A room transfer ends one stay and
+  starts another on the same day. A renter is created on the spot when a new
+  name is assigned to a room.
+- Everyone with access sees the page (documents included); admins and adders
+  manage it (`require_adder` in every procedure and upload). Every write adds a
+  `room_activity` row (who did what), shown in Activity and in the panels.
+- Files: `POST /api/rooms/upload?renter=<id>[&document=<id>]` takes the raw
+  file already cropped/resized/encoded by `assets/cropper.js` (WebP, JPEG
+  fallback; PDFs as-is; 4 MB max, magic bytes checked). Objects go to the R2
+  bucket under `rent_record/`; `GET /api/rooms/files/<id>` redirects to a
+  15-minute presigned URL. Deleting rows deletes their objects.
+- After an upload, `cropper.js` clicks the hidden `#rooms-refresh` button (its
+  `value` = the server message), which shows a toast and bumps `version`.
+
 ## Data flow
 
 - Sections that show records are shards (`summary_tiles`, `overview_panel`,
-  `records_panel`, `trends_panel`). Each reads `version`; after a write the
+  `records_panel`, `trends_panel`; on `/rooms`: `rooms_summary`, `rooms_plan`,
+  `rooms_table`, `room_panel`, `renters_list`, `renter_panel`,
+  `activity_panel`). Each reads `version`; after a write the
   browser bumps it and every shard re-renders on the server. "Show more",
   filters and chart ranges are signals read inside the shard, so they re-render
   only that shard. Values read from signals are client input: clamp them.

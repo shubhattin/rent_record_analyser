@@ -8,6 +8,9 @@ publish = false
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 dotenvy = "0.15"
 http = "1"
+# Presigned R2 (S3) requests for renter files, sent with reqwest; random object keys.
+rusty-s3 = "0.12"
+uuid = { version = "1.30", features = ["v4"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 sea-orm = { version = "2.0", default-features = false, features = [
     "macros",
