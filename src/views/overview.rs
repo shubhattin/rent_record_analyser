@@ -169,7 +169,7 @@ struct Tile {
 
 /// Occupancy and the rent agreed with the current renters.
 fn room_tiles(cx: &Cx, rooms: &[RoomInfo]) -> [Tile; 2] {
-  let tr = |text: topcoat::l10n::Translation<'_>| text.resolve(cx).into_owned();
+  let tr = |text: crate::features::lang::Text<'_>| text.resolve(cx).into_owned();
   let count = |state: RoomState| rooms.iter().filter(|r| r.state() == state).count();
   let occupied = count(RoomState::Occupied);
   let vacant = count(RoomState::Vacant);
@@ -210,7 +210,7 @@ fn room_tiles(cx: &Cx, rooms: &[RoomInfo]) -> [Tile; 2] {
 
 /// Net over every month, and recent electricity. `totals` is oldest first.
 fn total_tiles(cx: &Cx, totals: &[MonthTotal]) -> [Tile; 2] {
-  let tr = |text: topcoat::l10n::Translation<'_>| text.resolve(cx).into_owned();
+  let tr = |text: crate::features::lang::Text<'_>| text.resolve(cx).into_owned();
   let recent = &totals[totals.len().saturating_sub(12)..];
   let rent: i64 = recent.iter().map(|t| t.rent).sum();
   let electricity: i64 = recent.iter().map(|t| t.electricity).sum();
@@ -359,7 +359,7 @@ pub async fn figure(cx: &Cx, figure: &Figure) -> Result<impl View> {
 }
 
 fn collection_figures(cx: &Cx, s: &CollectionSummary) -> Vec<Figure> {
-  let tr = |text: topcoat::l10n::Translation<'_>| text.resolve(cx).into_owned();
+  let tr = |text: crate::features::lang::Text<'_>| text.resolve(cx).into_owned();
   let mut figures = vec![
     Figure {
       label: tr(t!(fig_cycle_remaining)),
@@ -415,7 +415,7 @@ fn hold_figures(
   holds: &HoldsSummary,
   cycle_month: &str,
 ) -> Vec<Figure> {
-  let tr = |text: topcoat::l10n::Translation<'_>| text.resolve(cx).into_owned();
+  let tr = |text: crate::features::lang::Text<'_>| text.resolve(cx).into_owned();
   if holds.current_held <= 0 && holds.cycle_net_held <= 0 {
     return Vec::new();
   }

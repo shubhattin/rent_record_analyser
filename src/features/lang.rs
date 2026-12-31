@@ -1,4 +1,4 @@
-//! Interface language (English or Hindi), kept in the `lang` cookie.
+//! Interface language (English, Hindi or Sanskrit), kept in the `lang` cookie.
 //!
 //! [`layer`] reads the cookie on every request (pages, shards, procedures, page
 //! reruns) and puts the [`Lang`] and its [`Locale`] into the context, so `t!`
@@ -10,6 +10,7 @@
 //! browser and then reruns the page in place, so switching keeps the URL and every
 //! signal.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
@@ -36,16 +37,18 @@ pub enum Lang {
   #[default]
   En,
   Hi,
+  Sa,
 }
 
 impl Lang {
-  pub const ALL: [Self; 2] = [Self::En, Self::Hi];
+  pub const ALL: [Self; 3] = [Self::En, Self::Hi, Self::Sa];
 
   /// The cookie value and `<html lang>`.
   pub fn slug(self) -> &'static str {
     match self {
       Self::En => "en",
       Self::Hi => "hi",
+      Self::Sa => "sa",
     }
   }
 
@@ -55,6 +58,7 @@ impl Lang {
     match self {
       Self::En => "English",
       Self::Hi => "हिंदी",
+      Self::Sa => "संस्कृतम्",
     }
   }
 
@@ -63,6 +67,7 @@ impl Lang {
     match self {
       Self::En => "A",
       Self::Hi => "अ",
+      Self::Sa => "सं",
     }
   }
 
@@ -70,6 +75,7 @@ impl Lang {
     match self {
       Self::En => topcoat::l10n::locale!("en"),
       Self::Hi => topcoat::l10n::locale!("hi"),
+      Self::Sa => topcoat::l10n::locale!("sa"),
     }
   }
 
@@ -172,9 +178,63 @@ impl Msg {
   }
 }
 
-impl From<Translation<'static>> for Msg {
-  fn from(translation: Translation<'static>) -> Self {
-    Self::new(move |locale| plain(translation.resolve_in(locale)))
+/// Replaces Devanagari digits (`०`–`९`, which CLDR emits for `sa` numbers) with
+/// Latin digits (`0`–`9`), borrowing unchanged when none are present.
+fn latin_digits(text: Cow<'static, str>) -> Cow<'static, str> {
+  if !text.chars().any(|c| ('\u{0966}'..='\u{096F}').contains(&c)) {
+    return text;
+  }
+  Cow::Owned(
+    text
+      .chars()
+      .map(|c| match c {
+        '\u{0966}'..='\u{096F}' => char::from(b'0' + (c as u32 - 0x0966) as u8),
+        _ => c,
+      })
+      .collect(),
+  )
+}
+
+/// Wrapper around [`Translation`] that normalizes numbers to Latin digits.
+#[derive(Clone)]
+pub struct Text<'a>(pub Translation<'a>);
+
+impl Text<'_> {
+  pub fn resolve(&self, cx: &Cx) -> Cow<'static, str> {
+    latin_digits(self.0.resolve(cx))
+  }
+
+  pub fn resolve_in(&self, locale: &Locale) -> Cow<'static, str> {
+    latin_digits(self.0.resolve_in(locale))
+  }
+
+  fn push(&self, cx: &Cx, parts: &mut topcoat::view::PartsWriter<'_>) {
+    match self.resolve(cx) {
+      Cow::Borrowed(text) => parts.push_static_str(text),
+      Cow::Owned(text) => parts.push_string(text),
+    };
+  }
+}
+
+impl topcoat::view::NodeViewParts for Text<'_> {
+  fn into_view_parts(self, cx: &Cx, parts: &mut topcoat::view::PartsWriter<'_>) {
+    self.push(cx, parts);
+  }
+}
+
+impl topcoat::view::AttributeValueViewParts for Text<'_> {
+  fn attribute_present(&self) -> bool {
+    true
+  }
+
+  fn into_view_parts(self, cx: &Cx, parts: &mut topcoat::view::PartsWriter<'_>) {
+    self.push(cx, parts);
+  }
+}
+
+impl From<Text<'static>> for Msg {
+  fn from(text: Text<'static>) -> Self {
+    Self::new(move |locale| plain(text.resolve_in(locale)))
   }
 }
 
@@ -276,6 +336,7 @@ pub fn intl_locale(cx: &Cx) -> &'static str {
   match lang(cx) {
     Lang::En => "en-IN",
     Lang::Hi => "hi-IN",
+    Lang::Sa => "sa-IN-u-nu-latn",
   }
 }
 
@@ -342,7 +403,9 @@ mod tests {
   fn parses_only_known_slugs() {
     assert_eq!(Lang::parse("en"), Some(Lang::En));
     assert_eq!(Lang::parse("hi"), Some(Lang::Hi));
+    assert_eq!(Lang::parse("sa"), Some(Lang::Sa));
     assert_eq!(Lang::parse("HI"), None);
+    assert_eq!(Lang::parse("SA"), None);
     assert_eq!(Lang::parse("fr"), None);
     assert_eq!(Lang::parse(""), None);
   }
@@ -352,10 +415,10 @@ mod tests {
     assert_eq!(lang(&Cx::new()), Lang::En);
   }
 
-  /// Topcoat shows the key of a message its language lacks, so both languages must
+  /// Topcoat shows the key of a message its language lacks, so all languages must
   /// have the same files, messages and attributes.
   #[test]
-  fn both_languages_have_the_same_messages() {
+  fn all_languages_have_the_same_messages() {
     use std::path::Path;
 
     fn collect(root: &Path, dir: &Path, found: &mut Vec<String>) {
@@ -381,7 +444,7 @@ mod tests {
       }
     }
 
-    let [en, hi] = Lang::ALL.map(|lang| {
+    let [en, hi, sa] = Lang::ALL.map(|lang| {
       let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("l10n")
         .join(lang.slug());
@@ -392,19 +455,23 @@ mod tests {
     });
     assert!(en.len() > 500);
     assert_eq!(en, hi);
+    assert_eq!(en, sa);
   }
 
   #[test]
-  fn dates_in_both_languages() {
+  fn dates_in_all_languages() {
     let en = &test_cx(Lang::En);
     let hi = &test_cx(Lang::Hi);
+    let sa = &test_cx(Lang::Sa);
     let date = NaiveDate::from_ymd_opt(2026, 3, 5).unwrap();
     assert_eq!(plain(month_label(en, "2026-03")), "March 2026");
     assert_eq!(plain(month_label(hi, "2026-03")), "मार्च 2026");
+    assert_eq!(plain(month_label(sa, "2026-03")), "मार्च 2026");
     assert_eq!(plain(short_month_label(en, "2026-11")), "Nov 2026");
     assert_eq!(plain(date_label(en, date)), "5 Mar 2026");
     assert_eq!(plain(day_label(en, date)), "5th Mar");
     assert_eq!(plain(day_label(hi, date)), "5 मार्च");
+    assert_eq!(plain(day_label(sa, date)), "5 मार्च");
     assert_eq!(month_label(en, "soon"), "soon");
   }
 }

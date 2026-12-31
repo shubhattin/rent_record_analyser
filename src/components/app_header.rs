@@ -128,7 +128,7 @@ pub async fn theme_menu(cx: &Cx) -> Result<impl View> {
 const LANG_ICON_DEVA: &str = "M12.62 3.86V11.48H10.91V3.86H9.94V2.46H14.02V3.86ZM6.57 2.32Q7.46 2.32 8.02 2.61Q8.57 2.91 8.83 3.41Q9.08 3.9 9.08 4.52Q9.08 5.61 8.23 6.28Q7.38 6.95 5.63 7.07L5.37 5.76Q6.19 5.66 6.63 5.51Q7.07 5.35 7.25 5.13Q7.43 4.9 7.43 4.58Q7.43 4.17 7.16 3.95Q6.89 3.73 6.4 3.73Q5.94 3.73 5.49 3.86Q5.05 3.99 4.6 4.26L4.12 2.92Q4.65 2.63 5.26 2.47Q5.87 2.32 6.57 2.32ZM9.31 8.31Q9.31 9.44 8.58 10.07Q7.85 10.7 6.64 10.7Q5.71 10.7 4.96 10.31Q4.22 9.93 3.58 9.03Q2.94 8.13 2.33 6.56L3.69 5.92Q4.32 7.61 4.96 8.44Q5.6 9.26 6.45 9.26Q7.02 9.26 7.35 8.97Q7.68 8.68 7.68 8.13Q7.68 7.59 7.3 7.16Q6.91 6.74 6.33 6.4L7.14 6.08L7.99 6.02Q8.21 6.19 8.43 6.41Q8.66 6.63 8.81 6.86L8.95 7.12Q9.12 7.38 9.21 7.68Q9.31 7.98 9.31 8.31ZM9.47 6.37Q10 6.37 10.54 6.26Q11.08 6.16 11.61 5.9L11.67 7.35Q11.22 7.55 10.76 7.64Q10.3 7.72 9.82 7.72Q9.38 7.72 8.93 7.64Q8.48 7.56 8.09 7.45L7.84 6.39L7.98 6.19Q8.31 6.28 8.69 6.33Q9.07 6.37 9.47 6.37Z";
 const LANG_ICON_LATN: &str = "M13.17 21.31 15.95 12.37H18.91L21.68 21.31L21.44 21.68H19.81L19.25 19.79H15.6L15.04 21.68H13.42ZM16.13 18.03H18.72L17.53 14.12H17.32Z";
 
-/// English / Hindi switcher (header and auth screens).
+/// Language switcher (header and auth screens).
 ///
 /// A row writes the `lang` cookie in the browser and sets `chosen`. The server
 /// reads `chosen` below (a tracked read), so the change reruns the page: the
@@ -142,10 +142,10 @@ pub async fn lang_menu(cx: &Cx) -> Result<impl View> {
   // The tracked read that turns a change into a page rerun.
   let _rerun = chosen.get();
   let menu = element_id(cx);
-  // The letter of the current language is drawn solid, the other dimmed.
+  // The letter of the current script is drawn solid, the other dimmed.
   let (deva_opacity, latn_opacity) = match current {
     Lang::En => ("0.5", "1"),
-    Lang::Hi => ("1", "0.5"),
+    Lang::Hi | Lang::Sa => ("1", "0.5"),
   };
 
   Ok(view! {
@@ -188,7 +188,7 @@ pub async fn lang_menu(cx: &Cx) -> Result<impl View> {
                     })
                 >
                     <span
-                        class=(if option == Lang::Hi {
+                        class=(if option != Lang::En {
                             "inline-flex size-5 items-center justify-center rounded-md border border-border bg-muted text-[13px] leading-none font-semibold"
                         } else {
                             "inline-flex size-5 items-center justify-center rounded-md border border-border bg-muted text-xs leading-none font-semibold"

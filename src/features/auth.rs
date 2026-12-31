@@ -25,7 +25,6 @@ use topcoat::{
   Result,
   context::{Cx, context, memoize},
   cookie::{Cookies, SameSite, cookie_store, cookies, time::Duration},
-  l10n::Translation,
   router::{
     content::Form,
     error::{SeeOther, forbidden, internal_server_error, see_other, unauthorized},
@@ -36,7 +35,7 @@ use topcoat::{
 };
 
 use crate::entities::user_permissions;
-use crate::features::lang::Msg;
+use crate::features::lang::{Msg, Text};
 use crate::state::AppState;
 use crate::{msg, t};
 
@@ -140,7 +139,7 @@ impl Access {
     }
   }
 
-  pub fn label(self) -> Translation<'static> {
+  pub fn label(self) -> Text<'static> {
     t!(access_role, role: self.slug())
   }
 
