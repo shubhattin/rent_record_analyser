@@ -132,11 +132,11 @@ sibling project `links_tool` uses the same stack and layout.
 - After an upload, `cropper.js` clicks the hidden `#rooms-refresh` button (its
   `value` = the server message), which shows a toast and bumps `version`.
 
-## Languages (English, Hindi)
+## Languages (English, Hindi, Sanskrit)
 
 - Topcoat's built-in Fluent support (`l10n-fluent`). `messages!` in `src/lib.rs`
-  compiles `l10n/{en,hi}/**/*.ftl` into the binary; the browser only gets finished
-  text. Both languages have the same files and keys (a test compares them). Keys
+  compiles `l10n/{en,hi,sa}/**/*.ftl` into the binary; the browser only gets finished
+  text. All languages have the same files and keys (a test compares them). Keys
   are snake_case and unique per language; reuse a message with `{ other_id }`.
 - **No interface text in Rust or JS.** `t!(key, arg)` in `view!` (text and
   attributes); `tr!(cx, key, …)` gives a `String` for `&str` props, captured
@@ -149,7 +149,7 @@ sibling project `links_tool` uses the same stack and layout.
   amounts as text (`inr()`), or they are grouped like numbers.
 - A sentence around markup or a signal is split into attributes (`.before`,
   `.after`); significant spaces at its ends are written `{ " " }`.
-- The language is the browser-readable, host-only `lang` cookie (`en` / `hi`;
+- The language is the browser-readable, host-only `lang` cookie (`en` / `hi` / `sa`;
   anything else is reset to `en`), read by `features::lang::layer`. That layer is
   registered at `/` **before** `CookieLayer`, so it runs inside it.
 - `lang_menu` writes the cookie, then sets a signal the server reads: a page
@@ -158,6 +158,7 @@ sibling project `links_tool` uses the same stack and layout.
   English helpers in `features::records` (`month_label`, `date_label`, …); pages use
   the ones in `features::lang`.
 - Hindi: prefer pure tatsam-based Hindi and avoid Persian/Arabic words. Latin digits, anusvara spelling, "Rent Record" as is.
+- Sanskrit (`l10n/sa/`): use pañcamākṣara (not anusvāra before sparśa consonants), proper internal and external sandhi (keep short natural joins, avoid overly long merged strings), Latin digits, "Rent Record" as is.
 - New `.ftl` files need `topcoat dev` or a touched source file to be picked up.
 
 ## Data flow

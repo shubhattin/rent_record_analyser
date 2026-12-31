@@ -9,10 +9,10 @@ use topcoat::{
   Result,
   context::Cx,
   cookie::{Cookie, Cookies, SameSite, cookies, time::Duration},
-  l10n::Translation,
   router::{content::Form, error::SeeOther, error::see_other, route},
 };
 
+use crate::features::lang::Text;
 use crate::t;
 
 const COOKIE: &str = "theme";
@@ -36,7 +36,7 @@ impl Theme {
     }
   }
 
-  pub fn label(self) -> Translation<'static> {
+  pub fn label(self) -> Text<'static> {
     t!(theme_option, theme: self.slug())
   }
 

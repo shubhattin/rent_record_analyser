@@ -26,12 +26,12 @@ use crate::entities::{
 };
 use crate::features::audit::{self, Actor, AuditEntry};
 use crate::features::billing::{self, RenterLedger, effective_stay_rent};
+use crate::features::lang::Text;
 use crate::features::lang::{self, Msg};
 use crate::features::records::{date_label, default_month, inr, month_label, parse_month, today};
 use crate::utils::db::{by_id, db_error, now};
 use crate::{msg, t, tr, tr_in};
 use topcoat::context::Cx;
-use topcoat::l10n::Translation;
 
 /// Longest name, label, phone or note accepted.
 const NAME_MAX: usize = 100;
@@ -537,7 +537,7 @@ impl RoomState {
     }
   }
 
-  pub fn label(self) -> Translation<'static> {
+  pub fn label(self) -> Text<'static> {
     t!(room_state, state: self.slug())
   }
 }

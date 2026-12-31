@@ -18,10 +18,20 @@ pub mod views;
 
 pub use app::{AssetSource, init_state, router};
 
-// English and Hindi interface text (`l10n/en/**`, `l10n/hi/**`, same file names
-// in both). Creates `crate::t!`; the request's language comes from
-// `features::lang::layer`.
-topcoat::l10n::fluent::messages!(pub(crate) "l10n/{locale}/**/*.ftl");
+// English, Hindi and Sanskrit interface text (`l10n/{en,hi,sa}/**`, same file
+// names in all). The request's language comes from `features::lang::layer`.
+mod raw_l10n {
+  topcoat::l10n::fluent::messages!(pub(crate) "l10n/{locale}/**/*.ftl");
+}
+
+/// A localized message that renders with Latin digits in every language
+/// (CLDR formats numbers for `sa` with Devanagari digits by default).
+macro_rules! t {
+  ($($message:tt)*) => {
+    $crate::features::lang::Text($crate::raw_l10n::t!($($message)*))
+  };
+}
+pub(crate) use t;
 
 /// `t!` resolved in `cx`'s language, as a `String`: for text passed as `&str`
 /// props, procedure results and errors, or captured by `$(…)` expressions. Without
