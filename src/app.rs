@@ -127,19 +127,22 @@ const IOS_SPLASH_DEVICES: &[(u32, u32, u32)] = &[
   (768, 1024, 2),
 ];
 
+/// Cache-bust version query appended to PWA manifest, icons and splash assets.
+const PWA_ASSET_VERSION: &str = "v=2";
+
 fn ios_splash_links() -> Vec<(String, String)> {
   let mut links = Vec::with_capacity(IOS_SPLASH_DEVICES.len() * 2);
   for &(dw, dh, dpr) in IOS_SPLASH_DEVICES {
     let pw = dw * dpr;
     let ph = dh * dpr;
     links.push((
-      format!("/img/splash/splash_{pw}x{ph}.png"),
+      format!("/img/splash/splash_{pw}x{ph}.png?{PWA_ASSET_VERSION}"),
       format!(
         "(device-width: {dw}px) and (device-height: {dh}px) and (-webkit-device-pixel-ratio: {dpr}) and (orientation: portrait)"
       ),
     ));
     links.push((
-      format!("/img/splash/splash_{ph}x{pw}.png"),
+      format!("/img/splash/splash_{ph}x{pw}.png?{PWA_ASSET_VERSION}"),
       format!(
         "(device-width: {dw}px) and (device-height: {dh}px) and (-webkit-device-pixel-ratio: {dpr}) and (orientation: landscape)"
       ),
@@ -164,13 +167,13 @@ async fn root(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                 content="Rent record: payments, electricity bills and trends"
             >
             <title>"Rent Record"</title>
-            <link rel="icon" href="/favicon.ico" sizes="48x48">
-            <link rel="icon" href="/favicon.svg" type="image/svg+xml">
-            <link rel="manifest" href="/manifest.json">
+            <link rel="icon" href="/favicon.ico?v=2" sizes="48x48">
+            <link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
+            <link rel="manifest" href="/manifest.json?v=2">
             <link
                 rel="apple-touch-icon"
                 sizes="180x180"
-                href="/img/apple-touch-icon.png"
+                href="/img/apple-touch-icon.png?v=2"
             >
             <meta name="apple-mobile-web-app-capable" content="yes">
             <meta
@@ -264,14 +267,20 @@ mod tests {
     assert!(icons.iter().any(|i| i["purpose"] == "any"));
     assert!(icons.iter().any(|i| i["purpose"] == "maskable"));
     for icon in icons {
-      let src = icon["src"].as_str().unwrap().trim_start_matches('/');
+      let src = icon["src"]
+        .as_str()
+        .unwrap()
+        .split('?')
+        .next()
+        .unwrap()
+        .trim_start_matches('/');
       assert!(public.join(src).is_file(), "missing manifest icon: {src}");
     }
 
     let splash = ios_splash_links();
     assert!(!splash.is_empty());
     for (href, media) in &splash {
-      let rel = href.trim_start_matches('/');
+      let rel = href.split('?').next().unwrap().trim_start_matches('/');
       assert!(public.join(rel).is_file(), "missing splash asset: {rel}");
       assert!(
         media.contains("orientation: portrait") || media.contains("orientation: landscape"),
