@@ -44,22 +44,37 @@ pub async fn google_icon(cx: &Cx) -> Result<impl View> {
 })
 }
 
-/// Brand mark: a house in a gradient tile.
+/// Brand mark: Solar Dusk charcoal tile with the solar-amber roof + ₹ emblem.
 #[component]
 pub async fn brand_mark(cx: &Cx, #[default] large: bool) -> Result<impl View> {
   let (tile, glyph) = if large {
-    ("size-12 rounded-2xl", "size-6")
+    ("size-12 rounded-2xl", "size-8")
   } else {
-    ("size-8 rounded-lg", "size-4")
+    ("size-8 rounded-lg", "size-5")
   };
   Ok(view! {
     <span
         class=(topcoat::view::class!(
-            "brand-gradient inline-flex shrink-0 items-center justify-center text-primary-foreground shadow-md",
+            "inline-flex shrink-0 items-center justify-center bg-[radial-gradient(circle_at_50%_50%,#3d2616_0%,#1c1917_75%)] text-[#f58c2e] ring-1 ring-[#f58c2e]/25 shadow-md",
             tile,
         ))
     >
-        icon(data: iconify_icon!("lucide:house"), attrs: attributes! { class=(glyph) })
+        <svg
+            viewBox="0 0 512 512"
+            class=(glyph)
+            fill="none"
+            stroke="currentColor"
+            stroke-width="30"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            focusable="false"
+        >
+            <path d="M 114 246 L 246 134 Q 256 126 266 134 L 398 246"></path>
+            <path d="M 200 236 H 312"></path>
+            <path d="M 200 282 H 312"></path>
+            <path d="M 238 236 C 292 236 292 326 206 326 L 284 392"></path>
+        </svg>
     </span>
 })
 }

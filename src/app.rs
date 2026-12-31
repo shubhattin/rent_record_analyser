@@ -96,9 +96,62 @@ pub fn router(state: AppState, assets: AssetSource) -> Router {
     .build()
 }
 
+/// iOS / iPadOS logical screen dimensions `(device-width, device-height, dpr)`
+/// for `apple-touch-startup-image` (emitted for both portrait and landscape).
+/// iOS keeps `device-width`/`device-height` in portrait order even in landscape;
+/// only `orientation` and the image pixel dimensions swap.
+const IOS_SPLASH_DEVICES: &[(u32, u32, u32)] = &[
+  // iPhones (17/16/Air down to SE)
+  (440, 956, 3),
+  (420, 912, 3),
+  (402, 874, 3),
+  (430, 932, 3),
+  (393, 852, 3),
+  (428, 926, 3),
+  (390, 844, 3),
+  (375, 812, 3),
+  (414, 896, 3),
+  (414, 896, 2),
+  (414, 736, 3),
+  (375, 667, 2),
+  (320, 568, 2),
+  // iPads (Pro 13"/12.9"/11"/10.5", Air, standard, mini)
+  (1032, 1376, 2),
+  (1024, 1366, 2),
+  (834, 1210, 2),
+  (834, 1194, 2),
+  (820, 1180, 2),
+  (834, 1112, 2),
+  (810, 1080, 2),
+  (744, 1133, 2),
+  (768, 1024, 2),
+];
+
+fn ios_splash_links() -> Vec<(String, String)> {
+  let mut links = Vec::with_capacity(IOS_SPLASH_DEVICES.len() * 2);
+  for &(dw, dh, dpr) in IOS_SPLASH_DEVICES {
+    let pw = dw * dpr;
+    let ph = dh * dpr;
+    links.push((
+      format!("/img/splash/splash_{pw}x{ph}.png"),
+      format!(
+        "(device-width: {dw}px) and (device-height: {dh}px) and (-webkit-device-pixel-ratio: {dpr}) and (orientation: portrait)"
+      ),
+    ));
+    links.push((
+      format!("/img/splash/splash_{ph}x{pw}.png"),
+      format!(
+        "(device-width: {dw}px) and (device-height: {dh}px) and (-webkit-device-pixel-ratio: {dpr}) and (orientation: landscape)"
+      ),
+    ));
+  }
+  links
+}
+
 #[layout]
 async fn root(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
   let theme = theme(cx);
+  let splash_links = ios_splash_links();
   Ok(view! {
     <!DOCTYPE html>
     <html lang="en" class=(theme.html_class()) style=(theme.color_scheme())>
@@ -111,13 +164,34 @@ async fn root(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
                 content="Rent record: payments, electricity bills and trends"
             >
             <title>"Rent Record"</title>
-            <link rel="icon" href="/favicon.ico">
+            <link rel="icon" href="/favicon.ico" sizes="48x48">
+            <link rel="icon" href="/favicon.svg" type="image/svg+xml">
             <link rel="manifest" href="/manifest.json">
-            <link rel="apple-touch-icon" href="/img/icon_192.png">
+            <link
+                rel="apple-touch-icon"
+                sizes="180x180"
+                href="/img/apple-touch-icon.png"
+            >
             <meta name="apple-mobile-web-app-capable" content="yes">
+            <meta
+                name="apple-mobile-web-app-status-bar-style"
+                content="black-translucent"
+            >
             <meta name="mobile-web-app-capable" content="yes">
             <meta name="apple-mobile-web-app-title" content="Rent">
-            <meta name="theme-color" content="#2b2523">
+            <meta
+                name="theme-color"
+                content="#fbf8f3"
+                media="(prefers-color-scheme: light)"
+            >
+            <meta
+                name="theme-color"
+                content="#1c1917"
+                media="(prefers-color-scheme: dark)"
+            >
+            for (href, media) in &splash_links {
+                <link rel="apple-touch-startup-image" href=(href) media=(media)>
+            }
             // Solar Dusk theme fonts (styles.css `--font-sans` / `--font-mono`).
             <link rel="preconnect" href="https://fonts.googleapis.com">
             <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
@@ -157,4 +231,52 @@ pub async fn home(cx: &Cx) -> Result<impl View> {
     return Err(redirect("/?tab=monthly").into());
   }
   Ok(view! { home_view(viewer: viewer, initial_tab: tab) })
+}
+
+#[cfg(test)]
+mod tests {
+  use std::path::Path;
+
+  use super::ios_splash_links;
+
+  #[test]
+  fn pwa_icons_and_splash_assets_exist() {
+    let public = Path::new(env!("CARGO_MANIFEST_DIR")).join("public");
+
+    for rel in [
+      "favicon.ico",
+      "favicon.svg",
+      "manifest.json",
+      "img/apple-touch-icon.png",
+      "img/icon_128.png",
+      "img/icon_192.png",
+      "img/icon_512.png",
+      "img/icon_maskable_192.png",
+      "img/icon_maskable_512.png",
+    ] {
+      assert!(public.join(rel).is_file(), "missing PWA asset: {rel}");
+    }
+
+    let manifest: serde_json::Value =
+      serde_json::from_str(&std::fs::read_to_string(public.join("manifest.json")).unwrap())
+        .unwrap();
+    let icons = manifest["icons"].as_array().unwrap();
+    assert!(icons.iter().any(|i| i["purpose"] == "any"));
+    assert!(icons.iter().any(|i| i["purpose"] == "maskable"));
+    for icon in icons {
+      let src = icon["src"].as_str().unwrap().trim_start_matches('/');
+      assert!(public.join(src).is_file(), "missing manifest icon: {src}");
+    }
+
+    let splash = ios_splash_links();
+    assert!(!splash.is_empty());
+    for (href, media) in &splash {
+      let rel = href.trim_start_matches('/');
+      assert!(public.join(rel).is_file(), "missing splash asset: {rel}");
+      assert!(
+        media.contains("orientation: portrait") || media.contains("orientation: landscape"),
+        "splash media missing orientation: {media}"
+      );
+    }
+  }
 }
