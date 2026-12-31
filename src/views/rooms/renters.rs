@@ -1,6 +1,6 @@
 //! The Renters list: search, current / past / all, and (admins and adders)
-//! "New renter" for someone not in a room yet. Picking a renter opens them in
-//! the renter panel.
+//! "New renter" for someone not in a room yet. Who owes or has paid ahead gets a
+//! balance badge. Picking a renter opens them in the renter panel.
 
 use topcoat::{
   Result,
@@ -17,11 +17,13 @@ use crate::components::form_dialog::form_dialog;
 use crate::components::input::input;
 use crate::components::segments::segments;
 use crate::components::toast::Toast;
+use crate::features::audit::Actor;
 use crate::features::auth::{require_access, require_adder};
-use crate::features::records::date_label;
+use crate::features::billing;
+use crate::features::records::{date_label, default_month, today};
 use crate::features::rooms::{self, RenterInput};
 use crate::state::AppState;
-use crate::views::rooms::widgets::renter_fields;
+use crate::views::rooms::widgets::{balance_badge, renter_fields};
 
 #[procedure]
 async fn create_renter_proc(
@@ -30,6 +32,7 @@ async fn create_renter_proc(
   phone: String,
   dob: String,
   age: String,
+  opening_balance: String,
   notes: String,
 ) -> Result<std::result::Result<i32, String>> {
   let viewer = require_adder(cx).await?;
@@ -40,9 +43,10 @@ async fn create_renter_proc(
     dob,
     age,
     notes,
+    opening_balance,
   };
   Ok(
-    rooms::create_renter(db, &viewer.user.id, &input)
+    rooms::create_renter(db, Actor::from_viewer(viewer), &input)
       .await
       .map(|(id, _)| id),
   )
@@ -97,6 +101,9 @@ pub async fn renters_list(
         || r.rooms.iter().any(|c| c == &text)
     })
     .collect();
+  let ledgers = billing::all_renter_ledgers(db, &default_month(today()))
+    .await
+    .unwrap_or_default();
 
   // New renter.
   let n_open = signal(cx, || false);
@@ -106,6 +113,7 @@ pub async fn renters_list(
   let n_phone = signal(cx, String::new);
   let n_dob = signal(cx, String::new);
   let n_age = signal(cx, String::new);
+  let n_opening = signal(cx, String::new);
   let n_notes = signal(cx, String::new);
 
   Ok(view! {
@@ -142,6 +150,7 @@ pub async fn renters_list(
                             n_phone.set("".to_owned());
                             n_dob.set("".to_owned());
                             n_age.set("".to_owned());
+                            n_opening.set("".to_owned());
                             n_notes.set("".to_owned());
                             n_error.set("".to_owned());
                             n_open.set(true);
@@ -181,6 +190,9 @@ pub async fn renters_list(
                     #[key(row.renter.id)]
                     for row in &rows {
                         let id = row.renter.id;
+                        let balance = ledgers
+                            .get(&id)
+                            .and_then(|l| balance_badge(l.balance));
                         let photo = row.photo.map(|p| format!("/api/rooms/files/{p}"));
                         let where_ = if !row.rooms.is_empty() {
                             format!("Room {}", row.rooms.join(", "))
@@ -203,7 +215,7 @@ pub async fn renters_list(
                                 @click=$(|_e: Event| {
                                     renter_sel.set(id);
                                     let _js = raw!(
-                                        "(() => { if (window.innerWidth < 1024) document.getElementById('renter-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); })()",
+                                        "(() => { window.history.replaceState(null, '', '/rooms?view=renters&renter=' + ${id}.toString()); if (window.innerWidth < 1024) document.getElementById('renter-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); })()",
                                         (),
                                     );
                                 })
@@ -234,6 +246,15 @@ pub async fn renters_list(
                                         }
                                     </span>
                                 </span>
+                                if let Some((text, tone)) = &balance {
+                                    <span
+                                        class=(format!(
+                                            "shrink-0 rounded-md border px-1.5 py-0.5 text-xs font-medium tabular-nums {tone}",
+                                        ))
+                                    >
+                                        (text)
+                                    </span>
+                                }
                                 if row.documents > 0 {
                                     <span
                                         class="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground"
@@ -279,12 +300,18 @@ pub async fn renters_list(
                     n_phone.get(),
                     n_dob.get(),
                     n_age.get(),
+                    n_opening.get(),
                     n_notes.get(),
                 ).await;
                 n_saving.set(false);
                 if result.is_ok() {
                     n_open.set(false);
-                    renter_sel.set(result.unwrap());
+                    let new_id = result.unwrap();
+                    renter_sel.set(new_id);
+                    let _js = raw!(
+                        "window.history.replaceState(null, '', '/rooms?view=renters&renter=' + ${new_id}.toString())",
+                        (),
+                    );
                     toast.set(
                         Toast {
                             seq: toast.get().seq + 1,
@@ -306,6 +333,7 @@ pub async fn renters_list(
             phone: &n_phone,
             dob: &n_dob,
             age: &n_age,
+            opening_balance: &n_opening,
             notes: &n_notes,
             examples: true
         )

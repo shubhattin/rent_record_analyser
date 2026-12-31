@@ -32,7 +32,10 @@ use crate::components::table::{
   table, table_body, table_cell, table_head, table_header, table_row,
 };
 use crate::components::toast::{Toast, toaster};
-use crate::features::auth::{UserSearch, Viewer, require_admin, search_users, user_profiles};
+use crate::features::audit::Actor;
+use crate::features::auth::{
+  UserSearch, Viewer, require_admin, search_users, user_names, user_profiles,
+};
 use crate::features::permissions::{self, GRANTABLE, ROLES, role_label};
 use crate::features::records::date_label;
 use crate::state::AppState;
@@ -74,9 +77,20 @@ async fn set_user_access(
   user_id: String,
   role: String,
 ) -> Result<std::result::Result<String, String>> {
-  require_admin(cx).await?;
+  let viewer = require_admin(cx).await?;
   let state = context::<AppState>(cx);
-  Ok(permissions::set_role(&state.db, &user_id, &role).await)
+  let names = user_names(cx, &[user_id.as_str()]).await;
+  let target_name = names.get(&user_id).map(String::as_str);
+  Ok(
+    permissions::set_role(
+      &state.db,
+      Actor::from_viewer(viewer),
+      &user_id,
+      target_name,
+      &role,
+    )
+    .await,
+  )
 }
 
 #[procedure]
@@ -85,7 +99,7 @@ async fn add_user_access(
   user_id: String,
   role: String,
 ) -> Result<std::result::Result<String, String>> {
-  require_admin(cx).await?;
+  let viewer = require_admin(cx).await?;
   let state = context::<AppState>(cx);
   // Only real, non-admin, non-banned auth-server users can be added.
   let ids = [user_id.as_str()];
@@ -101,10 +115,19 @@ async fn add_user_access(
   )
   .await;
   Ok(match found {
-    Ok(page) if page.users.iter().any(|u| u.id == user_id) => {
-      permissions::add(&state.db, &user_id, &role).await
-    }
-    Ok(_) => Err("This user can't be added.".to_owned()),
+    Ok(page) => match page.users.iter().find(|u| u.id == user_id) {
+      Some(user) => {
+        permissions::add(
+          &state.db,
+          Actor::from_viewer(viewer),
+          &user_id,
+          Some(user.name.as_str()),
+          &role,
+        )
+        .await
+      }
+      None => Err("This user can't be added.".to_owned()),
+    },
     Err(e) => Err(e),
   })
 }
@@ -114,9 +137,11 @@ async fn remove_user_access(
   cx: &Cx,
   user_id: String,
 ) -> Result<std::result::Result<String, String>> {
-  require_admin(cx).await?;
+  let viewer = require_admin(cx).await?;
   let state = context::<AppState>(cx);
-  Ok(permissions::remove(&state.db, &user_id).await)
+  let names = user_names(cx, &[user_id.as_str()]).await;
+  let target_name = names.get(&user_id).map(String::as_str);
+  Ok(permissions::remove(&state.db, Actor::from_viewer(viewer), &user_id, target_name).await)
 }
 
 /// The user picked in the add dialog.

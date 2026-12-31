@@ -1,11 +1,17 @@
 //! The side panel for the selected room (`room_sel`): its state, who lives
 //! there now, past stays and recent activity. Admins and adders also get:
 //!
-//! - **Add renter**: an existing renter or a new one (created on the spot),
-//!   with an optional start date (empty = since before records) and terms.
-//! - Per current stay: edit, move to another room (ends this stay and starts
-//!   one there on the same day), move out, delete (for mistakes).
-//! - **Room settings**: for rent or not, what the room is used for, notes.
+//! - **Add renter**: an existing renter or a new one (created on the spot, with
+//!   an opening balance), with an optional start date (empty = since before
+//!   records), the first billed month and terms.
+//! - Per current stay: edit, change the rent from a month on, move to another
+//!   room (ends this stay and starts one there on the same day), move out, delete
+//!   (for mistakes).
+//! - **Room settings**: for rent or not, what the room is used for, the default
+//!   rent, notes.
+//!
+//! Months left empty in "Move out" and "Move to another room" are worked out on
+//! the server from the date (and never bill a month for both rooms).
 
 use std::collections::HashMap;
 
@@ -17,6 +23,7 @@ use topcoat::{
   view::{View, ViewExt, attributes, component, element_id, view},
 };
 
+use crate::components::app_header::initials;
 use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
 use crate::components::dropdown_menu::{
   dropdown_menu, dropdown_menu_content, dropdown_menu_item, dropdown_menu_separator,
@@ -25,20 +32,24 @@ use crate::components::dropdown_menu::{
 use crate::components::empty::empty;
 use crate::components::floating::FloatingAlign;
 use crate::components::form_dialog::{Tone, form_dialog, submit};
+use crate::components::input::input;
+use crate::components::label::label;
 use crate::components::segments::{Choice, switch};
 use crate::components::toast::Toast;
 use crate::entities::tenancies;
-use crate::features::auth::{require_access, require_adder, user_names};
+use crate::features::audit::Actor;
+use crate::features::auth::{require_access, require_adder, require_admin, user_names};
+use crate::features::billing::{default_billing_end_month, month_of};
 use crate::features::floor_plan::floor_name;
-use crate::features::records::{date_label, inr, today};
+use crate::features::records::{date_label, default_month, inr, today};
 use crate::features::rooms::{
   self, ActivityScope, AssignInput, RoomInput, RoomState, StayInput, TermsInput, period_label,
 };
 use crate::state::AppState;
 use crate::views::rooms::activity::activity_list;
 use crate::views::rooms::widgets::{
-  Answer, date_value, notes_field, num_value, select_field, state_badge, state_icon, terms_fields,
-  text_field,
+  Answer, billing_label, date_value, money_field, notes_field, num_value, opening_balance_field,
+  rent_history, rent_text, select_field, state_badge, state_icon, terms_fields, text_field,
 };
 
 // ---------------------------------------------------------------------------
@@ -51,6 +62,7 @@ async fn update_room_proc(
   code: String,
   rentable: bool,
   usage: String,
+  default_rent: String,
   notes: String,
 ) -> Result<Answer> {
   let viewer = require_adder(cx).await?;
@@ -59,8 +71,9 @@ async fn update_room_proc(
     rentable,
     usage,
     notes,
+    default_rent,
   };
-  Ok(rooms::update_room(db, &viewer.user.id, &code, &input).await)
+  Ok(rooms::update_room(db, Actor::from_viewer(viewer), &code, &input).await)
 }
 
 #[procedure]
@@ -71,20 +84,28 @@ async fn assign_proc(
   renter_id: String,
   new_name: String,
   new_phone: String,
+  new_opening_balance: String,
   start: String,
+  billing_start_month: String,
   rent: String,
   deposit: String,
   occupants: String,
   notes: String,
 ) -> Result<Answer> {
   let viewer = require_adder(cx).await?;
+  // "0" is a new renter; empty means nobody was picked from the list.
+  if renter_id.trim().is_empty() {
+    return Ok(Err("Select a renter from the list".to_owned()));
+  }
   let db = &context::<AppState>(cx).db;
   let input = AssignInput {
     room_code: code,
     renter_id: renter_id.trim().parse().unwrap_or(0).max(0),
     new_name,
     new_phone,
+    new_opening_balance,
     start,
+    billing_start_month,
     terms: TermsInput {
       monthly_rent: rent,
       deposit,
@@ -92,7 +113,7 @@ async fn assign_proc(
       notes,
     },
   };
-  Ok(rooms::assign(db, &viewer.user.id, &input).await)
+  Ok(rooms::assign(db, Actor::from_viewer(viewer), &input).await)
 }
 
 #[procedure]
@@ -102,6 +123,8 @@ async fn update_stay_proc(
   id: i32,
   start: String,
   end: String,
+  billing_start_month: String,
+  billing_end_month: String,
   rent: String,
   deposit: String,
   occupants: String,
@@ -112,6 +135,8 @@ async fn update_stay_proc(
   let input = StayInput {
     start,
     end,
+    billing_start_month,
+    billing_end_month,
     terms: TermsInput {
       monthly_rent: rent,
       deposit,
@@ -119,44 +144,92 @@ async fn update_stay_proc(
       notes,
     },
   };
-  Ok(rooms::update_stay(db, &viewer.user.id, id, &input).await)
+  Ok(rooms::update_stay(db, Actor::from_viewer(viewer), id, &input).await)
 }
 
 #[procedure]
-async fn end_stay_proc(cx: &Cx, id: i32, date: String) -> Result<Answer> {
+async fn end_stay_proc(cx: &Cx, id: i32, date: String, billing_end: String) -> Result<Answer> {
   let viewer = require_adder(cx).await?;
   let db = &context::<AppState>(cx).db;
-  Ok(rooms::end_stay(db, &viewer.user.id, id, &date).await)
+  Ok(rooms::end_stay(db, Actor::from_viewer(viewer), id, &date, &billing_end).await)
 }
 
 #[procedure]
-async fn transfer_proc(cx: &Cx, id: i32, to: String, date: String) -> Result<Answer> {
+#[allow(clippy::too_many_arguments)]
+async fn transfer_proc(
+  cx: &Cx,
+  id: i32,
+  to: String,
+  date: String,
+  old_billing_end: String,
+  new_billing_start: String,
+  new_rent: String,
+) -> Result<Answer> {
   let viewer = require_adder(cx).await?;
   let db = &context::<AppState>(cx).db;
-  Ok(rooms::transfer(db, &viewer.user.id, id, &to, &date).await)
+  Ok(
+    rooms::transfer(
+      db,
+      Actor::from_viewer(viewer),
+      id,
+      &to,
+      &date,
+      &old_billing_end,
+      &new_billing_start,
+      &new_rent,
+    )
+    .await,
+  )
+}
+
+#[procedure]
+async fn set_rent_change_proc(
+  cx: &Cx,
+  stay_id: i32,
+  effective_month: String,
+  new_rent: String,
+  reason: String,
+) -> Result<Answer> {
+  let viewer = require_adder(cx).await?;
+  let db = &context::<AppState>(cx).db;
+  Ok(
+    rooms::set_rent_change(
+      db,
+      Actor::from_viewer(viewer),
+      stay_id,
+      &effective_month,
+      &new_rent,
+      &reason,
+    )
+    .await,
+  )
+}
+
+#[procedure]
+async fn delete_rent_change_proc(cx: &Cx, id: i32) -> Result<Answer> {
+  let viewer = require_admin(cx).await?;
+  let db = &context::<AppState>(cx).db;
+  Ok(rooms::delete_rent_change(db, Actor::from_viewer(viewer), id).await)
 }
 
 #[procedure]
 async fn delete_stay_proc(cx: &Cx, id: i32) -> Result<Answer> {
-  let viewer = require_adder(cx).await?;
+  let viewer = require_admin(cx).await?;
   let db = &context::<AppState>(cx).db;
-  Ok(rooms::delete_stay(db, &viewer.user.id, id).await)
+  Ok(rooms::delete_stay(db, Actor::from_viewer(viewer), id).await)
 }
 
 // ---------------------------------------------------------------------------
 // View
 // ---------------------------------------------------------------------------
 
-/// Rent · deposit · people, for a stay.
-fn terms_line(stay: &tenancies::Model) -> String {
-  let mut parts = Vec::new();
-  if let Some(rent) = stay.monthly_rent {
-    parts.push(format!("{}/mo", inr(rent.into())));
-  }
-  if let Some(deposit) = stay.deposit {
+/// Rent now · deposit · people, for a stay.
+fn terms_line(stay: &rooms::Stay) -> String {
+  let mut parts = vec![format!("{}/mo", inr(stay.current_rent.into()))];
+  if let Some(deposit) = stay.stay.deposit {
     parts.push(format!("{} deposit", inr(deposit.into())));
   }
-  if let Some(n) = stay.occupants {
+  if let Some(n) = stay.stay.occupants {
     parts.push(if n == 1 {
       "1 person".to_owned()
     } else {
@@ -164,6 +237,15 @@ fn terms_line(stay: &tenancies::Model) -> String {
     });
   }
   parts.join(" · ")
+}
+
+/// Suggested month for a rent change: this month, within what the stay is billed.
+fn change_month(stay: &tenancies::Model) -> String {
+  let mut month = month_of(today());
+  if let Some(end) = &stay.billing_end_month {
+    month = month.min(end.trim().to_owned());
+  }
+  month.max(stay.billing_start_month.trim().to_owned())
 }
 
 /// Small key/value line.
@@ -177,6 +259,219 @@ async fn fact(cx: &Cx, title: &str, value: &str) -> Result<impl View> {
 })
 }
 
+/// A renter's name; a click opens them on the Renters tab, also in the address so
+/// that a reload stays there.
+#[component]
+async fn renter_link(
+  cx: &Cx,
+  id: i32,
+  name: &str,
+  renter_sel: &Signal<i32>,
+  mode: &Signal<String>,
+) -> Result<impl View> {
+  Ok(view! {
+    <button
+        type="button"
+        class="w-fit max-w-full cursor-pointer truncate text-left font-medium underline-offset-4 hover:underline"
+        @click=$(|_e: Event| {
+            renter_sel.set(id);
+            mode.set("renters".to_owned());
+            let _js = raw!(
+                "window.history.replaceState(null, '', '/rooms?view=renters&renter=' + encodeURIComponent(${id}.toString()))",
+                (),
+            );
+        })
+    >
+        (name)
+    </button>
+})
+}
+
+/// Someone who can be added to the room.
+struct Candidate {
+  id: String,
+  name: String,
+  phone: Option<String>,
+  rooms: Vec<String>,
+  /// Shown when they have no room now.
+  no_room: &'static str,
+  /// What the search looks in, see [`search_text`].
+  haystack: String,
+}
+
+impl Candidate {
+  fn new(row: &rooms::RenterRow) -> Self {
+    let phone = row.renter.phone.clone();
+    let rooms: Vec<String> = row.rooms.iter().map(|c| format!("Room {c}")).collect();
+    Self {
+      id: row.renter.id.to_string(),
+      haystack: search_text(&row.renter.name, phone.as_deref(), &rooms),
+      name: row.renter.name.clone(),
+      phone,
+      rooms,
+      no_room: if row.has_stays {
+        "Moved out"
+      } else {
+        "No room"
+      },
+    }
+  }
+
+  /// `Ram Kumar · 98765 43210 · Room 03`
+  fn summary(&self) -> String {
+    let mut parts = vec![self.name.as_str()];
+    parts.extend(self.phone.as_deref());
+    if self.rooms.is_empty() {
+      parts.push(self.no_room);
+    }
+    parts.extend(self.rooms.iter().map(String::as_str));
+    parts.join(" · ")
+  }
+}
+
+/// Lowercase without any spaces, so that a phone number is found however it is
+/// grouped. The browser does the same to the query ([`matches`]).
+fn squash(text: &str) -> String {
+  text.split_whitespace().collect::<String>().to_lowercase()
+}
+
+/// One squashed line per field: a query, having no line breaks, matches within one.
+fn search_text(name: &str, phone: Option<&str>, rooms: &[String]) -> String {
+  let fields = std::iter::once(name)
+    .chain(phone)
+    .chain(rooms.iter().map(String::as_str));
+  fields.map(squash).collect::<Vec<_>>().join("\n")
+}
+
+/// Whether `text` (from [`search_text`]) contains the query, compared to `wanted`:
+/// `:hidden` needs "doesn't match" for a row and "matches" for the empty message.
+fn matches(search: &Signal<String>, text: String, wanted: bool) -> topcoat::runtime::Expr<bool> {
+  topcoat::runtime::expr!({
+    let typed = search.get();
+    let query = raw!(
+      "new (${typed}.constructor)(${typed}.toString().replace(/\\s+/g, '').toLowerCase())",
+      squash(&typed)
+    );
+    text.contains(query.trim()) == wanted
+  })
+}
+
+/// The searchable list of existing renters; `value` is the id picked.
+#[component]
+async fn renter_picker(
+  cx: &Cx,
+  candidates: &[Candidate],
+  value: &Signal<String>,
+  /// Text of the picked one, set together with `value`.
+  picked: &Signal<String>,
+  search: &Signal<String>,
+) -> Result<impl View> {
+  let everyone = candidates
+    .iter()
+    .map(|c| c.haystack.as_str())
+    .collect::<Vec<_>>()
+    .join("\n");
+  Ok(view! {
+    label(attrs: attributes! { for="assign-renter-search" }, "Renter")
+    <div class="relative">
+        icon(
+            data: iconify_icon!("lucide:search"),
+            attrs: attributes! {
+                class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
+            }
+        )
+        input(
+            attrs: attributes! {
+                id="assign-renter-search"
+                type="search"
+                class="pl-9"
+                placeholder="Search by name, phone or room…"
+                autocomplete="off"
+                :value=$(search.get())
+                @input=$(|e: Event| search.set(e.target.value))
+            }
+        )
+    </div>
+    <div
+        role="group"
+        aria-label="Renters"
+        class="max-h-52 divide-y overflow-y-auto rounded-lg border bg-background/60"
+    >
+        #[key(&candidate.id)]
+        for candidate in candidates {
+            let id = candidate.id.clone();
+            let id_pressed = id.clone();
+            let id_check = id.clone();
+            let haystack = candidate.haystack.clone();
+            let summary = candidate.summary();
+            <button
+                type="button"
+                class="flex w-full cursor-pointer items-center gap-3 px-3 py-2 text-left transition-colors outline-none hover:bg-muted/50 focus-visible:bg-muted aria-pressed:bg-primary/10"
+                :hidden=(matches(search, haystack, false))
+                :aria-pressed=$(if value.get() == id_pressed { "true" } else { "false" })
+                @click=$(|_e: Event| {
+                    value.set(id.clone());
+                    picked.set(summary.clone());
+                })
+            >
+                <span
+                    class="inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold text-primary"
+                >
+                    (initials(&candidate.name))
+                </span>
+                <span class="flex min-w-0 flex-1 flex-col gap-0.5">
+                    <span class="truncate text-sm font-medium">(&candidate.name)</span>
+                    <span
+                        class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
+                    >
+                        if let Some(phone) = &candidate.phone {
+                            <span class="tabular-nums">(phone)</span>
+                        }
+                        for room in &candidate.rooms {
+                            <span
+                                class="rounded-md border border-primary/30 bg-primary/10 px-1.5 font-medium text-primary tabular-nums"
+                            >
+                                (room)
+                            </span>
+                        }
+                        if candidate.rooms.is_empty() {
+                            <span class="rounded-md border bg-muted px-1.5 font-medium">
+                                (candidate.no_room)
+                            </span>
+                        }
+                    </span>
+                </span>
+                <span class="contents" :hidden=$(value.get() != id_check)>
+                    icon(
+                        data: iconify_icon!("lucide:check"),
+                        attrs: attributes! { class="size-4 shrink-0 text-primary" }
+                    )
+                </span>
+            </button>
+        }
+        <p
+            class="px-3 py-4 text-center text-sm text-muted-foreground"
+            :hidden=(matches(search, everyone, true))
+        >
+            "No one matches. Try another name, or add a new renter."
+        </p>
+    </div>
+    <p class="text-xs text-muted-foreground" :hidden=$(!value.get().is_empty())>
+        "Select a renter from the list"
+    </p>
+    <p
+        class="inline-flex w-fit max-w-full items-center gap-1.5 rounded-md border border-primary/30 bg-primary/10 px-2 py-1 text-xs font-medium text-primary"
+        :hidden=$(value.get().is_empty())
+    >
+        icon(
+            data: iconify_icon!("lucide:user-round-check"),
+            attrs: attributes! { class="size-3.5 shrink-0" }
+        )
+        <span class="truncate">$(picked.get())</span>
+    </p>
+})
+}
+
 #[shard]
 pub async fn room_panel(
   cx: &Cx,
@@ -187,6 +482,7 @@ pub async fn room_panel(
   toast: Signal<Toast>,
 ) -> Result<impl View> {
   let viewer = require_access(cx).await?;
+  let is_admin = viewer.access.is_admin();
   let can_manage = viewer.access.can_add();
   let _ = version.get();
   let code = rooms::valid_code(&room_sel.get()).unwrap_or_default();
@@ -234,6 +530,7 @@ pub async fn room_panel(
   let r_error = signal(cx, String::new);
   let r_rentable = signal(cx, || true);
   let r_usage = signal(cx, String::new);
+  let r_default = signal(cx, String::new);
   let r_notes = signal(cx, String::new);
   // Add renter.
   let a_open = signal(cx, || false);
@@ -241,9 +538,13 @@ pub async fn room_panel(
   let a_error = signal(cx, String::new);
   let a_new = signal(cx, || false);
   let a_renter = signal(cx, String::new);
+  let a_picked = signal(cx, String::new);
+  let a_search = signal(cx, String::new);
   let a_name = signal(cx, String::new);
   let a_phone = signal(cx, String::new);
+  let a_opening = signal(cx, String::new);
   let a_start = signal(cx, String::new);
+  let a_billing_start = signal(cx, String::new);
   let a_rent = signal(cx, String::new);
   let a_deposit = signal(cx, String::new);
   let a_occupants = signal(cx, String::new);
@@ -256,10 +557,27 @@ pub async fn room_panel(
   let s_name = signal(cx, String::new);
   let s_start = signal(cx, String::new);
   let s_end = signal(cx, String::new);
+  let s_billing_start = signal(cx, String::new);
+  let s_billing_end = signal(cx, String::new);
   let s_rent = signal(cx, String::new);
   let s_deposit = signal(cx, String::new);
   let s_occupants = signal(cx, String::new);
   let s_notes = signal(cx, String::new);
+  // Change rent.
+  let c_open = signal(cx, || false);
+  let c_saving = signal(cx, || false);
+  let c_error = signal(cx, String::new);
+  let c_id = signal(cx, || 0i32);
+  let c_name = signal(cx, String::new);
+  let c_now = signal(cx, String::new);
+  let c_month = signal(cx, String::new);
+  let c_rent = signal(cx, String::new);
+  let c_reason = signal(cx, String::new);
+  // Remove a rent change.
+  let cx_open = signal(cx, || false);
+  let cx_saving = signal(cx, || false);
+  let cx_id = signal(cx, || 0i32);
+  let cx_title = signal(cx, String::new);
   // Move out.
   let m_open = signal(cx, || false);
   let m_saving = signal(cx, || false);
@@ -267,6 +585,7 @@ pub async fn room_panel(
   let m_id = signal(cx, || 0i32);
   let m_name = signal(cx, String::new);
   let m_date = signal(cx, String::new);
+  let m_billing_end = signal(cx, String::new);
   // Move to another room.
   let t_open = signal(cx, || false);
   let t_saving = signal(cx, || false);
@@ -275,6 +594,9 @@ pub async fn room_panel(
   let t_name = signal(cx, String::new);
   let t_to = signal(cx, String::new);
   let t_date = signal(cx, String::new);
+  let t_old_end = signal(cx, String::new);
+  let t_new_start = signal(cx, String::new);
+  let t_rent = signal(cx, String::new);
   // Delete stay.
   let d_open = signal(cx, || false);
   let d_saving = signal(cx, || false);
@@ -314,23 +636,18 @@ pub async fn room_panel(
   let rentable = info.room.rentable;
   let usage_s = info.room.usage.clone().unwrap_or_default();
   let notes_s = info.room.notes.clone().unwrap_or_default();
+  let default_rent_r = num_value(info.room.default_rent);
+  let default_rent_a = default_rent_r.clone();
+  let default_rent_text = rent_text(info.room.default_rent.map(i64::from));
+  let billing_from = default_month(today());
+  let billing_floor = billing_from.clone();
   let in_room: Vec<i32> = info.current.iter().map(|s| s.stay.renter_id).collect();
-  let choices: Vec<(String, String)> = all_renters
+  let candidates: Vec<Candidate> = all_renters
     .iter()
     .filter(|r| !in_room.contains(&r.renter.id))
-    .map(|r| {
-      let mut text = r.renter.name.clone();
-      if let Some(phone) = &r.renter.phone {
-        text.push_str(&format!(" · {phone}"));
-      }
-      if !r.rooms.is_empty() {
-        text.push_str(&format!(" · in {}", r.rooms.join(", ")));
-      }
-      (r.renter.id.to_string(), text)
-    })
+    .map(Candidate::new)
     .collect();
-  let first_choice = choices.first().map(|c| c.0.clone()).unwrap_or_default();
-  let has_choices = !choices.is_empty();
+  let has_candidates = !candidates.is_empty();
   let targets: Vec<(String, String)> = other_rooms
     .iter()
     .filter(|r| r.room.rentable && r.room.code != code)
@@ -359,7 +676,6 @@ pub async fn room_panel(
   let floor = floor_name(&code);
   let code_a = code.clone();
   let code_r = code.clone();
-  let first_choice_a = first_choice.clone();
 
   Ok(view! {
     <div class="flex flex-col gap-4 rounded-xl border bg-card p-4 shadow-xs">
@@ -388,6 +704,12 @@ pub async fn room_panel(
                         " · "
                         (usage)
                     }
+                    if let Some(rent) = &default_rent_text {
+                        <span class="tabular-nums">
+                            "· Default "
+                            (rent)
+                        </span>
+                    }
                 </div>
             </div>
             if can_manage {
@@ -400,6 +722,7 @@ pub async fn room_panel(
                         @click=$(|_e: Event| {
                             r_rentable.set(rentable);
                             r_usage.set(usage_s.clone());
+                            r_default.set(default_rent_r.clone());
                             r_notes.set(notes_s.clone());
                             r_error.set("".to_owned());
                             r_open.set(true);
@@ -433,12 +756,16 @@ pub async fn room_panel(
                                 type="button"
                                 class="gap-1.5"
                                 @click=$(|_e: Event| {
-                                    a_new.set(!has_choices);
-                                    a_renter.set(first_choice_a.clone());
+                                    a_new.set(!has_candidates);
+                                    a_renter.set("".to_owned());
+                                    a_picked.set("".to_owned());
+                                    a_search.set("".to_owned());
                                     a_name.set("".to_owned());
                                     a_phone.set("".to_owned());
+                                    a_opening.set("".to_owned());
                                     a_start.set("".to_owned());
-                                    a_rent.set("".to_owned());
+                                    a_billing_start.set(billing_from.clone());
+                                    a_rent.set(default_rent_a.clone());
                                     a_deposit.set("".to_owned());
                                     a_occupants.set("".to_owned());
                                     a_notes.set("".to_owned());
@@ -476,9 +803,24 @@ pub async fn room_panel(
                             || "Before records".to_owned(),
                             date_label,
                         );
-                        let terms = terms_line(&stay.stay);
+                        let terms = terms_line(stay);
                         let start_v = date_value(stay.stay.start_date);
-                        let rent_v = num_value(stay.stay.monthly_rent);
+                        let rent_v = stay.stay.monthly_rent.to_string();
+                        let billing = billing_label(&stay.stay);
+                        let billing_start_v = stay
+                            .stay
+                            .billing_start_month
+                            .trim()
+                            .to_owned();
+                        let billing_end_v = stay
+                            .stay
+                            .billing_end_month
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let now_v = format!("{}/mo", inr(stay.current_rent.into()));
+                        let month_c = change_month(&stay.stay);
                         let deposit_v = num_value(stay.stay.deposit);
                         let occupants_v = num_value(stay.stay.occupants);
                         let notes_v = stay.stay.notes.clone().unwrap_or_default();
@@ -488,6 +830,12 @@ pub async fn room_panel(
                             code,
                             period_label(stay.stay.start_date, None),
                         );
+                        let name_c = name.clone();
+                        let current_t = stay.current_rent.to_string();
+                        let end_m = default_billing_end_month(
+                            today(),
+                            &stay.stay.billing_start_month,
+                        );
                         let today_m = today_s.clone();
                         let today_t = today_s.clone();
                         let target_t = first_target.clone();
@@ -496,25 +844,27 @@ pub async fn room_panel(
                             class="flex items-start gap-3 rounded-lg border bg-background/60 p-3"
                         >
                             <div class="flex min-w-0 flex-1 flex-col gap-0.5">
-                                <button
-                                    type="button"
-                                    class="w-fit cursor-pointer truncate text-left font-medium underline-offset-4 hover:underline"
-                                    @click=$(|_e: Event| {
-                                        renter_sel.set(renter_id);
-                                        mode.set("renters".to_owned());
-                                    })
-                                >
-                                    (&stay.renter_name)
-                                </button>
+                                renter_link(
+                                    id: renter_id,
+                                    name: &stay.renter_name,
+                                    renter_sel: &renter_sel,
+                                    mode: &mode
+                                )
                                 <span class="text-xs text-muted-foreground">
                                     "Since "
                                     (&since)
                                 </span>
-                                if !terms.is_empty() {
-                                    <span class="text-xs text-muted-foreground tabular-nums">
-                                        (&terms)
-                                    </span>
-                                }
+                                <span class="text-xs text-muted-foreground tabular-nums">
+                                    (&terms)
+                                </span>
+                                <span class="text-xs text-muted-foreground tabular-nums">
+                                    (&billing)
+                                </span>
+                                rent_history(
+                                    start_rent: stay.stay.monthly_rent,
+                                    changes: &stay.rent_changes,
+                                    delete: is_admin.then_some((&cx_id, &cx_title, &cx_open))
+                                )
                                 if let Some(notes) = &stay.stay.notes {
                                     <span
                                         class="text-xs whitespace-pre-line text-muted-foreground"
@@ -551,6 +901,8 @@ pub async fn room_panel(
                                                     s_name.set(name.clone());
                                                     s_start.set(start_v.clone());
                                                     s_end.set("".to_owned());
+                                                    s_billing_start.set(billing_start_v.clone());
+                                                    s_billing_end.set(billing_end_v.clone());
                                                     s_rent.set(rent_v.clone());
                                                     s_deposit.set(deposit_v.clone());
                                                     s_occupants.set(occupants_v.clone());
@@ -566,10 +918,30 @@ pub async fn room_panel(
                                             close: Some(&menu),
                                             attrs: attributes! {
                                                 @click=$(|_e: Event| {
+                                                    c_id.set(id);
+                                                    c_name.set(name_c.clone());
+                                                    c_now.set(now_v.clone());
+                                                    c_month.set(month_c.clone());
+                                                    c_rent.set("".to_owned());
+                                                    c_reason.set("".to_owned());
+                                                    c_error.set("".to_owned());
+                                                    c_open.set(true);
+                                                })
+                                            },
+                                            icon(data: iconify_icon!("lucide:trending-up"))
+                                            "Change rent"
+                                        )
+                                        dropdown_menu_item(
+                                            close: Some(&menu),
+                                            attrs: attributes! {
+                                                @click=$(|_e: Event| {
                                                     t_id.set(id);
                                                     t_name.set(name.clone());
                                                     t_to.set(target_t.clone());
                                                     t_date.set(today_t.clone());
+                                                    t_old_end.set("".to_owned());
+                                                    t_new_start.set("".to_owned());
+                                                    t_rent.set(current_t.clone());
                                                     t_error.set("".to_owned());
                                                     t_open.set(true);
                                                 })
@@ -584,6 +956,7 @@ pub async fn room_panel(
                                                     m_id.set(id);
                                                     m_name.set(name.clone());
                                                     m_date.set(today_m.clone());
+                                                    m_billing_end.set(end_m.clone());
                                                     m_error.set("".to_owned());
                                                     m_open.set(true);
                                                 })
@@ -591,20 +964,22 @@ pub async fn room_panel(
                                             icon(data: iconify_icon!("lucide:log-out"))
                                             "Move out"
                                         )
-                                        dropdown_menu_separator()
-                                        dropdown_menu_item(
-                                            close: Some(&menu),
-                                            attrs: attributes! {
-                                                class="text-destructive hover:bg-destructive/10"
-                                                @click=$(|_e: Event| {
-                                                    d_id.set(id);
-                                                    d_summary.set(summary.clone());
-                                                    d_open.set(true);
-                                                })
-                                            },
-                                            icon(data: iconify_icon!("lucide:trash-2"))
-                                            "Delete stay"
-                                        )
+                                        if is_admin {
+                                            dropdown_menu_separator()
+                                            dropdown_menu_item(
+                                                close: Some(&menu),
+                                                attrs: attributes! {
+                                                    class="text-destructive hover:bg-destructive/10"
+                                                    @click=$(|_e: Event| {
+                                                        d_id.set(id);
+                                                        d_summary.set(summary.clone());
+                                                        d_open.set(true);
+                                                    })
+                                                },
+                                                icon(data: iconify_icon!("lucide:trash-2"))
+                                                "Delete stay"
+                                            )
+                                        }
                                     )
                                 )
                             }
@@ -628,35 +1003,55 @@ pub async fn room_panel(
                             stay.stay.start_date,
                             stay.stay.end_date,
                         );
-                        let terms = terms_line(&stay.stay);
+                        let terms = terms_line(stay);
                         let start_v = date_value(stay.stay.start_date);
                         let end_v = date_value(stay.stay.end_date);
-                        let rent_v = num_value(stay.stay.monthly_rent);
+                        let rent_v = stay.stay.monthly_rent.to_string();
+                        let billing = billing_label(&stay.stay);
+                        let billing_start_v = stay
+                            .stay
+                            .billing_start_month
+                            .trim()
+                            .to_owned();
+                        let billing_end_v = stay
+                            .stay
+                            .billing_end_month
+                            .as_deref()
+                            .unwrap_or("")
+                            .trim()
+                            .to_owned();
+                        let now_v = format!("{}/mo", inr(stay.current_rent.into()));
+                        let month_c = change_month(&stay.stay);
                         let deposit_v = num_value(stay.stay.deposit);
                         let occupants_v = num_value(stay.stay.occupants);
                         let notes_v = stay.stay.notes.clone().unwrap_or_default();
                         let summary = format!("{} in room {} ({})", name, code, period);
+                        let name_c = name.clone();
                         let menu = element_id(cx);
                         <li class="flex items-center gap-2 px-3 py-2">
                             <div class="flex min-w-0 flex-1 flex-col">
-                                <button
-                                    type="button"
-                                    class="w-fit cursor-pointer truncate text-left text-sm font-medium underline-offset-4 hover:underline"
-                                    @click=$(|_e: Event| {
-                                        renter_sel.set(renter_id);
-                                        mode.set("renters".to_owned());
-                                    })
-                                >
-                                    (&stay.renter_name)
-                                </button>
+                                <div class="flex text-sm">
+                                    renter_link(
+                                        id: renter_id,
+                                        name: &stay.renter_name,
+                                        renter_sel: &renter_sel,
+                                        mode: &mode
+                                    )
+                                </div>
                                 <span class="text-xs text-muted-foreground tabular-nums">
                                     (&period)
                                 </span>
-                                if !terms.is_empty() {
-                                    <span class="text-xs text-muted-foreground tabular-nums">
-                                        (&terms)
-                                    </span>
-                                }
+                                <span class="text-xs text-muted-foreground tabular-nums">
+                                    (&terms)
+                                </span>
+                                <span class="text-xs text-muted-foreground tabular-nums">
+                                    (&billing)
+                                </span>
+                                rent_history(
+                                    start_rent: stay.stay.monthly_rent,
+                                    changes: &stay.rent_changes,
+                                    delete: is_admin.then_some((&cx_id, &cx_title, &cx_open))
+                                )
                             </div>
                             if can_manage {
                                 dropdown_menu(
@@ -686,6 +1081,8 @@ pub async fn room_panel(
                                                     s_name.set(name.clone());
                                                     s_start.set(start_v.clone());
                                                     s_end.set(end_v.clone());
+                                                    s_billing_start.set(billing_start_v.clone());
+                                                    s_billing_end.set(billing_end_v.clone());
                                                     s_rent.set(rent_v.clone());
                                                     s_deposit.set(deposit_v.clone());
                                                     s_occupants.set(occupants_v.clone());
@@ -700,16 +1097,36 @@ pub async fn room_panel(
                                         dropdown_menu_item(
                                             close: Some(&menu),
                                             attrs: attributes! {
-                                                class="text-destructive hover:bg-destructive/10"
                                                 @click=$(|_e: Event| {
-                                                    d_id.set(id);
-                                                    d_summary.set(summary.clone());
-                                                    d_open.set(true);
+                                                    c_id.set(id);
+                                                    c_name.set(name_c.clone());
+                                                    c_now.set(now_v.clone());
+                                                    c_month.set(month_c.clone());
+                                                    c_rent.set("".to_owned());
+                                                    c_reason.set("".to_owned());
+                                                    c_error.set("".to_owned());
+                                                    c_open.set(true);
                                                 })
                                             },
-                                            icon(data: iconify_icon!("lucide:trash-2"))
-                                            "Delete stay"
+                                            icon(data: iconify_icon!("lucide:trending-up"))
+                                            "Change rent"
                                         )
+                                        if is_admin {
+                                            dropdown_menu_separator()
+                                            dropdown_menu_item(
+                                                close: Some(&menu),
+                                                attrs: attributes! {
+                                                    class="text-destructive hover:bg-destructive/10"
+                                                    @click=$(|_e: Event| {
+                                                        d_id.set(id);
+                                                        d_summary.set(summary.clone());
+                                                        d_open.set(true);
+                                                    })
+                                                },
+                                                icon(data: iconify_icon!("lucide:trash-2"))
+                                                "Delete stay"
+                                            )
+                                        }
                                     )
                                 )
                             }
@@ -728,6 +1145,7 @@ pub async fn room_panel(
     // Borrowed: the nested `view!`s would move them.
     let (code, s_name, m_name) = (&code, &s_name, &m_name);
     let (t_name, d_summary) = (&t_name, &d_summary);
+    let (c_name, c_now, cx_title) = (&c_name, &c_now, &cx_title);
 
     // ---------------- Room settings ----------------
     form_dialog(
@@ -748,7 +1166,7 @@ pub async fn room_panel(
         submit: attributes! {
             @click=(submit!(
                 (r_open, r_saving, toast, version)
-                update_room_proc(code_r.clone(), r_rentable.get(), r_usage.get(), r_notes.get());
+                update_room_proc(code_r.clone(), r_rentable.get(), r_usage.get(), r_default.get(), r_notes.get());
                 ok "Room updated";
                 error r_error
             ))
@@ -790,6 +1208,12 @@ pub async fn room_panel(
                 placeholder: Some("e.g. Store room, family use"),
                 hint: Some("Shown on the plan when the room isn't rented.")
             )
+            money_field(
+                id: "room-default-rent",
+                title: "Default rent",
+                value: &r_default,
+                hint: Some("Per month, filled in when you add a renter.")
+            )
             notes_field(id: "room-notes", value: &r_notes, rows: 3)
         </div>
     )
@@ -818,7 +1242,9 @@ pub async fn room_panel(
                     if a_new.get() { "0".to_owned() } else { a_renter.get() },
                     a_name.get(),
                     a_phone.get(),
+                    a_opening.get(),
                     a_start.get(),
+                    a_billing_start.get(),
                     a_rent.get(),
                     a_deposit.get(),
                     a_occupants.get(),
@@ -841,7 +1267,7 @@ pub async fn room_panel(
                         on: false,
                         glyph: iconify_icon!("lucide:users"),
                         text: "Existing renter",
-                        disabled: !has_choices,
+                        disabled: !has_candidates,
                     },
                     Choice {
                         on: true,
@@ -851,12 +1277,12 @@ pub async fn room_panel(
                     },
                 ]
             )
-            <div :hidden=$(a_new.get())>
-                select_field(
-                    id: "assign-renter",
-                    title: "Renter",
+            <div class="flex flex-col gap-2" :hidden=$(a_new.get())>
+                renter_picker(
+                    candidates: &candidates,
                     value: &a_renter,
-                    options: &choices
+                    picked: &a_picked,
+                    search: &a_search
                 )
             </div>
             <div class="grid gap-3 sm:grid-cols-2" :hidden=$(!a_new.get())>
@@ -874,14 +1300,49 @@ pub async fn room_panel(
                     kind: Some("tel"),
                     placeholder: Some("98765 43210")
                 )
+                <div class="sm:col-span-2">
+                    opening_balance_field(id: "assign-opening", value: &a_opening)
+                </div>
             </div>
-            text_field(
-                id: "assign-start",
-                title: "Moved in on",
-                value: &a_start,
-                kind: Some("date"),
-                hint: Some("Leave empty if they lived here before records began.")
-            )
+            <div class="grid gap-3 sm:grid-cols-2">
+                // For recent/future move-ins, keep billing start in sync with the move-in month;
+                // older move-ins stay on the default tracking start month so past years aren't billed.
+                <div
+                    @input=$(|e: Event| {
+                        let val = e.target.value;
+                        let month = raw!(
+                            "new (${val}.constructor)(${val}.toString().slice(0, 7))",
+                            val.chars().take(7).collect::<String>(),
+                        );
+                        if month.len() == 7 {
+                            if month >= billing_floor {
+                                a_billing_start.set(month);
+                            }
+                        }
+                    })
+                >
+                    text_field(
+                        id: "assign-start",
+                        title: "Moved in on",
+                        value: &a_start,
+                        kind: Some("date"),
+                        hint: Some(
+                            "Leave empty if they lived here before records began.",
+                        )
+                    )
+                </div>
+                text_field(
+                    id: "assign-billing-start",
+                    title: "Billing starts",
+                    value: &a_billing_start,
+                    kind: Some("month"),
+                    placeholder: Some("YYYY-MM"),
+                    required: true,
+                    hint: Some(
+                        "First month billed in this app (e.g. Dec 2026 for existing renters)",
+                    )
+                )
+            </div>
             terms_fields(
                 prefix: "assign",
                 rent: &a_rent,
@@ -914,6 +1375,8 @@ pub async fn room_panel(
                     s_id.get(),
                     s_start.get(),
                     s_end.get(),
+                    s_billing_start.get(),
+                    s_billing_end.get(),
                     s_rent.get(),
                     s_deposit.get(),
                     s_occupants.get(),
@@ -932,16 +1395,42 @@ pub async fn room_panel(
                     kind: Some("date"),
                     hint: Some("Empty = before records")
                 )
+                // The last billed month follows from the new date unless typed again.
+                <div @input=$(|_e: Event| s_billing_end.set("".to_owned()))>
+                    text_field(
+                        id: "stay-end",
+                        title: "To",
+                        value: &s_end,
+                        kind: Some("date"),
+                        hint: Some("Empty = still here")
+                    )
+                </div>
                 text_field(
-                    id: "stay-end",
-                    title: "To",
-                    value: &s_end,
-                    kind: Some("date"),
-                    hint: Some("Empty = still here")
+                    id: "stay-billing-start",
+                    title: "Billing from",
+                    value: &s_billing_start,
+                    kind: Some("month"),
+                    placeholder: Some("YYYY-MM"),
+                    required: true,
+                    hint: Some("First month charged")
+                )
+                text_field(
+                    id: "stay-billing-end",
+                    title: "Billing until",
+                    value: &s_billing_end,
+                    kind: Some("month"),
+                    placeholder: Some("YYYY-MM"),
+                    hint: Some(
+                        "Last month charged. Empty = still charged, or worked out from \u{201c}To\u{201d}.",
+                    )
                 )
             </div>
             terms_fields(
                 prefix: "stay",
+                rent_title: "Starting rent",
+                rent_hint: Some(
+                    "Initial rent when stay began. Use 'Change rent' for future hikes.",
+                ),
                 rent: &s_rent,
                 deposit: &s_deposit,
                 occupants: &s_occupants,
@@ -949,6 +1438,83 @@ pub async fn room_panel(
             )
         </div>
     )
+
+    // ---------------- Change rent ----------------
+    form_dialog(
+        id: "rent-change-dialog",
+        open: &c_open,
+        saving: &c_saving,
+        error: Some(&c_error),
+        title: view! { "Change rent" },
+        description: view! {
+            <span class="font-medium text-foreground">$(c_name.get())</span>
+            " pays "
+            <span class="font-medium text-foreground tabular-nums">$(c_now.get())</span>
+            " for room "
+            (code)
+            ". The new rent applies from the month you pick on; earlier months keep theirs."
+        },
+        submit_text: "Save",
+        glyph: Some(iconify_icon!("lucide:check")),
+        submit: attributes! {
+            @click=(submit!(
+                (c_open, c_saving, toast, version)
+                set_rent_change_proc(c_id.get(), c_month.get(), c_rent.get(), c_reason.get());
+                ok "Rent changed";
+                error c_error
+            ))
+        },
+        <div class="flex flex-col gap-4">
+            <div class="grid grid-cols-2 gap-3">
+                text_field(
+                    id: "rent-change-month",
+                    title: "From month",
+                    value: &c_month,
+                    kind: Some("month"),
+                    placeholder: Some("YYYY-MM"),
+                    required: true
+                )
+                money_field(
+                    id: "rent-change-rent",
+                    title: "New monthly rent",
+                    value: &c_rent,
+                    required: true
+                )
+            </div>
+            text_field(
+                id: "rent-change-reason",
+                title: "Reason",
+                value: &c_reason,
+                placeholder: Some("e.g. Yearly increase")
+            )
+        </div>
+    )
+
+    // ---------------- Remove a rent change ----------------
+    if is_admin {
+        form_dialog(
+            id: "rent-change-delete-dialog",
+            open: &cx_open,
+            saving: &cx_saving,
+            alert: true,
+            tone: Tone::Danger,
+            title: view! { "Remove this rent change?" },
+            description: view! {
+                <span class="font-medium text-foreground">$(cx_title.get())</span>
+                ". The rent before it applies to those months again, which changes what they owe."
+            },
+            submit_text: "Remove",
+            glyph: Some(iconify_icon!("lucide:trash-2")),
+            submit: attributes! {
+                @click=(submit!(
+                    (cx_open, cx_saving, toast, version)
+                    delete_rent_change_proc(cx_id.get());
+                    ok "Rent change removed";
+                    failed "Could not remove"
+                ))
+            }
+        )
+    }
 
     // ---------------- Move out ----------------
     form_dialog(
@@ -968,18 +1534,33 @@ pub async fn room_panel(
         submit: attributes! {
             @click=(submit!(
                 (m_open, m_saving, toast, version)
-                end_stay_proc(m_id.get(), m_date.get());
+                end_stay_proc(m_id.get(), m_date.get(), m_billing_end.get());
                 ok "Moved out";
                 error m_error
             ))
         },
-        text_field(
-            id: "move-out-date",
-            title: "Last day",
-            value: &m_date,
-            kind: Some("date"),
-            required: true
-        )
+        <div class="grid gap-3 sm:grid-cols-2">
+            // The last billed month follows from the new date unless typed again.
+            <div @input=$(|_e: Event| m_billing_end.set("".to_owned()))>
+                text_field(
+                    id: "move-out-date",
+                    title: "Last day",
+                    value: &m_date,
+                    kind: Some("date"),
+                    required: true
+                )
+            </div>
+            text_field(
+                id: "move-out-billing-end",
+                title: "Last billed month",
+                value: &m_billing_end,
+                kind: Some("month"),
+                placeholder: Some("YYYY-MM"),
+                hint: Some(
+                    "Empty = the month of the last day, or the one before if that is the 1st.",
+                )
+            )
+        </div>
     )
 
     // ---------------- Move to another room ----------------
@@ -993,17 +1574,35 @@ pub async fn room_panel(
             <span class="font-medium text-foreground">$(t_name.get())</span>
             " leaves room "
             (code)
-            " that day and starts a new stay with the same rent, deposit and people."
+            " that day and starts a new stay with the same deposit and people."
         },
         submit_text: "Move",
         glyph: Some(iconify_icon!("lucide:arrow-right-left")),
         submit: attributes! {
             @click=(submit!(
                 (t_open, t_saving, toast, version)
-                transfer_proc(t_id.get(), t_to.get(), t_date.get());
+                transfer_proc(
+                    t_id.get(),
+                    t_to.get(),
+                    t_date.get(),
+                    t_old_end.get(),
+                    t_new_start.get(),
+                    t_rent.get()
+                );
                 ok "Room changed";
                 error t_error;
-                then { room_sel.set(t_to.get()); }
+                then {
+                    let next_room = t_to.get();
+                    let view = mode.get();
+                    room_sel.set(next_room.clone());
+                    let _js = raw!(
+                        "window.history.replaceState(null, '', '/rooms?view=' + encodeURIComponent(${view}.toString()) + '&room=' + encodeURIComponent(${next_room}.toString()));",
+                        {
+                            drop(view);
+                            drop(next_room);
+                        },
+                    );
+                }
             ))
         },
         if targets.is_empty() {
@@ -1025,31 +1624,83 @@ pub async fn room_panel(
             kind: Some("date"),
             required: true
         )
+        <div class="grid grid-cols-2 gap-3">
+            text_field(
+                id: "transfer-old-end",
+                title: "Old room billed until",
+                value: &t_old_end,
+                kind: Some("month"),
+                placeholder: Some("YYYY-MM"),
+                hint: Some("Empty = the month before the new room's first")
+            )
+            text_field(
+                id: "transfer-new-start",
+                title: "New room billed from",
+                value: &t_new_start,
+                kind: Some("month"),
+                placeholder: Some("YYYY-MM"),
+                hint: Some(
+                    "Empty = the month they move, or the first the old room isn't billed for",
+                )
+            )
+        </div>
+        money_field(
+            id: "transfer-rent",
+            title: "New monthly rent",
+            value: &t_rent,
+            hint: Some("Empty = same as now")
+        )
     )
 
     // ---------------- Delete stay ----------------
-    form_dialog(
-        id: "stay-delete-dialog",
-        open: &d_open,
-        saving: &d_saving,
-        alert: true,
-        tone: Tone::Danger,
-        title: view! { "Delete this stay?" },
-        description: view! {
-            <span class="font-medium text-foreground">$(d_summary.get())</span>
-            ". Use this for stays entered by mistake; to record someone leaving, use Move out."
-        },
-        submit_text: "Delete",
-        glyph: Some(iconify_icon!("lucide:trash-2")),
-        submit: attributes! {
-            @click=(submit!(
-                (d_open, d_saving, toast, version)
-                delete_stay_proc(d_id.get());
-                ok "Stay deleted";
-                failed "Could not delete"
-            ))
-        }
-    )
+    if is_admin {
+        form_dialog(
+            id: "stay-delete-dialog",
+            open: &d_open,
+            saving: &d_saving,
+            alert: true,
+            tone: Tone::Danger,
+            title: view! { "Delete this stay?" },
+            description: view! {
+                <span class="font-medium text-foreground">$(d_summary.get())</span>
+                ". Use this for stays entered by mistake; to record someone leaving, use Move out."
+            },
+            submit_text: "Delete",
+            glyph: Some(iconify_icon!("lucide:trash-2")),
+            submit: attributes! {
+                @click=(submit!(
+                    (d_open, d_saving, toast, version)
+                    delete_stay_proc(d_id.get());
+                    ok "Stay deleted";
+                    failed "Could not delete"
+                ))
+            }
+        )
+    }
 }
 .boxed())
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn renter_search_text() {
+    let rooms = ["Room 03".to_owned()];
+    let text = search_text("Ram Kumar", Some("98765 43210"), &rooms);
+    assert_eq!(text, "ramkumar\n9876543210\nroom03");
+    for query in [
+      "RAM k",
+      "ram kumar",
+      "98765 43",
+      "9876543210",
+      "room 03",
+      "03",
+      " ",
+    ] {
+      assert!(text.contains(&squash(query)), "{query}");
+    }
+    assert!(!text.contains(&squash("kumar 98765")));
+  }
 }

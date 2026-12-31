@@ -17,23 +17,25 @@ sibling project `links_tool` uses the same stack and layout.
 - No JS/TS, no axum, with two exceptions (served as Topcoat assets), for what
   the runtime expressions can't express: `assets/pwa.js` handles the PWA
   install prompt (`beforeinstallprompt`, the iOS steps dialog), and
-  `assets/cropper.js` the photo/document cropper on `/rooms` (file reading,
-  canvas crop/rotate/resize, WebP encoding, upload). `public/manifest.json`
+  `assets/cropper.js` handles the photo/document cropper and live camera capture
+  on `/rooms` (`getUserMedia` preview + flip/snap/retake with mobile `capture`
+  fallback, file reading, canvas crop/rotate/resize, WebP encoding, upload). `public/manifest.json`
   and the icons are served by Vercel's CDN, not by the local dev server. Rust toolchain pinned in `rust-toolchain.toml`.
 
 ## Where things go
 
 - `src/app.rs` + `src/app/`: the module tree **is** the URL tree
-  (`module_router!()`): `/` (ledger), `/rooms` (rooms and renters), `/login`
-  and `/users` (admins only). Keep page functions here.
+  (`module_router!()`): `/` (ledger, `?tab=`), `/rooms` (rooms and renters,
+  `?view=&room=&renter=`), `/login`, `/users` (admins only), and `/audit`
+  (admins only, `?entity=`). Invalid query params redirect to the default view.
 - `src/views/`: page bodies, their **shards** and procedures (`home`,
   `overview` (Monthly tab + summary tiles), `records_table`, `charts`,
   `add_record`, `users` (the `/users` page, linked from the account menu),
-  `rooms` (the `/rooms` page: `plan`, `room_panel`, `renters`, `renter_panel`,
-  `activity`, `widgets`)).
+  `audit` (admin-only `/audit` page), `rooms` (the `/rooms` page: `plan`,
+  `room_panel`, `renters`, `renter_panel`, `activity`, `widgets`)).
 - `src/features/`: server logic with no markup (`auth`, `permissions`, `records`,
-  `rooms`, `floor_plan`, `theme`), the form `#[route]`s and the upload routes
-  (`uploads`).
+  `rooms`, `billing`, `audit`, `floor_plan`, `theme`), the form `#[route]`s and
+  the upload routes (`uploads`).
 - `src/entities/`: SeaORM models. `src/utils/`: env config, DB pool and
   query helpers (`db`: `by_id`, `db_error`, `now`), R2 storage (`storage`).
 - `src/components/`: Topcoat UI components (`topcoat ui add`, tracked in
@@ -55,13 +57,20 @@ sibling project `links_tool` uses the same stack and layout.
 - Shards and procedures have their own endpoints and skip page guards:
   **every shard calls `require_access`, every procedure `require_adder` or
   `require_admin`.**
-- Non-admin additions are rent only and get a `verification_requests` row;
-  admins approve them from the Records tab.
-- Adders can edit rent records (Records tab menu, `records::update` with
-  `is_admin = false`): an approved record they change gets a
-  `verification_requests` row again (the dialog warns first); pending ones stay
-  pending. Electricity records and type changes are admin only. Admin edits keep
-  the approval status.
+- Non-admin additions are rent only, must be linked to a renter
+  (`rent_data.renter_id`), and get a `verification_requests` row; admins approve
+  them from the Records tab. Admins may still enter bare (`renter_id IS NULL`)
+  rent records or electricity records.
+- Adders can edit renter-linked rent records (Records tab menu,
+  `records::update` with `is_admin = false`): an approved record they change
+  gets a `verification_requests` row again (the dialog warns first); pending
+  ones stay pending. Electricity records, type changes, and unlinked/bare
+  (`renter_id IS NULL`) records are admin only. Admin edits keep the approval
+  status.
+- Every write across payments, rooms, renters, stays, rent changes, adjustments,
+  documents/files, and permissions writes a structured JSONB row to
+  `audit_logs` in the same transaction (`features::audit::record`). Viewing
+  `/audit` is admin-only (`require_admin`).
 - The Records tab filters by type and by approval (`records::Status`).
 
 ## Rooms and renters (`/rooms`)
@@ -73,12 +82,22 @@ sibling project `links_tool` uses the same stack and layout.
   exist only in the drawing, `features/floor_plan.rs` (feet from each floor's
   top-left corner; drafted in an external drag/resize editor).
 - Stays (`tenancies`): `start_date = NULL` means since before records,
-  `end_date = NULL` still living there. A room transfer ends one stay and
-  starts another on the same day. A renter is created on the spot when a new
-  name is assigned to a room.
+  `end_date = NULL` still living there. Billing uses `monthly_rent` (required,
+  `>= 0`; rooms also have an optional `default_rent` template),
+  `billing_start_month`, and `billing_end_month`. Renters carry a signed
+  `opening_balance` (बकाया `> 0`, advance `< 0`). Permanent hikes live in
+  `tenancy_rent_changes`; one-off monthly overrides and signed non-cash
+  adjustments (`+` extra / `-` waiver or write-off) live in `renter_adjustments`.
+  `features::billing` derives per-renter ledgers and balances purely from these.
+- Deleting a renter is admin-only (`require_admin`) and blocked at both DB
+  (`ON DELETE RESTRICT` on `tenancies`, `rent_data`, `renter_adjustments`) and
+  backend levels whenever the renter has any stay, payment, adjustment,
+  document, file, or non-zero opening balance. Permanent deletes of stays,
+  rent changes, adjustments, documents, and files are also admin-only.
 - Everyone with access sees the page (documents included); admins and adders
-  manage it (`require_adder` in every procedure and upload). Every write adds a
-  `room_activity` row (who did what), shown in Activity and in the panels.
+  manage it (`require_adder` for adding/editing/uploads; `require_admin`
+  for permanent deletes). Every write adds a `room_activity` row and a structured
+  `audit_logs` JSONB entry in the same transaction.
 - Files: `POST /api/rooms/upload?renter=<id>[&document=<id>]` takes the raw
   file already cropped/resized/encoded by `assets/cropper.js` (WebP, JPEG
   fallback; PDFs as-is; 4 MB max, magic bytes checked). Objects go to the R2

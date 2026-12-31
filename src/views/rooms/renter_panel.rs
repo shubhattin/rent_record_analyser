@@ -1,8 +1,9 @@
 //! The selected renter (`renter_sel`): profile and photo, identity documents
-//! with their files, stays and recent activity. Admins and adders can edit the
-//! profile, set the photo, add documents and files (cropped and compressed in
-//! the browser by `assets/cropper.js`), and delete files, documents or the
-//! renter.
+//! with their files, what they owe, overrides and adjustments, stays and recent
+//! activity. Admins and adders can edit the profile, set the photo, add documents
+//! and files (cropped and compressed in the browser by `assets/cropper.js`), add
+//! overrides and adjustments, and delete those, files or documents. Only admins can
+//! delete the renter, once nothing is linked to them.
 
 use std::collections::HashMap;
 
@@ -24,16 +25,22 @@ use crate::components::empty::empty;
 use crate::components::floating::FloatingAlign;
 use crate::components::form_dialog::{Tone, form_dialog, submit};
 use crate::components::toast::Toast;
+use crate::entities::renter_adjustments::AdjustmentKind;
 use crate::entities::renter_documents::DocumentType;
-use crate::features::auth::{require_access, require_adder, user_names};
-use crate::features::records::{date_label, inr, today};
+use crate::entities::tenancy_rent_changes;
+use crate::features::audit::Actor;
+use crate::features::auth::{require_access, require_adder, require_admin, user_names};
+use crate::features::billing::{MonthLedger, MonthStatus, RenterLedger, effective_stay_rent};
+use crate::features::records::{date_label, default_month, inr, month_label, today};
 use crate::features::rooms::{
   self, ActivityScope, DocumentInput, RenterInput, current_age, document_title, period_label,
+  signed_inr,
 };
 use crate::state::AppState;
 use crate::views::rooms::activity::activity_list;
 use crate::views::rooms::widgets::{
-  Answer, date_value, num_value, renter_fields, select_field, text_field, upload_button,
+  Answer, billing_label, date_value, money_field, month_short, num_value, rent_history,
+  renter_fields, select_field, text_field, upload_button,
 };
 
 /// After a delete: remove the files it left behind from storage.
@@ -50,6 +57,7 @@ async fn delete_files(
 }
 
 #[procedure]
+#[allow(clippy::too_many_arguments)]
 async fn update_renter_proc(
   cx: &Cx,
   id: i32,
@@ -57,6 +65,7 @@ async fn update_renter_proc(
   phone: String,
   dob: String,
   age: String,
+  opening_balance: String,
   notes: String,
 ) -> Result<Answer> {
   let viewer = require_adder(cx).await?;
@@ -67,16 +76,16 @@ async fn update_renter_proc(
     dob,
     age,
     notes,
+    opening_balance,
   };
-  Ok(rooms::update_renter(db, &viewer.user.id, id, &input).await)
+  Ok(rooms::update_renter(db, Actor::from_viewer(viewer), id, &input).await)
 }
 
 #[procedure]
 async fn delete_renter_proc(cx: &Cx, id: i32) -> Result<Answer> {
-  let viewer = require_adder(cx).await?;
+  let viewer = require_admin(cx).await?;
   let db = &context::<AppState>(cx).db;
-  let deleted = rooms::delete_renter(db, &viewer.user.id, id).await;
-  Ok(delete_files(cx, deleted).await)
+  Ok(rooms::delete_renter(db, Actor::from_viewer(viewer), id).await)
 }
 
 #[procedure]
@@ -95,7 +104,7 @@ async fn add_document_proc(
     number,
   };
   Ok(
-    rooms::add_document(db, &viewer.user.id, renter_id, &input)
+    rooms::add_document(db, Actor::from_viewer(viewer), renter_id, &input)
       .await
       .map(|summary| format!("{summary}. Now add its photos or PDF.")),
   )
@@ -103,18 +112,80 @@ async fn add_document_proc(
 
 #[procedure]
 async fn delete_document_proc(cx: &Cx, id: i32) -> Result<Answer> {
-  let viewer = require_adder(cx).await?;
+  let viewer = require_admin(cx).await?;
   let db = &context::<AppState>(cx).db;
-  let deleted = rooms::delete_document(db, &viewer.user.id, id).await;
+  let deleted = rooms::delete_document(db, Actor::from_viewer(viewer), id).await;
   Ok(delete_files(cx, deleted).await)
 }
 
 #[procedure]
 async fn delete_file_proc(cx: &Cx, id: i32) -> Result<Answer> {
+  let viewer = require_admin(cx).await?;
+  let db = &context::<AppState>(cx).db;
+  let deleted = rooms::delete_file(db, Actor::from_viewer(viewer), id).await;
+  Ok(delete_files(cx, deleted).await)
+}
+
+#[procedure]
+async fn add_adjustment_proc(
+  cx: &Cx,
+  renter_id: i32,
+  month: String,
+  kind: String,
+  amount: String,
+  reason: String,
+) -> Result<Answer> {
   let viewer = require_adder(cx).await?;
   let db = &context::<AppState>(cx).db;
-  let deleted = rooms::delete_file(db, &viewer.user.id, id).await;
-  Ok(delete_files(cx, deleted).await)
+  Ok(
+    rooms::add_adjustment(
+      db,
+      Actor::from_viewer(viewer),
+      renter_id,
+      &month,
+      &kind,
+      &amount,
+      &reason,
+    )
+    .await,
+  )
+}
+
+#[procedure]
+async fn delete_adjustment_proc(cx: &Cx, id: i32) -> Result<Answer> {
+  let viewer = require_admin(cx).await?;
+  let db = &context::<AppState>(cx).db;
+  Ok(rooms::delete_adjustment(db, Actor::from_viewer(viewer), id).await)
+}
+
+/// Most months listed under "Months not fully paid".
+const DUE_MONTHS: usize = 6;
+
+/// Months not fully paid, latest first. Empty unless the renter owes something: a
+/// lump sum tagged to one month leaves others unpaid with nothing due.
+fn due_months(ledger: &RenterLedger) -> Vec<&MonthLedger> {
+  if ledger.balance <= 0 {
+    return Vec::new();
+  }
+  ledger
+    .months
+    .iter()
+    .rev()
+    .filter(|m| matches!(m.status, MonthStatus::Unpaid | MonthStatus::Partial))
+    .collect()
+}
+
+/// `₹2,000 unpaid`, `₹500 left of ₹2,000`.
+fn due_text(month: &MonthLedger) -> String {
+  if month.paid > 0 {
+    format!(
+      "{} left of {}",
+      inr(month.expected - month.paid),
+      inr(month.expected)
+    )
+  } else {
+    format!("{} unpaid", inr(month.expected))
+  }
 }
 
 fn name_of(names: &HashMap<String, String>, user_id: &str) -> String {
@@ -149,6 +220,7 @@ pub async fn renter_panel(
 ) -> Result<impl View> {
   let viewer = require_access(cx).await?;
   let can_manage = viewer.access.can_add();
+  let is_admin = viewer.access.is_admin();
   let _ = version.get();
   let id = renter_sel.get().max(0);
   let state = context::<AppState>(cx);
@@ -187,6 +259,7 @@ pub async fn renter_panel(
   let e_phone = signal(cx, String::new);
   let e_dob = signal(cx, String::new);
   let e_age = signal(cx, String::new);
+  let e_opening = signal(cx, String::new);
   let e_notes = signal(cx, String::new);
   // Delete renter.
   let x_open = signal(cx, || false);
@@ -198,6 +271,19 @@ pub async fn renter_panel(
   let doc_type = signal(cx, || "aadhaar".to_owned());
   let doc_label = signal(cx, String::new);
   let doc_number = signal(cx, String::new);
+  // Add an override or adjustment.
+  let j_open = signal(cx, || false);
+  let j_saving = signal(cx, || false);
+  let j_error = signal(cx, String::new);
+  let j_kind = signal(cx, || "override".to_owned());
+  let j_month = signal(cx, String::new);
+  let j_amount = signal(cx, String::new);
+  let j_reason = signal(cx, String::new);
+  // Delete an override or adjustment.
+  let jd_open = signal(cx, || false);
+  let jd_saving = signal(cx, || false);
+  let jd_id = signal(cx, || 0i32);
+  let jd_title = signal(cx, String::new);
   // Delete document / file.
   let dd_open = signal(cx, || false);
   let dd_saving = signal(cx, || false);
@@ -292,7 +378,59 @@ pub async fn renter_panel(
     num_value(age)
   };
   let notes_v = renter.notes.clone().unwrap_or_default();
-  let delete_name = renter.name.clone();
+  let opening_v = if renter.opening_balance == 0 {
+    String::new()
+  } else {
+    renter.opening_balance.to_string()
+  };
+  let month_now = default_month(today());
+  let month_j = month_now.clone();
+  let ledger = &detail.ledger;
+  let (balance_title, balance_tone) = match ledger.balance {
+    0 => ("Settled", "text-foreground"),
+    b if b > 0 => ("Due (बकाया)", "text-amber-700 dark:text-amber-300"),
+    _ => ("Advance credit", "text-emerald-700 dark:text-emerald-300"),
+  };
+  let balance_text = inr(ledger.balance.abs());
+  let balance_until = format!("Up to {}", month_label(&month_now));
+  let mut totals: Vec<(&str, String)> = Vec::new();
+  if ledger.opening_balance != 0 {
+    totals.push(("Opening balance", inr(ledger.opening_balance)));
+  }
+  totals.push(("Charged", inr(ledger.total_charged)));
+  totals.push(("Paid", inr(ledger.total_paid)));
+  if ledger.pending_paid > 0 {
+    totals.push(("Paid, awaiting approval", inr(ledger.pending_paid)));
+  }
+  let mut due: Vec<(String, String)> = due_months(ledger)
+    .into_iter()
+    .map(|m| (month_short(&m.month), due_text(m)))
+    .collect();
+  let more_due = due.len().saturating_sub(DUE_MONTHS);
+  due.truncate(DUE_MONTHS);
+  let adjustment_kinds: Vec<(String, String)> = [
+    (
+      AdjustmentKind::Override,
+      "Rent override: replaces one month's rent",
+    ),
+    (
+      AdjustmentKind::Adjustment,
+      "Signed adjustment: extra charge or waiver",
+    ),
+  ]
+  .map(|(kind, text)| (kind.slug().to_owned(), text.to_owned()))
+  .to_vec();
+  let can_delete = is_admin && detail.can_delete();
+  let delete_blocked = format!(
+    "Cannot delete {}: they have {}. Renters who have been allotted a room or have payments, adjustments, documents, photos or a non-zero opening balance cannot be deleted to prevent data loss.",
+    renter.name,
+    detail.delete_blockers.join(", ")
+  );
+  let photo_text = if photo_id > 0 {
+    "Change photo"
+  } else {
+    "Add photo"
+  };
   let menu = element_id(cx);
   let doc_types: Vec<(String, String)> = DocumentType::ALL
     .iter()
@@ -370,6 +508,7 @@ pub async fn renter_panel(
                                     e_phone.set(phone_v.clone());
                                     e_dob.set(dob_v.clone());
                                     e_age.set(age_v.clone());
+                                    e_opening.set(opening_v.clone());
                                     e_notes.set(notes_v.clone());
                                     e_error.set("".to_owned());
                                     e_open.set(true);
@@ -378,7 +517,7 @@ pub async fn renter_panel(
                             icon(data: iconify_icon!("lucide:pencil"))
                             "Edit details"
                         )
-                        if photo_id > 0 {
+                        if is_admin && photo_id > 0 {
                             dropdown_menu_item(
                                 close: Some(&menu),
                                 attrs: attributes! {
@@ -392,16 +531,18 @@ pub async fn renter_panel(
                                 "Remove photo"
                             )
                         }
-                        dropdown_menu_separator()
-                        dropdown_menu_item(
-                            close: Some(&menu),
-                            attrs: attributes! {
-                                class="text-destructive hover:bg-destructive/10"
-                                @click=$(|_e: Event| x_open.set(true))
-                            },
-                            icon(data: iconify_icon!("lucide:trash-2"))
-                            "Delete renter"
-                        )
+                        if can_delete {
+                            dropdown_menu_separator()
+                            dropdown_menu_item(
+                                close: Some(&menu),
+                                attrs: attributes! {
+                                    class="text-destructive hover:bg-destructive/10"
+                                    @click=$(|_e: Event| x_open.set(true))
+                                },
+                                icon(data: iconify_icon!("lucide:trash-2"))
+                                "Delete renter"
+                            )
+                        }
                     )
                 )
             }
@@ -430,7 +571,7 @@ pub async fn renter_panel(
                         url: &upload_photo,
                         mode: "photo",
                         title: &photo_title,
-                        text: if photo_id > 0 { "Change photo" } else { "Add photo" },
+                        text: photo_text,
                         small: true
                     )
                 }
@@ -462,6 +603,173 @@ pub async fn renter_panel(
             }
         }
         <p class="text-xs text-muted-foreground">(&added)</p>
+
+        // ---- Billing ----
+        <section class="flex flex-col gap-2">
+            <h3 class="text-sm font-semibold">"Billing & dues"</h3>
+            <div class="flex flex-col gap-3 rounded-lg border bg-background/60 p-3">
+                <div class="flex items-end justify-between gap-3">
+                    <div class="flex flex-col">
+                        <span class="text-xs text-muted-foreground">
+                            (balance_title)
+                        </span>
+                        <span
+                            class=(format!(
+                                "text-2xl leading-tight font-semibold tracking-tight tabular-nums {balance_tone}",
+                            ))
+                        >
+                            (&balance_text)
+                        </span>
+                    </div>
+                    <span class="text-xs text-muted-foreground">(&balance_until)</span>
+                </div>
+                <dl class="grid grid-cols-2 gap-3">
+                    for (title, value) in &totals {
+                        <div class="flex flex-col">
+                            <dt class="text-xs text-muted-foreground">(*title)</dt>
+                            <dd class="text-sm font-medium tabular-nums">(value)</dd>
+                        </div>
+                    }
+                </dl>
+                if !due.is_empty() {
+                    <div class="flex flex-col gap-1 border-t pt-3">
+                        <span class="text-xs text-muted-foreground">
+                            "Months not fully paid"
+                        </span>
+                        <ul class="flex flex-col gap-0.5 text-sm tabular-nums">
+                            for (month, left) in &due {
+                                <li class="flex justify-between gap-3">
+                                    <span>(month)</span>
+                                    <span class="text-amber-700 dark:text-amber-300">
+                                        (left)
+                                    </span>
+                                </li>
+                            }
+                        </ul>
+                        if more_due > 0 {
+                            <span class="text-xs text-muted-foreground">
+                                "and "
+                                (more_due)
+                                " earlier"
+                            </span>
+                        }
+                    </div>
+                }
+            </div>
+        </section>
+
+        // ---- Overrides and adjustments ----
+        <section class="flex flex-col gap-2">
+            <div class="flex items-center justify-between gap-2">
+                <h3 class="text-sm font-semibold">"Overrides & adjustments"</h3>
+                if can_manage {
+                    button(
+                        variant: ButtonVariant::Outline,
+                        size: ButtonSize::Sm,
+                        attrs: attributes! {
+                            type="button"
+                            class="gap-1.5"
+                            @click=$(|_e: Event| {
+                                j_kind.set("override".to_owned());
+                                j_month.set(month_j.clone());
+                                j_amount.set("".to_owned());
+                                j_reason.set("".to_owned());
+                                j_error.set("".to_owned());
+                                j_open.set(true);
+                            })
+                        },
+                        icon(
+                            data: iconify_icon!("lucide:plus"),
+                            attrs: attributes! { class="size-3.5" }
+                        )
+                        "Add adjustment"
+                    )
+                }
+            </div>
+            if detail.adjustments.is_empty() {
+                <p
+                    class="rounded-lg border border-dashed px-3 py-4 text-center text-sm text-muted-foreground"
+                >
+                    "None. Rent is charged as agreed."
+                </p>
+            } else {
+                <ul class="flex flex-col divide-y rounded-lg border">
+                    #[key(adjustment.id)]
+                    for adjustment in &detail.adjustments {
+                        let adjustment_id = adjustment.id;
+                        let month = month_short(&adjustment.month);
+                        let kind = adjustment.kind.label();
+                        let (amount, tone) = match adjustment.kind {
+                            AdjustmentKind::Override => {
+                                (inr(adjustment.amount.into()), "text-foreground")
+                            }
+                            AdjustmentKind::Adjustment if adjustment.amount < 0 => {
+                                (
+                                    signed_inr(adjustment.amount),
+                                    "text-emerald-700 dark:text-emerald-300",
+                                )
+                            }
+                            AdjustmentKind::Adjustment => {
+                                (
+                                    signed_inr(adjustment.amount),
+                                    "text-amber-700 dark:text-amber-300",
+                                )
+                            }
+                        };
+                        let delete_title = format!("{kind} {amount} for {month}");
+                        <li class="flex items-center gap-2 px-3 py-2">
+                            <div class="flex min-w-0 flex-1 flex-col gap-0.5">
+                                <div class="flex flex-wrap items-center gap-2">
+                                    <span class="text-sm font-medium tabular-nums">
+                                        (&month)
+                                    </span>
+                                    <span
+                                        class="rounded-md border px-1.5 py-0.5 text-xs text-muted-foreground"
+                                    >
+                                        (kind)
+                                    </span>
+                                </div>
+                                if let Some(reason) = &adjustment.reason {
+                                    <span
+                                        class="text-xs break-words whitespace-pre-line text-muted-foreground"
+                                    >
+                                        (reason)
+                                    </span>
+                                }
+                            </div>
+                            <span
+                                class=(format!(
+                                    "shrink-0 text-sm font-semibold tabular-nums {tone}",
+                                ))
+                            >
+                                (&amount)
+                            </span>
+                            if is_admin {
+                                button(
+                                    variant: ButtonVariant::Ghost,
+                                    size: ButtonSize::Icon,
+                                    attrs: attributes! {
+                                        type="button"
+                                        aria-label="Delete adjustment"
+                                        title="Delete adjustment"
+                                        class="[&]:size-8 text-muted-foreground hover:text-destructive"
+                                        @click=$(|_e: Event| {
+                                            jd_id.set(adjustment_id);
+                                            jd_title.set(delete_title.clone());
+                                            jd_open.set(true);
+                                        })
+                                    },
+                                    icon(
+                                        data: iconify_icon!("lucide:trash-2"),
+                                        attrs: attributes! { class="size-4" }
+                                    )
+                                )
+                            }
+                        </li>
+                    }
+                </ul>
+            }
+        </section>
 
         // ---- Documents ----
         <section class="flex flex-col gap-2">
@@ -513,7 +821,7 @@ pub async fn renter_panel(
                                     }
                                     <span class="text-xs text-muted-foreground">(&by)</span>
                                 </div>
-                                if can_manage {
+                                if is_admin {
                                     button(
                                         variant: ButtonVariant::Ghost,
                                         size: ButtonSize::Icon,
@@ -574,7 +882,7 @@ pub async fn renter_panel(
                                                     >
                                                 }
                                             </a>
-                                            if can_manage {
+                                            if is_admin {
                                                 <button
                                                     type="button"
                                                     aria-label="Remove file"
@@ -636,9 +944,21 @@ pub async fn renter_panel(
                     for stay in &detail.stays {
                         let code = stay.room_code.clone();
                         let period = period_label(stay.start_date, stay.end_date);
-                        let rent = stay.monthly_rent.map(
-                            |r| format!("{}/mo", inr(r.into())),
+                        let rent = format!(
+                            "{}/mo",
+                            inr(
+                                effective_stay_rent(stay, &detail.rent_changes, &month_now).into(
+
+                                ),
+                            ),
                         );
+                        let billing = billing_label(stay);
+                        let changes: Vec<tenancy_rent_changes::Model> = detail
+                            .rent_changes
+                            .iter()
+                            .filter(|c| c.tenancy_id == stay.id)
+                            .cloned()
+                            .collect();
                         let open = stay.end_date.is_none();
                         <li class="flex items-center gap-3 px-3 py-2">
                             <button
@@ -652,17 +972,27 @@ pub async fn renter_panel(
                                 @click=$(|_e: Event| {
                                     room_sel.set(code.clone());
                                     mode.set("plan".to_owned());
+                                    let c = code.clone();
+                                    // Keep the room on refresh.
+                                    let _js = raw!(
+                                        "window.history.replaceState(null, '', '/rooms?view=plan&room=' + encodeURIComponent(${c}.toString()));",
+                                        drop(c),
+                                    );
                                 })
                             >
                                 (&stay.room_code)
                             </button>
                             <div class="flex min-w-0 flex-col">
                                 <span class="text-sm tabular-nums">(&period)</span>
-                                if let Some(rent) = &rent {
-                                    <span class="text-xs text-muted-foreground tabular-nums">
-                                        (rent)
-                                    </span>
-                                }
+                                <span class="text-xs text-muted-foreground tabular-nums">
+                                    (&rent)
+                                    " · "
+                                    (&billing)
+                                </span>
+                                rent_history(
+                                    start_rent: stay.monthly_rent,
+                                    changes: &changes
+                                )
                             </div>
                         </li>
                     }
@@ -674,10 +1004,69 @@ pub async fn renter_panel(
             <h3 class="text-sm font-semibold">"Recent changes"</h3>
             activity_list(entries: &log, names: &names, compact: true)
         </section>
+
+        // ---- Danger zone ----
+        if is_admin {
+            <section
+                class="flex flex-col gap-3 rounded-lg border border-destructive/30 p-3"
+            >
+                <h3
+                    class="inline-flex items-center gap-1.5 text-sm font-semibold text-destructive"
+                >
+                    icon(
+                        data: iconify_icon!("lucide:triangle-alert"),
+                        attrs: attributes! { class="size-4" }
+                    )
+                    "Danger zone"
+                </h3>
+                if can_delete {
+                    <p class="text-sm text-muted-foreground">
+                        "No stays, payments, adjustments or documents are linked to this renter. Deleting permanently removes their profile."
+                    </p>
+                    button(
+                        variant: ButtonVariant::Destructive,
+                        size: ButtonSize::Sm,
+                        attrs: attributes! {
+                            type="button"
+                            class="gap-1.5 self-start"
+                            @click=$(|_e: Event| x_open.set(true))
+                        },
+                        icon(
+                            data: iconify_icon!("lucide:trash-2"),
+                            attrs: attributes! { class="size-4" }
+                        )
+                        "Delete renter"
+                    )
+                } else {
+                    <p
+                        id="renter-delete-blocked"
+                        class="rounded-lg bg-muted/50 px-3 py-2 text-sm text-muted-foreground"
+                    >
+                        (&delete_blocked)
+                    </p>
+                    button(
+                        variant: ButtonVariant::Destructive,
+                        size: ButtonSize::Sm,
+                        attrs: attributes! {
+                            type="button"
+                            class="gap-1.5 self-start"
+                            disabled=""
+                            aria-describedby="renter-delete-blocked"
+                        },
+                        icon(
+                            data: iconify_icon!("lucide:trash-2"),
+                            attrs: attributes! { class="size-4" }
+                        )
+                        "Delete renter"
+                    )
+                }
+            </section>
+        }
     </div>
 
     // Borrowed: the nested `view!`s would move them.
-    let (dd_title, df_title) = (&dd_title, &df_title);
+    let (dd_title, df_title, jd_title) = (&dd_title, &df_title, &jd_title);
+    let (renter, photo_src) = (&renter, &photo_src);
 
     // ---------------- Edit details ----------------
     form_dialog(
@@ -701,21 +1090,145 @@ pub async fn renter_panel(
                     e_phone.get(),
                     e_dob.get(),
                     e_age.get(),
+                    e_opening.get(),
                     e_notes.get()
                 );
                 ok "Renter updated";
                 error e_error
             ))
         },
-        renter_fields(
-            prefix: "renter-edit",
-            name: &e_name,
-            phone: &e_phone,
-            dob: &e_dob,
-            age: &e_age,
-            notes: &e_notes
-        )
+        <div class="flex flex-col gap-4">
+            if storage_ready {
+                <div class="flex flex-wrap items-center gap-3">
+                    if let Some(src) = photo_src {
+                        <img
+                            src=(src)
+                            alt=(&photo_title)
+                            class="size-12 shrink-0 rounded-lg border bg-muted object-cover"
+                        >
+                    } else {
+                        <span
+                            class="inline-flex size-12 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-base font-semibold text-primary"
+                        >
+                            (initials(&renter.name))
+                        </span>
+                    }
+                    <div class="flex flex-col gap-1.5">
+                        <span class="text-sm font-medium">"Photo"</span>
+                        upload_button(
+                            url: &upload_photo,
+                            mode: "photo",
+                            title: &photo_title,
+                            text: photo_text,
+                            small: true
+                        )
+                    </div>
+                </div>
+            }
+            renter_fields(
+                prefix: "renter-edit",
+                name: &e_name,
+                phone: &e_phone,
+                dob: &e_dob,
+                age: &e_age,
+                opening_balance: &e_opening,
+                notes: &e_notes
+            )
+        </div>
     )
+
+    // ---------------- Add an override or adjustment ----------------
+    form_dialog(
+        id: "adjustment-dialog",
+        open: &j_open,
+        saving: &j_saving,
+        error: Some(&j_error),
+        title: view! { "Add adjustment" },
+        description: view! {
+            "A one-off change to what they owe for a month. For a lasting change, use Change rent on their room."
+        },
+        submit_text: "Add",
+        glyph: Some(iconify_icon!("lucide:check")),
+        submit: attributes! {
+            @click=(submit!(
+                (j_open, j_saving, toast, version)
+                add_adjustment_proc(
+                    id,
+                    j_month.get(),
+                    j_kind.get(),
+                    j_amount.get(),
+                    j_reason.get()
+                );
+                ok "Adjustment added";
+                error j_error
+            ))
+        },
+        <div class="flex flex-col gap-4">
+            select_field(
+                id: "adjustment-kind",
+                title: "Kind",
+                value: &j_kind,
+                options: &adjustment_kinds
+            )
+            <div class="grid grid-cols-2 gap-3">
+                text_field(
+                    id: "adjustment-month",
+                    title: "Month",
+                    value: &j_month,
+                    kind: Some("month"),
+                    placeholder: Some("YYYY-MM"),
+                    required: true
+                )
+                money_field(
+                    id: "adjustment-amount",
+                    title: "Amount",
+                    value: &j_amount,
+                    required: true,
+                    signed: true
+                )
+            </div>
+            <p class="text-xs text-muted-foreground">
+                <span :hidden=$(j_kind.get() != "override")>
+                    "The whole rent for that month, for all their rooms together. ₹0 waives it."
+                </span>
+                <span :hidden=$(j_kind.get() == "override")>
+                    "On top of the rent: 500 for an extra charge, -500 for a waiver or write-off."
+                </span>
+            </p>
+            text_field(
+                id: "adjustment-reason",
+                title: "Reason",
+                value: &j_reason,
+                placeholder: Some("e.g. Away for half the month")
+            )
+        </div>
+    )
+
+    // ---------------- Delete an override or adjustment ----------------
+    if is_admin {
+        form_dialog(
+            id: "adjustment-delete-dialog",
+            open: &jd_open,
+            saving: &jd_saving,
+            alert: true,
+            tone: Tone::Danger,
+            title: view! { "Delete this adjustment?" },
+            description: view! {
+                <span class="font-medium text-foreground">$(jd_title.get())</span>
+                ". What they owe changes accordingly."
+            },
+            submit_text: "Delete",
+            glyph: Some(iconify_icon!("lucide:trash-2")),
+            submit: attributes! {
+                @click=(submit!(
+                    (jd_open, jd_saving, toast, version)
+                    delete_adjustment_proc(jd_id.get());
+                    ok "Adjustment deleted";
+                    failed "Could not delete"
+                ))
+            }
+        )
+    }
 
     // ---------------- Add document ----------------
     form_dialog(
@@ -768,81 +1281,91 @@ pub async fn renter_panel(
     )
 
     // ---------------- Delete document ----------------
-    form_dialog(
-        id: "document-delete-dialog",
-        open: &dd_open,
-        saving: &dd_saving,
-        alert: true,
-        tone: Tone::Danger,
-        title: view! { "Delete this document?" },
-        description: view! {
-            <span class="font-medium text-foreground">$(dd_title.get())</span>
-            " and all its files are deleted for good."
-        },
-        submit_text: "Delete",
-        glyph: Some(iconify_icon!("lucide:trash-2")),
-        submit: attributes! {
-            @click=(submit!(
-                (dd_open, dd_saving, toast, version)
-                delete_document_proc(dd_id.get());
-                ok "Document deleted";
-                failed "Could not delete"
-            ))
-        }
-    )
+    if is_admin {
+        form_dialog(
+            id: "document-delete-dialog",
+            open: &dd_open,
+            saving: &dd_saving,
+            alert: true,
+            tone: Tone::Danger,
+            title: view! { "Delete this document?" },
+            description: view! {
+                <span class="font-medium text-foreground">$(dd_title.get())</span>
+                " and all its files are deleted for good."
+            },
+            submit_text: "Delete",
+            glyph: Some(iconify_icon!("lucide:trash-2")),
+            submit: attributes! {
+                @click=(submit!(
+                    (dd_open, dd_saving, toast, version)
+                    delete_document_proc(dd_id.get());
+                    ok "Document deleted";
+                    failed "Could not delete"
+                ))
+            }
+        )
 
-    // ---------------- Delete file / photo ----------------
-    form_dialog(
-        id: "file-delete-dialog",
-        open: &df_open,
-        saving: &df_saving,
-        alert: true,
-        tone: Tone::Danger,
-        title: view! { "Remove this file?" },
-        description: view! {
-            "Remove "
-            <span class="font-medium text-foreground">$(df_title.get())</span>
-            ". It is deleted for good."
-        },
-        submit_text: "Remove",
-        glyph: Some(iconify_icon!("lucide:trash-2")),
-        submit: attributes! {
-            @click=(submit!(
-                (df_open, df_saving, toast, version)
-                delete_file_proc(df_id.get());
-                ok "File removed";
-                failed "Could not remove"
-            ))
-        }
-    )
+        // ---------------- Delete file / photo ----------------
+        form_dialog(
+            id: "file-delete-dialog",
+            open: &df_open,
+            saving: &df_saving,
+            alert: true,
+            tone: Tone::Danger,
+            title: view! { "Remove this file?" },
+            description: view! {
+                "Remove "
+                <span class="font-medium text-foreground">$(df_title.get())</span>
+                ". It is deleted for good."
+            },
+            submit_text: "Remove",
+            glyph: Some(iconify_icon!("lucide:trash-2")),
+            submit: attributes! {
+                @click=(submit!(
+                    (df_open, df_saving, toast, version)
+                    delete_file_proc(df_id.get());
+                    ok "File removed";
+                    failed "Could not remove"
+                ))
+            }
+        )
+    }
 
     // ---------------- Delete renter ----------------
-    form_dialog(
-        id: "renter-delete-dialog",
-        open: &x_open,
-        saving: &x_saving,
-        alert: true,
-        tone: Tone::Danger,
-        title: view! {
-            "Delete "
-            (&delete_name)
-            "?"
-        },
-        description: view! {
-            "Their stays, documents and files are deleted for good. To record that they left, use Move out on their room instead."
-        },
-        submit_text: "Delete",
-        glyph: Some(iconify_icon!("lucide:trash-2")),
-        submit: attributes! {
-            @click=(submit!(
-                (x_open, x_saving, toast, version)
-                delete_renter_proc(id);
-                ok "Renter deleted";
-                failed "Could not delete";
-                then { renter_sel.set(0i32); }
-            ))
-        }
-    )
+    if is_admin && can_delete {
+        form_dialog(
+            id: "renter-delete-dialog",
+            open: &x_open,
+            saving: &x_saving,
+            alert: true,
+            tone: Tone::Danger,
+            title: view! {
+                "Delete "
+                (&renter.name)
+                "?"
+            },
+            description: view! {
+                "This permanently deletes their profile (name, phone, age, notes and opening balance) and can't be undone. Only delete renters added by mistake."
+            },
+            submit_text: "Delete",
+            glyph: Some(iconify_icon!("lucide:trash-2")),
+            submit: attributes! {
+                @click=(submit!(
+                    (x_open, x_saving, toast, version)
+                    delete_renter_proc(id);
+                    ok "Renter deleted";
+                    failed "Could not delete";
+                    then {
+                        renter_sel.set(0i32);
+                        let _js = raw!(
+                            "window.history.replaceState(null, '', '/rooms?view=renters');",
+                            (),
+                        );
+                    }
+                ))
+            }
+        )
+    }
 }
 .boxed())
 }

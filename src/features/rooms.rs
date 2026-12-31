@@ -1,34 +1,45 @@
 //! Rooms, renters, documents and stays: queries, validation and writes. No
 //! markup; access checks happen in the callers (shards, procedures and the
-//! upload routes). Every write records who did it in `room_activity`.
+//! upload routes). Every write records who did it in `room_activity` (a line
+//! everyone sees) and in the admin-only audit log (structured details).
 //!
 //! Stays (`tenancies`) give the occupancy: a room is occupied when it has a
 //! stay with no end date. `start_date = None` means "since before records".
+//! What a stay is billed is separate from its dates: whole months from
+//! `billing_start_month` to `billing_end_month`, see [`crate::features::billing`].
 
 use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Datelike, NaiveDate};
 use sea_orm::{
-  ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DatabaseTransaction,
-  EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
-  sea_query::Expr,
+  ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseConnection,
+  DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set,
+  TransactionTrait, sea_query::IntoCondition,
 };
+use serde_json::{Value, json};
 
+use crate::entities::renter_adjustments::{self, AdjustmentKind};
 use crate::entities::renter_documents::{self, DocumentType};
-use crate::entities::{renter_files, renters, room_activity, rooms, tenancies};
-use crate::features::records::{date_label, inr, today};
+use crate::entities::{
+  rent_data, renter_files, renters, room_activity, rooms, tenancies, tenancy_rent_changes,
+};
+use crate::features::audit::{self, Actor, AuditEntry};
+use crate::features::billing::{self, RenterLedger, effective_stay_rent};
+use crate::features::records::{date_label, default_month, inr, month_label, parse_month, today};
 use crate::utils::db::{by_id, db_error, now};
 
 /// Longest name, label, phone or note accepted.
 const NAME_MAX: usize = 100;
 const LABEL_MAX: usize = 60;
 const NOTES_MAX: usize = 1000;
-/// Largest rent or deposit (₹).
+const REASON_MAX: usize = 500;
+/// Largest rent, deposit, opening balance or adjustment (₹).
 pub const MONEY_MAX: i32 = 10_000_000;
 pub const OCCUPANTS_MAX: i16 = 50;
 
 const NO_RENTER: &str = "This renter no longer exists";
 const NO_DOCUMENT: &str = "This document no longer exists";
+const BILLING_ORDER: &str = "Billing end month cannot be before billing start month";
 
 /// `5 Mar 2026 – now`, `before records – 2 Jan 2026`.
 pub fn period_label(start: Option<NaiveDate>, end: Option<NaiveDate>) -> String {
@@ -88,22 +99,73 @@ fn required_date(raw: &str, what: &str) -> Result<NaiveDate, String> {
   optional_date(raw, what)?.ok_or_else(|| format!("Enter the {what}"))
 }
 
-/// Whole rupees or empty.
-fn optional_money(raw: &str, what: &str) -> Result<Option<i32>, String> {
-  let raw = raw.trim().trim_start_matches('₹').replace(',', "");
-  if raw.is_empty() {
+/// Whole rupees from `min` to [`MONEY_MAX`], `None` when empty. Takes a sign, then
+/// `₹`, and commas: `-₹1,500`.
+fn parse_money(raw: &str, what: &str, min: i32) -> Result<Option<i32>, String> {
+  let raw = raw.trim();
+  let (sign, rest) = match raw.strip_prefix(['+', '-']) {
+    Some(rest) => (if raw.starts_with('-') { -1 } else { 1 }, rest),
+    None => (1, raw),
+  };
+  let digits = rest.trim().trim_start_matches('₹').trim().replace(',', "");
+  if digits.is_empty() && rest.len() == raw.len() {
     return Ok(None);
   }
-  let value: i32 = raw
-    .parse()
-    .map_err(|_| format!("{what} must be a whole number of rupees"))?;
-  if !(0..=MONEY_MAX).contains(&value) {
-    return Err(format!(
-      "{what} must be between ₹0 and {}",
-      inr(MONEY_MAX.into())
-    ));
+  // `parse` alone would take a second sign.
+  let value = digits
+    .parse::<i64>()
+    .ok()
+    .filter(|_| digits.starts_with(|c: char| c.is_ascii_digit()))
+    .ok_or_else(|| format!("{what} must be a whole number of rupees"))?;
+  i32::try_from(value * sign)
+    .ok()
+    .filter(|v| (min..=MONEY_MAX).contains(v))
+    .map(Some)
+    .ok_or_else(|| {
+      format!(
+        "{what} must be between {} and {}",
+        inr(min.into()),
+        inr(MONEY_MAX.into())
+      )
+    })
+}
+
+/// Whole rupees or empty.
+fn optional_money(raw: &str, what: &str) -> Result<Option<i32>, String> {
+  parse_money(raw, what, 0)
+}
+
+/// Whole rupees; 0 is fine (a room clubbed with another, a rent-free stay).
+fn required_money(raw: &str, what: &str) -> Result<i32, String> {
+  parse_money(raw, what, 0)?.ok_or_else(|| format!("Enter the {what}"))
+}
+
+/// Whole rupees with an optional sign; empty is 0.
+fn optional_signed_money(raw: &str, what: &str) -> Result<i32, String> {
+  Ok(parse_money(raw, what, -MONEY_MAX)?.unwrap_or(0))
+}
+
+/// Whole rupees with an optional sign, not 0.
+fn required_signed_nonzero_money(raw: &str, what: &str) -> Result<i32, String> {
+  match parse_money(raw, what, -MONEY_MAX)? {
+    None => Err(format!("Enter the {what}")),
+    Some(0) => Err(format!("{what} cannot be ₹0")),
+    Some(value) => Ok(value),
   }
-  Ok(Some(value))
+}
+
+/// A month as `YYYY-MM`, or empty.
+fn optional_month(raw: &str, what: &str) -> Result<Option<String>, String> {
+  if raw.trim().is_empty() {
+    return Ok(None);
+  }
+  let (year, month) = parse_month(raw).ok_or_else(|| format!("Enter a valid {what}"))?;
+  Ok(Some(billing::format_month(year, month)))
+}
+
+/// A month as `YYYY-MM`.
+fn required_month(raw: &str, what: &str) -> Result<String, String> {
+  optional_month(raw, what)?.ok_or_else(|| format!("Enter the {what}"))
 }
 
 fn optional_occupants(raw: &str) -> Result<Option<i16>, String> {
@@ -148,20 +210,20 @@ pub fn valid_code(raw: &str) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Activity log
+// Activity and audit log
 // ---------------------------------------------------------------------------
 
 /// A change in progress: its transaction and who makes it. Dropping it without
 /// [`Write::finish`] rolls back.
 struct Write<'a> {
   txn: DatabaseTransaction,
-  user_id: &'a str,
+  actor: Actor<'a>,
 }
 
 impl<'a> Write<'a> {
-  async fn begin(db: &DatabaseConnection, user_id: &'a str) -> Result<Self, String> {
+  async fn begin(db: &DatabaseConnection, actor: Actor<'a>) -> Result<Self, String> {
     let txn = db.begin().await.map_err(db_error("begin"))?;
-    Ok(Self { txn, user_id })
+    Ok(Self { txn, actor })
   }
 
   /// Record who did what, for the Activity view and per room / renter.
@@ -173,7 +235,7 @@ impl<'a> Write<'a> {
     renter_id: Option<i32>,
   ) -> Result<(), String> {
     room_activity::ActiveModel {
-      user_id: Set(self.user_id.to_owned()),
+      user_id: Set(self.actor.user_id.to_owned()),
       action: Set(action.to_owned()),
       summary: Set(summary.to_owned()),
       room_code: Set(room_code.map(str::to_owned)),
@@ -185,6 +247,25 @@ impl<'a> Write<'a> {
     .await
     .map_err(db_error("insert activity"))?;
     Ok(())
+  }
+
+  /// Add the audit log entry. `action` is `<entity type>.<verb>`.
+  async fn audit(
+    &self,
+    action: &str,
+    entity_id: impl ToString,
+    summary: &str,
+    details: Value,
+  ) -> Result<(), String> {
+    let entry = AuditEntry {
+      actor: self.actor,
+      action,
+      entity_type: entity_type(action),
+      entity_id: entity_id.to_string(),
+      summary,
+      details,
+    };
+    audit::record(&self.txn, entry).await
   }
 
   /// Log the change and commit. Returns the summary, for the toast.
@@ -199,6 +280,136 @@ impl<'a> Write<'a> {
     self.txn.commit().await.map_err(db_error("commit"))?;
     Ok(summary)
   }
+}
+
+/// `stay.transfer` → `stay`.
+fn entity_type(action: &str) -> &str {
+  action.split_once('.').map_or(action, |(kind, _)| kind)
+}
+
+/// An ID number for the audit log, which outlives the document: show at most a
+/// third of the characters (capped at four, none for four or fewer).
+fn mask_doc_number(number: Option<&str>) -> Option<String> {
+  number.map(|number| {
+    let len = number.chars().count();
+    let visible = if len <= 4 { 0 } else { (len / 3).min(4) };
+    let tail: String = number.chars().skip(len - visible).collect();
+    format!("••••{tail}")
+  })
+}
+
+/// Audit details of an update: the whole row before and after, and which fields
+/// differ.
+fn diff(before: Value, after: Value) -> Value {
+  let changed: Vec<&String> = after
+    .as_object()
+    .into_iter()
+    .flatten()
+    .filter(|(key, value)| before.get(key) != Some(value))
+    .map(|(key, _)| key)
+    .collect();
+  json!({ "changed": changed, "before": before, "after": after })
+}
+
+fn day(date: Option<NaiveDate>) -> Option<String> {
+  date.map(|d| d.to_string())
+}
+
+fn room_json(r: &rooms::Model) -> Value {
+  json!({
+    "code": r.code,
+    "rentable": r.rentable,
+    "usage": r.usage,
+    "notes": r.notes,
+    "default_rent": r.default_rent,
+  })
+}
+
+fn renter_json(r: &renters::Model) -> Value {
+  json!({
+    "id": r.id,
+    "name": r.name,
+    "phone": r.phone,
+    "dob": day(r.dob),
+    "age": r.age,
+    "age_on": day(r.age_on),
+    "notes": r.notes,
+    "opening_balance": r.opening_balance,
+    "created_by": r.created_by,
+    "created_at": r.created_at.to_rfc3339(),
+  })
+}
+
+fn stay_json(s: &tenancies::Model) -> Value {
+  json!({
+    "id": s.id,
+    "room_code": s.room_code,
+    "renter_id": s.renter_id,
+    "start_date": day(s.start_date),
+    "end_date": day(s.end_date),
+    "monthly_rent": s.monthly_rent,
+    "billing_start_month": s.billing_start_month.trim(),
+    "billing_end_month": s.billing_end_month.as_deref().map(str::trim),
+    "deposit": s.deposit,
+    "occupants": s.occupants,
+    "notes": s.notes,
+    "created_by": s.created_by,
+    "created_at": s.created_at.to_rfc3339(),
+  })
+}
+
+fn rent_change_json(c: &tenancy_rent_changes::Model) -> Value {
+  json!({
+    "id": c.id,
+    "tenancy_id": c.tenancy_id,
+    "effective_month": c.effective_month.trim(),
+    "monthly_rent": c.monthly_rent,
+    "reason": c.reason,
+    "created_by": c.created_by,
+    "created_at": c.created_at.to_rfc3339(),
+  })
+}
+
+fn adjustment_json(a: &renter_adjustments::Model) -> Value {
+  json!({
+    "id": a.id,
+    "renter_id": a.renter_id,
+    "month": a.month.trim(),
+    "kind": a.kind.slug(),
+    "amount": a.amount,
+    "reason": a.reason,
+    "created_by": a.created_by,
+    "created_at": a.created_at.to_rfc3339(),
+  })
+}
+
+fn document_json(d: &renter_documents::Model) -> Value {
+  json!({
+    "id": d.id,
+    "renter_id": d.renter_id,
+    "doc_type": d.doc_type.slug(),
+    "label": d.label,
+    "number": mask_doc_number(d.number.as_deref()),
+    "created_by": d.created_by,
+    "created_at": d.created_at.to_rfc3339(),
+  })
+}
+
+fn file_json(f: &renter_files::Model) -> Value {
+  json!({
+    "id": f.id,
+    "renter_id": f.renter_id,
+    "document_id": f.document_id,
+    "object_key": f.object_key,
+    "content_type": f.content_type,
+    "size_bytes": f.size_bytes,
+    "created_by": f.created_by,
+    "created_at": f.created_at.to_rfc3339(),
+  })
+}
+
+fn list_json<T>(rows: &[T], one: fn(&T) -> Value) -> Vec<Value> {
+  rows.iter().map(one).collect()
 }
 
 /// Which entries to list.
@@ -234,11 +445,15 @@ pub async fn activity(
 // Queries
 // ---------------------------------------------------------------------------
 
-/// A stay with the renter's name.
+/// A stay with the renter's name and its rent.
 #[derive(Clone, Debug)]
 pub struct Stay {
   pub stay: tenancies::Model,
   pub renter_name: String,
+  /// Rent in effect in the month payments are due for now ([`default_month`]).
+  pub current_rent: i32,
+  /// Rent changes, earliest month first.
+  pub rent_changes: Vec<tenancy_rent_changes::Model>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -285,14 +500,9 @@ impl RoomInfo {
     }
   }
 
-  /// Sum of the current stays' rent, if any has one.
+  /// Sum of the current stays' rent; `None` when nobody lives there.
   pub fn rent(&self) -> Option<i64> {
-    let rents: Vec<i64> = self
-      .current
-      .iter()
-      .filter_map(|s| s.stay.monthly_rent.map(i64::from))
-      .collect();
-    (!rents.is_empty()).then(|| rents.iter().sum())
+    (!self.current.is_empty()).then(|| self.current.iter().map(|s| i64::from(s.current_rent)).sum())
   }
 }
 
@@ -318,20 +528,48 @@ async fn renter_names(
   )
 }
 
-async fn with_names(
+/// Rent changes of the given stays, earliest month first.
+async fn rent_changes_of(
+  db: &impl ConnectionTrait,
+  stays: &[tenancies::Model],
+) -> Result<Vec<tenancy_rent_changes::Model>, String> {
+  if stays.is_empty() {
+    return Ok(Vec::new());
+  }
+  tenancy_rent_changes::Entity::find()
+    .filter(tenancy_rent_changes::Column::TenancyId.is_in(stays.iter().map(|s| s.id)))
+    .order_by_asc(tenancy_rent_changes::Column::EffectiveMonth)
+    .order_by_asc(tenancy_rent_changes::Column::Id)
+    .all(db)
+    .await
+    .map_err(db_error("load rent changes"))
+}
+
+/// Add each stay's renter name and rent.
+async fn with_details(
   db: &impl ConnectionTrait,
   stays: Vec<tenancies::Model>,
 ) -> Result<Vec<Stay>, String> {
   let names = renter_names(db, stays.iter().map(|s| s.renter_id)).await?;
+  let mut changes: HashMap<i32, Vec<tenancy_rent_changes::Model>> = HashMap::new();
+  for change in rent_changes_of(db, &stays).await? {
+    changes.entry(change.tenancy_id).or_default().push(change);
+  }
+  let month = default_month(today());
   Ok(
     stays
       .into_iter()
-      .map(|stay| Stay {
-        renter_name: names
-          .get(&stay.renter_id)
-          .cloned()
-          .unwrap_or_else(|| "Unknown".to_owned()),
-        stay,
+      .map(|stay| {
+        let rent_changes = changes.remove(&stay.id).unwrap_or_default();
+        Stay {
+          renter_name: names
+            .get(&stay.renter_id)
+            .cloned()
+            .unwrap_or_else(|| "Unknown".to_owned()),
+          current_rent: effective_stay_rent(&stay, &rent_changes, &month),
+          rent_changes,
+          stay,
+        }
       })
       .collect(),
   )
@@ -364,7 +602,7 @@ pub async fn rooms_overview(db: &DatabaseConnection) -> Result<Vec<RoomInfo>, St
     .await
     .map_err(db_error("load stays"))?;
   let mut by_room: BTreeMap<String, Vec<Stay>> = BTreeMap::new();
-  for stay in with_names(db, open).await? {
+  for stay in with_details(db, open).await? {
     by_room
       .entry(stay.stay.room_code.clone())
       .or_default()
@@ -399,7 +637,7 @@ pub async fn room_detail(
     .await
     .map_err(db_error("load stays"))?;
   sort_stays(&mut stays);
-  let stays = with_names(db, stays).await?;
+  let stays = with_details(db, stays).await?;
   let current = stays
     .iter()
     .filter(|s| s.stay.end_date.is_none())
@@ -500,6 +738,64 @@ pub struct RenterDetail {
   pub documents: Vec<DocumentInfo>,
   /// Open stays first.
   pub stays: Vec<tenancies::Model>,
+  /// Rent changes of all of `stays`, earliest month first.
+  pub rent_changes: Vec<tenancy_rent_changes::Model>,
+  /// Overrides and adjustments, latest month first.
+  pub adjustments: Vec<renter_adjustments::Model>,
+  /// The account up to the month payments are due for now ([`default_month`]).
+  pub ledger: RenterLedger,
+  /// What keeps them from being deleted (`2 stays`, `1 payment`).
+  pub delete_blockers: Vec<String>,
+}
+
+impl RenterDetail {
+  pub fn can_delete(&self) -> bool {
+    self.delete_blockers.is_empty()
+  }
+}
+
+/// How many records (or non-zero opening balance) belong to a renter. Any of
+/// them keeps the renter from being deleted.
+struct LinkedRecords {
+  stays: u64,
+  payments: u64,
+  adjustments: u64,
+  documents: u64,
+  /// The photo and the documents' files.
+  files: u64,
+  opening_balance: i32,
+}
+
+impl LinkedRecords {
+  /// `2 stays`, `1 payment`, `₹5,000 opening balance`: only what there is.
+  fn blockers(&self) -> Vec<String> {
+    let mut parts: Vec<String> = [
+      (self.stays, "stay"),
+      (self.payments, "payment"),
+      (self.adjustments, "adjustment"),
+      (self.documents, "document"),
+      (self.files, "uploaded file"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{count} {what}{}", if count == 1 { "" } else { "s" }))
+    .collect();
+    if self.opening_balance != 0 {
+      parts.push(format!(
+        "{} opening balance",
+        inr(self.opening_balance.into())
+      ));
+    }
+    parts
+  }
+}
+
+async fn payment_count(db: &impl ConnectionTrait, renter_id: i32) -> Result<u64, String> {
+  rent_data::Entity::find()
+    .filter(rent_data::Column::RenterId.eq(renter_id))
+    .count(db)
+    .await
+    .map_err(db_error("count payments"))
 }
 
 pub async fn renter_detail(
@@ -531,6 +827,20 @@ pub async fn renter_detail(
     .await
     .map_err(db_error("load stays"))?;
   sort_stays(&mut stays);
+  let rent_changes = rent_changes_of(db, &stays).await?;
+  let adjustments = adjustments_of(db, id).await?;
+  let Some(ledger) = billing::renter_ledger(db, id, &default_month(today())).await? else {
+    return Ok(None);
+  };
+  let delete_blockers = LinkedRecords {
+    stays: stays.len() as u64,
+    payments: payment_count(db, id).await?,
+    adjustments: adjustments.len() as u64,
+    documents: docs.len() as u64,
+    files: files.len() as u64,
+    opening_balance: renter.opening_balance,
+  }
+  .blockers();
   let photo = files
     .iter()
     .filter(|f| f.document_id.is_none())
@@ -552,7 +862,25 @@ pub async fn renter_detail(
     photo,
     documents,
     stays,
+    rent_changes,
+    adjustments,
+    ledger,
+    delete_blockers,
   }))
+}
+
+/// A renter's overrides and adjustments, latest month first.
+async fn adjustments_of(
+  db: &impl ConnectionTrait,
+  renter_id: i32,
+) -> Result<Vec<renter_adjustments::Model>, String> {
+  renter_adjustments::Entity::find()
+    .filter(renter_adjustments::Column::RenterId.eq(renter_id))
+    .order_by_desc(renter_adjustments::Column::Month)
+    .order_by_desc(renter_adjustments::Column::Id)
+    .all(db)
+    .await
+    .map_err(db_error("load adjustments"))
 }
 
 pub async fn file(db: &DatabaseConnection, id: i32) -> Result<Option<renter_files::Model>, String> {
@@ -570,17 +898,20 @@ pub struct RoomInput {
   pub rentable: bool,
   pub usage: String,
   pub notes: String,
+  /// Rent suggested for new stays; may be empty.
+  pub default_rent: String,
 }
 
 pub async fn update_room(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   code: &str,
   input: &RoomInput,
 ) -> Result<String, String> {
   let usage = optional_text(&input.usage, LABEL_MAX, "Use")?;
   let notes = optional_text(&input.notes, NOTES_MAX, "Notes")?;
-  let w = Write::begin(db, user_id).await?;
+  let default_rent = optional_money(&input.default_rent, "Default rent")?;
+  let w = Write::begin(db, actor).await?;
   let room = by_id::<rooms::Entity>(&w.txn, code.to_owned(), "This room no longer exists").await?;
   let mut changes = Vec::new();
   if room.rentable != input.rentable {
@@ -599,20 +930,30 @@ pub async fn update_room(
   if room.notes != notes {
     changes.push("notes changed".to_owned());
   }
+  if room.default_rent != default_rent {
+    changes.push(match default_rent {
+      Some(rent) => format!("default rent set to {}", inr(rent.into())),
+      None => "default rent cleared".to_owned(),
+    });
+  }
   if changes.is_empty() {
     return Ok("Nothing changed.".to_owned());
   }
+  let before = room_json(&room);
   let mut active: rooms::ActiveModel = room.into();
   active.rentable = Set(input.rentable);
   active.usage = Set(usage);
   active.notes = Set(notes);
-  active.updated_by = Set(Some(user_id.to_owned()));
+  active.default_rent = Set(default_rent);
+  active.updated_by = Set(Some(actor.user_id.to_owned()));
   active.updated_at = Set(now());
-  active
+  let room = active
     .update(&w.txn)
     .await
     .map_err(db_error("update room"))?;
   let summary = format!("Room {code}: {}", changes.join(", "));
+  let details = diff(before, room_json(&room));
+  w.audit("room.update", code, &summary, details).await?;
   w.finish("room_update", summary, Some(code), None).await
 }
 
@@ -629,7 +970,7 @@ async fn rentable_room(db: &impl ConnectionTrait, code: &str, hint: &str) -> Res
 // Stays
 // ---------------------------------------------------------------------------
 
-/// The optional terms of a stay, as typed.
+/// The terms of a stay, as typed; only the rent is required.
 pub struct TermsInput {
   pub monthly_rent: String,
   pub deposit: String,
@@ -638,7 +979,7 @@ pub struct TermsInput {
 }
 
 struct Terms {
-  monthly_rent: Option<i32>,
+  monthly_rent: i32,
   deposit: Option<i32>,
   occupants: Option<i16>,
   notes: Option<String>,
@@ -647,7 +988,7 @@ struct Terms {
 impl TermsInput {
   fn validate(&self) -> Result<Terms, String> {
     Ok(Terms {
-      monthly_rent: optional_money(&self.monthly_rent, "Monthly rent")?,
+      monthly_rent: required_money(&self.monthly_rent, "Monthly rent")?,
       deposit: optional_money(&self.deposit, "Deposit")?,
       occupants: optional_occupants(&self.occupants)?,
       notes: optional_text(&self.notes, NOTES_MAX, "Notes")?,
@@ -661,20 +1002,25 @@ pub struct AssignInput {
   pub renter_id: i32,
   pub new_name: String,
   pub new_phone: String,
+  /// Dues (`+`) or credit (`-`) a new renter comes with; may be empty.
+  pub new_opening_balance: String,
   /// Empty = since before records.
   pub start: String,
+  /// First month charged, `YYYY-MM`.
+  pub billing_start_month: String,
   pub terms: TermsInput,
 }
 
 pub async fn assign(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   input: &AssignInput,
 ) -> Result<String, String> {
   let code = valid_code(&input.room_code).ok_or_else(|| "Pick a room".to_owned())?;
   let start = optional_date(&input.start, "start date")?;
+  let billing_start_month = required_month(&input.billing_start_month, "billing start month")?;
   let terms = input.terms.validate()?;
-  let w = Write::begin(db, user_id).await?;
+  let w = Write::begin(db, actor).await?;
   let hint = ". Change that in the room's settings first.";
   rentable_room(&w.txn, &code, hint).await?;
   let (renter_id, name, created) = if input.renter_id > 0 {
@@ -683,10 +1029,12 @@ pub async fn assign(
   } else {
     let name = required_name(&input.new_name)?;
     let phone = optional_phone(&input.new_phone)?;
+    let opening_balance = optional_signed_money(&input.new_opening_balance, "Opening balance")?;
     let renter = renters::ActiveModel {
       name: Set(name.clone()),
       phone: Set(phone),
-      created_by: Set(user_id.to_owned()),
+      opening_balance: Set(opening_balance),
+      created_by: Set(actor.user_id.to_owned()),
       created_at: Set(now()),
       updated_at: Set(now()),
       ..Default::default()
@@ -694,28 +1042,29 @@ pub async fn assign(
     .insert(&w.txn)
     .await
     .map_err(db_error("insert renter"))?;
-    w.log(
-      "renter_create",
-      &format!("Added renter {name}"),
-      None,
-      Some(renter.id),
-    )
-    .await?;
+    let summary = format!("Added renter {name}");
+    w.log("renter_create", &summary, None, Some(renter.id))
+      .await?;
+    let details = json!({ "renter": renter_json(&renter) });
+    w.audit("renter.create", renter.id, &summary, details)
+      .await?;
     (renter.id, name, true)
   };
   if lives_in(&w.txn, &code, renter_id, 0).await? {
     return Err(format!("{name} already lives in room {code}"));
   }
-  tenancies::ActiveModel {
+  let stay = tenancies::ActiveModel {
     room_code: Set(code.clone()),
     renter_id: Set(renter_id),
     start_date: Set(start),
     end_date: Set(None),
     monthly_rent: Set(terms.monthly_rent),
+    billing_start_month: Set(billing_start_month),
+    billing_end_month: Set(None),
     deposit: Set(terms.deposit),
     occupants: Set(terms.occupants),
     notes: Set(terms.notes),
-    created_by: Set(user_id.to_owned()),
+    created_by: Set(actor.user_id.to_owned()),
     created_at: Set(now()),
     updated_by: Set(None),
     updated_at: Set(now()),
@@ -726,6 +1075,8 @@ pub async fn assign(
   .map_err(db_error("insert stay"))?;
   let since = start.map_or_else(|| "before records".to_owned(), date_label);
   let summary = format!("{name} moved into room {code} (from {since})");
+  let details = json!({ "renter_name": name, "new_renter": created, "stay": stay_json(&stay) });
+  w.audit("stay.assign", stay.id, &summary, details).await?;
   let summary = w
     .finish("assign", summary, Some(&code), Some(renter_id))
     .await?;
@@ -772,12 +1123,16 @@ async fn renter_name(db: &impl ConnectionTrait, id: i32) -> Result<String, Strin
 pub struct StayInput {
   pub start: String,
   pub end: String,
+  /// First month charged, `YYYY-MM`.
+  pub billing_start_month: String,
+  /// Last month charged. Empty = still charged, or worked out from `end`.
+  pub billing_end_month: String,
   pub terms: TermsInput,
 }
 
 pub async fn update_stay(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   id: i32,
   input: &StayInput,
 ) -> Result<String, String> {
@@ -788,8 +1143,16 @@ pub async fn update_stay(
   {
     return Err("The end date is before the start date".to_owned());
   }
+  let billing_start = required_month(&input.billing_start_month, "billing start month")?;
+  // A stay that ended is never billed forever; reopening one (both ends empty)
+  // clears its last billed month.
+  let billing_end = optional_month(&input.billing_end_month, "billing end month")?
+    .or_else(|| end.map(|end| billing::default_billing_end_month(end, &billing_start)));
+  if billing_end.as_ref().is_some_and(|end| *end < billing_start) {
+    return Err(BILLING_ORDER.to_owned());
+  }
   let terms = input.terms.validate()?;
-  let w = Write::begin(db, user_id).await?;
+  let w = Write::begin(db, actor).await?;
   let stay = find_stay(&w.txn, id).await?;
   if end.is_none()
     && stay.end_date.is_some()
@@ -799,16 +1162,19 @@ pub async fn update_stay(
   }
   let name = renter_name(&w.txn, stay.renter_id).await?;
   let (code, renter_id) = (stay.room_code.clone(), stay.renter_id);
+  let before = stay_json(&stay);
   let mut active: tenancies::ActiveModel = stay.into();
   active.start_date = Set(start);
   active.end_date = Set(end);
+  active.billing_start_month = Set(billing_start);
+  active.billing_end_month = Set(billing_end);
   active.monthly_rent = Set(terms.monthly_rent);
   active.deposit = Set(terms.deposit);
   active.occupants = Set(terms.occupants);
   active.notes = Set(terms.notes);
-  active.updated_by = Set(Some(user_id.to_owned()));
+  active.updated_by = Set(Some(actor.user_id.to_owned()));
   active.updated_at = Set(now());
-  active
+  let stay = active
     .update(&w.txn)
     .await
     .map_err(db_error("update stay"))?;
@@ -816,19 +1182,25 @@ pub async fn update_stay(
     "Edited {name}'s stay in room {code} ({})",
     period_label(start, end)
   );
+  let mut details = diff(before, stay_json(&stay));
+  details["renter_name"] = json!(name);
+  w.audit("stay.update", id, &summary, details).await?;
   w.finish("stay_update", summary, Some(&code), Some(renter_id))
     .await
 }
 
-/// End an ongoing stay on `end` (the move-out day).
+/// End an ongoing stay on `end` (the move-out day). `billing_end` is the last
+/// month charged; empty = worked out from `end`.
 pub async fn end_stay(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   id: i32,
   end: &str,
+  billing_end: &str,
 ) -> Result<String, String> {
   let end = required_date(end, "move-out date")?;
-  let w = Write::begin(db, user_id).await?;
+  let billing_end = optional_month(billing_end, "last billed month")?;
+  let w = Write::begin(db, actor).await?;
   let stay = find_stay(&w.txn, id).await?;
   if stay.end_date.is_some() {
     return Err("This stay has already ended".to_owned());
@@ -836,30 +1208,92 @@ pub async fn end_stay(
   if stay.start_date.is_some_and(|s| end < s) {
     return Err("The move-out date is before they moved in".to_owned());
   }
+  let billing_end = billing_end
+    .unwrap_or_else(|| billing::default_billing_end_month(end, &stay.billing_start_month));
+  if billing_end.as_str() < stay.billing_start_month.trim() {
+    return Err(BILLING_ORDER.to_owned());
+  }
   let name = renter_name(&w.txn, stay.renter_id).await?;
   let (code, renter_id) = (stay.room_code.clone(), stay.renter_id);
+  let before = stay_json(&stay);
   let mut active: tenancies::ActiveModel = stay.into();
   active.end_date = Set(Some(end));
-  active.updated_by = Set(Some(user_id.to_owned()));
+  active.billing_end_month = Set(Some(billing_end.clone()));
+  active.updated_by = Set(Some(actor.user_id.to_owned()));
   active.updated_at = Set(now());
-  active.update(&w.txn).await.map_err(db_error("end stay"))?;
-  let summary = format!("{name} moved out of room {code} on {}", date_label(end));
+  let stay = active.update(&w.txn).await.map_err(db_error("end stay"))?;
+  let summary = format!(
+    "{name} moved out of room {code} on {} (billed until {})",
+    date_label(end),
+    month_label(&billing_end)
+  );
+  let mut details = diff(before, stay_json(&stay));
+  details["renter_name"] = json!(name);
+  w.audit("stay.end", id, &summary, details).await?;
   w.finish("stay_end", summary, Some(&code), Some(renter_id))
     .await
 }
 
+/// When a renter changes rooms on `date`: the last month billed for the old room
+/// (billed from `old_start`) and the first one for the new. Months left empty
+/// follow from the others so that no month is billed for both rooms; that only
+/// happens when both are typed in.
+fn transfer_months(
+  date: NaiveDate,
+  old_start: &str,
+  old_end: &str,
+  new_start: &str,
+) -> Result<(String, String), String> {
+  let old_start = old_start.trim();
+  let move_month = required_month(&billing::month_of(date), "moving date")?;
+  let old_end = optional_month(old_end, "last month billed for the old room")?;
+  let new_start = optional_month(new_start, "first month billed for the new room")?;
+  if old_end.as_deref().is_some_and(|end| end < old_start) {
+    return Err(BILLING_ORDER.to_owned());
+  }
+  let old_end = match (old_end, &new_start) {
+    (Some(end), _) => end,
+    // The old room is billed for at least one month, so the new one can't start
+    // in that month by accident.
+    (None, Some(start)) => billing::prev_month(start)
+      .filter(|end| end.as_str() >= old_start)
+      .ok_or_else(|| {
+        format!(
+          "The old room is already billed for {}. Bill the new room from a later month, or enter until when the old room is billed.",
+          month_label(old_start)
+        )
+      })?,
+    (None, None) => billing::prev_month(&move_month)
+      .unwrap_or_else(|| move_month.clone())
+      .max(old_start.to_owned()),
+  };
+  let new_start = match new_start {
+    Some(start) => start,
+    None => billing::next_month(&old_end)
+      .unwrap_or_else(|| old_end.clone())
+      .max(move_month),
+  };
+  Ok((old_end, new_start))
+}
+
 /// Move a renter to another room on `date`: the stay ends that day and a new
-/// one starts with the same terms.
+/// one starts with the same deposit and people. For the months see
+/// [`transfer_months`]; an empty `new_rent` keeps the rent.
+#[allow(clippy::too_many_arguments)]
 pub async fn transfer(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   id: i32,
   to_code: &str,
   date: &str,
+  old_billing_end: &str,
+  new_billing_start: &str,
+  new_rent: &str,
 ) -> Result<String, String> {
   let to_code = valid_code(to_code).ok_or_else(|| "Pick the room they move to".to_owned())?;
   let date = required_date(date, "moving date")?;
-  let w = Write::begin(db, user_id).await?;
+  let new_rent = optional_money(new_rent, "Monthly rent")?;
+  let w = Write::begin(db, actor).await?;
   let stay = find_stay(&w.txn, id).await?;
   if stay.end_date.is_some() {
     return Err("This stay has already ended".to_owned());
@@ -870,23 +1304,39 @@ pub async fn transfer(
   if stay.start_date.is_some_and(|s| date < s) {
     return Err("The moving date is before they moved in".to_owned());
   }
+  let (old_end, new_start) = transfer_months(
+    date,
+    &stay.billing_start_month,
+    old_billing_end,
+    new_billing_start,
+  )?;
   rentable_room(&w.txn, &to_code, "").await?;
   let name = renter_name(&w.txn, stay.renter_id).await?;
   if lives_in(&w.txn, &to_code, stay.renter_id, 0).await? {
     return Err(format!("{name} already lives in room {to_code}"));
   }
+  let next_rent = match new_rent {
+    Some(rent) => rent,
+    None => {
+      let changes = rent_changes_of(&w.txn, std::slice::from_ref(&stay)).await?;
+      effective_stay_rent(&stay, &changes, &new_start)
+    }
+  };
   let from_code = stay.room_code.clone();
   let renter_id = stay.renter_id;
+  let before = stay_json(&stay);
   let next = tenancies::ActiveModel {
     room_code: Set(to_code.clone()),
     renter_id: Set(renter_id),
     start_date: Set(Some(date)),
     end_date: Set(None),
-    monthly_rent: Set(stay.monthly_rent),
+    monthly_rent: Set(next_rent),
+    billing_start_month: Set(new_start),
+    billing_end_month: Set(None),
     deposit: Set(stay.deposit),
     occupants: Set(stay.occupants),
     notes: Set(Some(format!("Moved from room {from_code}"))),
-    created_by: Set(user_id.to_owned()),
+    created_by: Set(actor.user_id.to_owned()),
     created_at: Set(now()),
     updated_by: Set(None),
     updated_at: Set(now()),
@@ -894,14 +1344,20 @@ pub async fn transfer(
   };
   let mut active: tenancies::ActiveModel = stay.into();
   active.end_date = Set(Some(date));
-  active.updated_by = Set(Some(user_id.to_owned()));
+  active.billing_end_month = Set(Some(old_end));
+  active.updated_by = Set(Some(actor.user_id.to_owned()));
   active.updated_at = Set(now());
-  active.update(&w.txn).await.map_err(db_error("end stay"))?;
-  next.insert(&w.txn).await.map_err(db_error("insert stay"))?;
+  let old = active.update(&w.txn).await.map_err(db_error("end stay"))?;
+  let next = next.insert(&w.txn).await.map_err(db_error("insert stay"))?;
   let summary = format!(
     "{name} moved from room {from_code} to room {to_code} on {}",
     date_label(date)
   );
+  let mut details = diff(before, stay_json(&old));
+  details["renter_name"] = json!(name);
+  details["new_stay_id"] = json!(next.id);
+  details["new_stay"] = stay_json(&next);
+  w.audit("stay.transfer", id, &summary, details).await?;
   w.log("transfer", &summary, Some(&from_code), Some(renter_id))
     .await?;
   w.finish("transfer", summary, Some(&to_code), None).await
@@ -910,12 +1366,13 @@ pub async fn transfer(
 /// Delete a stay entered by mistake.
 pub async fn delete_stay(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   id: i32,
 ) -> Result<String, String> {
-  let w = Write::begin(db, user_id).await?;
+  let w = Write::begin(db, actor).await?;
   let stay = find_stay(&w.txn, id).await?;
   let name = renter_name(&w.txn, stay.renter_id).await?;
+  let changes = rent_changes_of(&w.txn, std::slice::from_ref(&stay)).await?;
   tenancies::Entity::delete_by_id(id)
     .exec(&w.txn)
     .await
@@ -925,11 +1382,236 @@ pub async fn delete_stay(
     stay.room_code,
     period_label(stay.start_date, stay.end_date)
   );
+  let details = json!({
+    "renter_name": name,
+    "stay": stay_json(&stay),
+    "rent_changes": list_json(&changes, rent_change_json),
+  });
+  w.audit("stay.delete", id, &summary, details).await?;
   w.finish(
     "stay_delete",
     summary,
     Some(&stay.room_code),
     Some(stay.renter_id),
+  )
+  .await
+}
+
+// ---------------------------------------------------------------------------
+// Rent changes
+// ---------------------------------------------------------------------------
+
+/// Change a stay's rent from `effective_month` on. Setting the same month again
+/// replaces that change.
+pub async fn set_rent_change(
+  db: &DatabaseConnection,
+  actor: Actor<'_>,
+  tenancy_id: i32,
+  effective_month: &str,
+  monthly_rent: &str,
+  reason: &str,
+) -> Result<String, String> {
+  let month = required_month(effective_month, "effective month")?;
+  let rent = required_money(monthly_rent, "New monthly rent")?;
+  let reason = optional_text(reason, REASON_MAX, "Reason")?;
+  let w = Write::begin(db, actor).await?;
+  let stay = find_stay(&w.txn, tenancy_id).await?;
+  if month.as_str() < stay.billing_start_month.trim() {
+    return Err("Effective month cannot be before the stay's billing start month".to_owned());
+  }
+  let name = renter_name(&w.txn, stay.renter_id).await?;
+  let existing = rent_changes_of(&w.txn, std::slice::from_ref(&stay))
+    .await?
+    .into_iter()
+    .find(|c| c.effective_month.trim() == month);
+  let (change, mut details) = match existing {
+    Some(existing) => {
+      let before = rent_change_json(&existing);
+      let mut active: tenancy_rent_changes::ActiveModel = existing.into();
+      active.monthly_rent = Set(rent);
+      active.reason = Set(reason);
+      let change = active
+        .update(&w.txn)
+        .await
+        .map_err(db_error("update rent change"))?;
+      let details = diff(before, rent_change_json(&change));
+      (change, details)
+    }
+    None => {
+      let change = tenancy_rent_changes::ActiveModel {
+        tenancy_id: Set(tenancy_id),
+        effective_month: Set(month.clone()),
+        monthly_rent: Set(rent),
+        reason: Set(reason),
+        created_by: Set(actor.user_id.to_owned()),
+        created_at: Set(now()),
+        ..Default::default()
+      }
+      .insert(&w.txn)
+      .await
+      .map_err(db_error("insert rent change"))?;
+      let details = json!({ "before": null, "after": rent_change_json(&change) });
+      (change, details)
+    }
+  };
+  let summary = format!(
+    "{name}'s rent for room {} is {}/mo from {}",
+    stay.room_code,
+    inr(rent.into()),
+    month_label(&month)
+  );
+  details["renter_name"] = json!(name);
+  details["room_code"] = json!(stay.room_code);
+  w.audit("rate_change.set", change.id, &summary, details)
+    .await?;
+  w.finish(
+    "rent_change_set",
+    summary,
+    Some(&stay.room_code),
+    Some(stay.renter_id),
+  )
+  .await
+}
+
+/// Remove a rent change: the rent before it applies again.
+pub async fn delete_rent_change(
+  db: &DatabaseConnection,
+  actor: Actor<'_>,
+  id: i32,
+) -> Result<String, String> {
+  let w = Write::begin(db, actor).await?;
+  let missing = "This rent change no longer exists";
+  let change = by_id::<tenancy_rent_changes::Entity>(&w.txn, id, missing).await?;
+  let stay = find_stay(&w.txn, change.tenancy_id).await?;
+  let name = renter_name(&w.txn, stay.renter_id).await?;
+  tenancy_rent_changes::Entity::delete_by_id(id)
+    .exec(&w.txn)
+    .await
+    .map_err(db_error("delete rent change"))?;
+  let summary = format!(
+    "Removed {name}'s rent change to {}/mo from {} (room {})",
+    inr(change.monthly_rent.into()),
+    month_label(&change.effective_month),
+    stay.room_code
+  );
+  let details = json!({
+    "renter_name": name,
+    "room_code": stay.room_code,
+    "rent_change": rent_change_json(&change),
+  });
+  w.audit("rate_change.delete", id, &summary, details).await?;
+  w.finish(
+    "rent_change_delete",
+    summary,
+    Some(&stay.room_code),
+    Some(stay.renter_id),
+  )
+  .await
+}
+
+// ---------------------------------------------------------------------------
+// Overrides and adjustments
+// ---------------------------------------------------------------------------
+
+/// `+₹500`, `−₹500`: a signed adjustment.
+pub fn signed_inr(amount: i32) -> String {
+  let sign = if amount < 0 { '−' } else { '+' };
+  format!("{sign}{}", inr(i64::from(amount).abs()))
+}
+
+/// `rent override of ₹1,500 for March 2026`, `adjustment of −₹500 for …`.
+fn describe_adjustment(kind: AdjustmentKind, amount: i32, month: &str) -> String {
+  let what = match kind {
+    AdjustmentKind::Override => format!("rent override of {}", inr(amount.into())),
+    AdjustmentKind::Adjustment => format!("adjustment of {}", signed_inr(amount)),
+  };
+  format!("{what} for {}", month_label(month))
+}
+
+/// Replace a renter's rent for one month (`override`) or add a signed amount to
+/// what they owe for it (`adjustment`).
+pub async fn add_adjustment(
+  db: &DatabaseConnection,
+  actor: Actor<'_>,
+  renter_id: i32,
+  month: &str,
+  kind: &str,
+  amount: &str,
+  reason: &str,
+) -> Result<String, String> {
+  let month = required_month(month, "month")?;
+  let kind =
+    AdjustmentKind::parse(kind.trim()).ok_or_else(|| "Pick override or adjustment".to_owned())?;
+  let amount = match kind {
+    AdjustmentKind::Override => required_money(amount, "Override rent")?,
+    AdjustmentKind::Adjustment => required_signed_nonzero_money(amount, "Adjustment amount")?,
+  };
+  let reason = optional_text(reason, REASON_MAX, "Reason")?;
+  let w = Write::begin(db, actor).await?;
+  let name = by_id::<renters::Entity>(&w.txn, renter_id, NO_RENTER)
+    .await?
+    .name;
+  if kind == AdjustmentKind::Override
+    && adjustments_of(&w.txn, renter_id)
+      .await?
+      .iter()
+      .any(|a| a.kind == kind && a.month.trim() == month)
+  {
+    return Err(format!(
+      "There is already a rent override for {}. Delete it first to replace it.",
+      month_label(&month)
+    ));
+  }
+  let adjustment = renter_adjustments::ActiveModel {
+    renter_id: Set(renter_id),
+    month: Set(month.clone()),
+    kind: Set(kind),
+    amount: Set(amount),
+    reason: Set(reason),
+    created_by: Set(actor.user_id.to_owned()),
+    created_at: Set(now()),
+    updated_by: Set(None),
+    updated_at: Set(now()),
+    ..Default::default()
+  }
+  .insert(&w.txn)
+  .await
+  .map_err(db_error("insert adjustment"))?;
+  let summary = format!(
+    "Added {name}'s {}",
+    describe_adjustment(kind, amount, &month)
+  );
+  let details = json!({ "renter_name": name, "adjustment": adjustment_json(&adjustment) });
+  w.audit("adjustment.create", adjustment.id, &summary, details)
+    .await?;
+  w.finish("adjustment_add", summary, None, Some(renter_id))
+    .await
+}
+
+pub async fn delete_adjustment(
+  db: &DatabaseConnection,
+  actor: Actor<'_>,
+  id: i32,
+) -> Result<String, String> {
+  let w = Write::begin(db, actor).await?;
+  let missing = "This adjustment no longer exists";
+  let adjustment = by_id::<renter_adjustments::Entity>(&w.txn, id, missing).await?;
+  let name = renter_name(&w.txn, adjustment.renter_id).await?;
+  renter_adjustments::Entity::delete_by_id(id)
+    .exec(&w.txn)
+    .await
+    .map_err(db_error("delete adjustment"))?;
+  let summary = format!(
+    "Deleted {name}'s {}",
+    describe_adjustment(adjustment.kind, adjustment.amount, &adjustment.month)
+  );
+  let details = json!({ "renter_name": name, "adjustment": adjustment_json(&adjustment) });
+  w.audit("adjustment.delete", id, &summary, details).await?;
+  w.finish(
+    "adjustment_delete",
+    summary,
+    None,
+    Some(adjustment.renter_id),
   )
   .await
 }
@@ -945,6 +1627,8 @@ pub struct RenterInput {
   pub dob: String,
   pub age: String,
   pub notes: String,
+  /// Dues (`+`) or credit (`-`) from before billing; empty = 0.
+  pub opening_balance: String,
 }
 
 struct ValidRenter {
@@ -953,6 +1637,7 @@ struct ValidRenter {
   dob: Option<NaiveDate>,
   age: Option<i16>,
   notes: Option<String>,
+  opening_balance: i32,
 }
 
 impl RenterInput {
@@ -980,6 +1665,7 @@ impl RenterInput {
       // The date of birth gives the age; a typed age is only kept without it.
       age: if dob.is_some() { None } else { age },
       notes: optional_text(&self.notes, NOTES_MAX, "Notes")?,
+      opening_balance: optional_signed_money(&self.opening_balance, "Opening balance")?,
     })
   }
 }
@@ -987,11 +1673,11 @@ impl RenterInput {
 /// Add a renter with no room. Returns the new id and a toast description.
 pub async fn create_renter(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   input: &RenterInput,
 ) -> Result<(i32, String), String> {
   let valid = input.validate()?;
-  let w = Write::begin(db, user_id).await?;
+  let w = Write::begin(db, actor).await?;
   let renter = renters::ActiveModel {
     name: Set(valid.name.clone()),
     phone: Set(valid.phone),
@@ -999,7 +1685,8 @@ pub async fn create_renter(
     age: Set(valid.age),
     age_on: Set(valid.age.map(|_| today())),
     notes: Set(valid.notes),
-    created_by: Set(user_id.to_owned()),
+    opening_balance: Set(valid.opening_balance),
+    created_by: Set(actor.user_id.to_owned()),
     created_at: Set(now()),
     updated_at: Set(now()),
     ..Default::default()
@@ -1008,6 +1695,9 @@ pub async fn create_renter(
   .await
   .map_err(db_error("insert renter"))?;
   let summary = format!("Added renter {}", valid.name);
+  let details = json!({ "renter": renter_json(&renter) });
+  w.audit("renter.create", renter.id, &summary, details)
+    .await?;
   let summary = w
     .finish("renter_create", summary, None, Some(renter.id))
     .await?;
@@ -1016,12 +1706,12 @@ pub async fn create_renter(
 
 pub async fn update_renter(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   id: i32,
   input: &RenterInput,
 ) -> Result<String, String> {
   let valid = input.validate()?;
-  let w = Write::begin(db, user_id).await?;
+  let w = Write::begin(db, actor).await?;
   let renter = by_id::<renters::Entity>(&w.txn, id, NO_RENTER).await?;
   let mut changes = Vec::new();
   if renter.name != valid.name {
@@ -1039,6 +1729,13 @@ pub async fn update_renter(
   if renter.notes != valid.notes {
     changes.push("notes".to_owned());
   }
+  if renter.opening_balance != valid.opening_balance {
+    changes.push(format!(
+      "opening balance {} (was {})",
+      inr(valid.opening_balance.into()),
+      inr(renter.opening_balance.into())
+    ));
+  }
   if changes.is_empty() {
     return Ok("Nothing changed.".to_owned());
   }
@@ -1048,6 +1745,7 @@ pub async fn update_renter(
     Some(age) if renter.age == Some(age) => renter.age_on.or(Some(today())),
     Some(_) => Some(today()),
   };
+  let before = renter_json(&renter);
   let mut active: renters::ActiveModel = renter.into();
   active.name = Set(valid.name.clone());
   active.phone = Set(valid.phone);
@@ -1055,44 +1753,87 @@ pub async fn update_renter(
   active.age = Set(valid.age);
   active.age_on = Set(age_on);
   active.notes = Set(valid.notes);
+  active.opening_balance = Set(valid.opening_balance);
   active.updated_at = Set(now());
-  active
+  let renter = active
     .update(&w.txn)
     .await
     .map_err(db_error("update renter"))?;
   let summary = format!("Updated {}: {}", valid.name, changes.join(", "));
+  let details = diff(before, renter_json(&renter));
+  w.audit("renter.update", id, &summary, details).await?;
   w.finish("renter_update", summary, None, Some(id)).await
 }
 
-/// Storage keys of the files matching `filter`.
-async fn file_keys(db: &impl ConnectionTrait, filter: Expr) -> Result<Vec<String>, String> {
+/// The files matching `filter`.
+async fn files_where(
+  db: &impl ConnectionTrait,
+  filter: impl IntoCondition,
+) -> Result<Vec<renter_files::Model>, String> {
   let files = renter_files::Entity::find().filter(filter).all(db).await;
-  let files = files.map_err(db_error("load files"))?;
-  Ok(files.into_iter().map(|f| f.object_key).collect())
+  files.map_err(db_error("load files"))
 }
 
-/// Delete a renter with their stays, documents and files. Returns the toast
-/// description and the storage keys to delete.
+fn object_keys(files: Vec<renter_files::Model>) -> Vec<String> {
+  files.into_iter().map(|f| f.object_key).collect()
+}
+
+/// Delete a renter nothing is linked to: no stays (past ones included),
+/// payments, adjustments, documents or files.
 pub async fn delete_renter(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   id: i32,
-) -> Result<(String, Vec<String>), String> {
-  let w = Write::begin(db, user_id).await?;
-  let renter = by_id::<renters::Entity>(&w.txn, id, NO_RENTER).await?;
-  let keys = file_keys(&w.txn, renter_files::Column::RenterId.eq(id)).await?;
+) -> Result<String, String> {
+  let w = Write::begin(db, actor).await?;
+  // Locked, so that nothing can be linked between the checks and the delete
+  // (documents and files would be deleted along).
+  let renter = renters::Entity::find_by_id(id)
+    .lock_exclusive()
+    .one(&w.txn)
+    .await
+    .map_err(db_error("load renter"))?
+    .ok_or(NO_RENTER)?;
+  let blockers = LinkedRecords {
+    stays: tenancies::Entity::find()
+      .filter(tenancies::Column::RenterId.eq(id))
+      .count(&w.txn)
+      .await
+      .map_err(db_error("count stays"))?,
+    payments: payment_count(&w.txn, id).await?,
+    adjustments: renter_adjustments::Entity::find()
+      .filter(renter_adjustments::Column::RenterId.eq(id))
+      .count(&w.txn)
+      .await
+      .map_err(db_error("count adjustments"))?,
+    documents: renter_documents::Entity::find()
+      .filter(renter_documents::Column::RenterId.eq(id))
+      .count(&w.txn)
+      .await
+      .map_err(db_error("count documents"))?,
+    files: renter_files::Entity::find()
+      .filter(renter_files::Column::RenterId.eq(id))
+      .count(&w.txn)
+      .await
+      .map_err(db_error("count files"))?,
+    opening_balance: renter.opening_balance,
+  }
+  .blockers();
+  if !blockers.is_empty() {
+    return Err(format!(
+      "Cannot delete {}: they have {}. Renters with stays, payments, adjustments, documents, photos or a non-zero opening balance cannot be deleted.",
+      renter.name,
+      blockers.join(", ")
+    ));
+  }
   renters::Entity::delete_by_id(id)
     .exec(&w.txn)
     .await
     .map_err(db_error("delete renter"))?;
-  let summary = format!(
-    "Deleted renter {} with their stays and documents",
-    renter.name
-  );
-  Ok((
-    w.finish("renter_delete", summary, None, Some(id)).await?,
-    keys,
-  ))
+  let summary = format!("Deleted renter {}", renter.name);
+  let details = json!({ "renter": renter_json(&renter) });
+  w.audit("renter.delete", id, &summary, details).await?;
+  w.finish("renter_delete", summary, None, Some(id)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1108,7 +1849,7 @@ pub struct DocumentInput {
 /// Add a document (its files are uploaded next).
 pub async fn add_document(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   renter_id: i32,
   input: &DocumentInput,
 ) -> Result<String, String> {
@@ -1119,16 +1860,16 @@ pub async fn add_document(
     return Err("Name the document (e.g. Driving licence)".to_owned());
   }
   let number = optional_text(&input.number, LABEL_MAX, "Number")?;
-  let w = Write::begin(db, user_id).await?;
+  let w = Write::begin(db, actor).await?;
   let name = by_id::<renters::Entity>(&w.txn, renter_id, NO_RENTER)
     .await?
     .name;
-  renter_documents::ActiveModel {
+  let doc = renter_documents::ActiveModel {
     renter_id: Set(renter_id),
     doc_type: Set(doc_type),
     label: Set(label.clone()),
     number: Set(number),
-    created_by: Set(user_id.to_owned()),
+    created_by: Set(actor.user_id.to_owned()),
     created_at: Set(now()),
     ..Default::default()
   }
@@ -1137,6 +1878,8 @@ pub async fn add_document(
   .map_err(db_error("insert document"))?;
   let title = document_title(doc_type, label.as_deref());
   let summary = format!("Added {title} for {name}");
+  let details = json!({ "renter_name": name, "document": document_json(&doc) });
+  w.audit("document.add", doc.id, &summary, details).await?;
   w.finish("document_add", summary, None, Some(renter_id))
     .await
 }
@@ -1153,12 +1896,12 @@ pub fn document_title(doc_type: DocumentType, label: Option<&str>) -> String {
 /// Delete a document with its files. Returns the keys to delete.
 pub async fn delete_document(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   id: i32,
 ) -> Result<(String, Vec<String>), String> {
-  let w = Write::begin(db, user_id).await?;
+  let w = Write::begin(db, actor).await?;
   let doc = by_id::<renter_documents::Entity>(&w.txn, id, NO_DOCUMENT).await?;
-  let keys = file_keys(&w.txn, renter_files::Column::DocumentId.eq(id)).await?;
+  let files = files_where(&w.txn, renter_files::Column::DocumentId.eq(id)).await?;
   renter_documents::Entity::delete_by_id(id)
     .exec(&w.txn)
     .await
@@ -1168,10 +1911,16 @@ pub async fn delete_document(
     "Deleted {} of {name}",
     document_title(doc.doc_type, doc.label.as_deref())
   );
+  let details = json!({
+    "renter_name": name,
+    "document": document_json(&doc),
+    "files": list_json(&files, file_json),
+  });
+  w.audit("document.delete", id, &summary, details).await?;
   Ok((
     w.finish("document_delete", summary, None, Some(doc.renter_id))
       .await?,
-    keys,
+    object_keys(files),
   ))
 }
 
@@ -1209,29 +1958,26 @@ pub const FILES_PER_DOCUMENT: u64 = 10;
 /// keys are returned for deletion.
 pub async fn add_file(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   target: &UploadTarget,
   key: &str,
   content_type: &str,
   size: usize,
 ) -> Result<(String, Vec<String>), String> {
-  let w = Write::begin(db, user_id).await?;
+  let w = Write::begin(db, actor).await?;
   let name = renter_name(&w.txn, target.renter_id).await?;
-  let mut replaced = Vec::new();
+  let mut replaced: Vec<renter_files::Model> = Vec::new();
   let summary = match target.document_id {
     None => {
-      let old = renter_files::Entity::find()
-        .filter(renter_files::Column::RenterId.eq(target.renter_id))
-        .filter(renter_files::Column::DocumentId.is_null())
-        .all(&w.txn)
-        .await
-        .map_err(db_error("load photo"))?;
-      for photo in old {
+      let photos = Condition::all()
+        .add(renter_files::Column::RenterId.eq(target.renter_id))
+        .add(renter_files::Column::DocumentId.is_null());
+      replaced = files_where(&w.txn, photos).await?;
+      for photo in &replaced {
         renter_files::Entity::delete_by_id(photo.id)
           .exec(&w.txn)
           .await
           .map_err(db_error("delete photo"))?;
-        replaced.push(photo.object_key);
       }
       format!("Set {name}'s photo")
     }
@@ -1253,13 +1999,13 @@ pub async fn add_file(
       )
     }
   };
-  renter_files::ActiveModel {
+  let file = renter_files::ActiveModel {
     renter_id: Set(target.renter_id),
     document_id: Set(target.document_id),
     object_key: Set(key.to_owned()),
     content_type: Set(content_type.to_owned()),
     size_bytes: Set(i32::try_from(size).unwrap_or(i32::MAX)),
-    created_by: Set(user_id.to_owned()),
+    created_by: Set(actor.user_id.to_owned()),
     created_at: Set(now()),
     ..Default::default()
   }
@@ -1271,20 +2017,26 @@ pub async fn add_file(
   } else {
     "photo_set"
   };
+  let details = json!({
+    "renter_name": name,
+    "file": file_json(&file),
+    "replaced": list_json(&replaced, file_json),
+  });
+  w.audit("file.add", file.id, &summary, details).await?;
   Ok((
     w.finish(action, summary, None, Some(target.renter_id))
       .await?,
-    replaced,
+    object_keys(replaced),
   ))
 }
 
 /// Delete one file (a document page or the photo). Returns the keys to delete.
 pub async fn delete_file(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   id: i32,
 ) -> Result<(String, Vec<String>), String> {
-  let w = Write::begin(db, user_id).await?;
+  let w = Write::begin(db, actor).await?;
   let file = by_id::<renter_files::Entity>(&w.txn, id, "This file no longer exists").await?;
   renter_files::Entity::delete_by_id(id)
     .exec(&w.txn)
@@ -1308,6 +2060,8 @@ pub async fn delete_file(
       )
     }
   };
+  let details = json!({ "renter_name": name, "file": file_json(&file) });
+  w.audit("file.delete", id, &summary, details).await?;
   let summary = w
     .finish(action, summary, None, Some(file.renter_id))
     .await?;
@@ -1334,6 +2088,7 @@ mod tests {
       age: Some(30),
       age_on: Some(d("2024-01-01")),
       notes: None,
+      opening_balance: 0,
       created_by: "u".into(),
       created_at: now(),
       updated_at: now(),
@@ -1370,6 +2125,223 @@ mod tests {
   }
 
   #[test]
+  fn money() {
+    let rent = |raw: &str| required_money(raw, "Monthly rent");
+    assert_eq!(rent(" ₹5,000 "), Ok(5000));
+    assert_eq!(rent("₹ 1,00,000"), Ok(100_000));
+    assert_eq!(rent("0"), Ok(0));
+    assert_eq!(rent("10000000"), Ok(MONEY_MAX));
+    for empty in ["", "  ", "₹"] {
+      assert_eq!(rent(empty), Err("Enter the Monthly rent".to_owned()));
+    }
+    assert_eq!(
+      rent("-1").unwrap_err(),
+      "Monthly rent must be between ₹0 and ₹1,00,00,000"
+    );
+    for bad in ["10000001", "99999999999999999999", "12.5", "abc", "₹-5"] {
+      assert!(rent(bad).is_err(), "{bad}");
+    }
+  }
+
+  #[test]
+  fn signed_money() {
+    let opening = |raw: &str| optional_signed_money(raw, "Opening balance");
+    for (raw, value) in [
+      ("", 0),
+      ("₹", 0),
+      ("0", 0),
+      ("-₹500", -500),
+      ("-500", -500),
+      ("- 500", -500),
+      ("+500", 500),
+      ("+₹1,500", 1500),
+      ("1,500", 1500),
+      ("₹1500", 1500),
+      ("-10000000", -MONEY_MAX),
+    ] {
+      assert_eq!(opening(raw), Ok(value), "{raw}");
+    }
+    for bad in [
+      "-",
+      "+",
+      "--5",
+      "+-5",
+      "-₹-5",
+      "-10000001",
+      "10000001",
+      "5x",
+    ] {
+      assert!(opening(bad).is_err(), "{bad}");
+    }
+
+    let adjustment = |raw: &str| required_signed_nonzero_money(raw, "Adjustment amount");
+    assert_eq!(adjustment("-₹2,000"), Ok(-2000));
+    assert_eq!(adjustment("300"), Ok(300));
+    for bad in ["", "0", "-0", "-", "-10000001", "10000001"] {
+      assert!(adjustment(bad).is_err(), "{bad}");
+    }
+    assert_eq!(
+      (signed_inr(1500), signed_inr(-1500)),
+      ("+₹1,500".into(), "−₹1,500".into())
+    );
+  }
+
+  #[test]
+  fn months() {
+    let month = |raw: &str| required_month(raw, "billing start month");
+    assert_eq!(month(" 2026-12 "), Ok("2026-12".to_owned()));
+    assert_eq!(month("2000-01"), Ok("2000-01".to_owned()));
+    assert_eq!(month("2100-12"), Ok("2100-12".to_owned()));
+    assert_eq!(month(" "), Err("Enter the billing start month".to_owned()));
+    for bad in [
+      "2026-13", "2026-00", "1999-12", "2101-01", "2026-1", "Dec 2026",
+    ] {
+      assert_eq!(
+        month(bad),
+        Err("Enter a valid billing start month".to_owned()),
+        "{bad}"
+      );
+    }
+    assert_eq!(optional_month("", "month"), Ok(None));
+    assert_eq!(
+      optional_month("2027-01", "month"),
+      Ok(Some("2027-01".to_owned()))
+    );
+    assert!(optional_month("x", "month").is_err());
+  }
+
+  #[test]
+  fn transfers_bill_no_month_twice() {
+    let months = |date: &str, old_start: &str, old_end: &str, new_start: &str| {
+      transfer_months(d(date), old_start, old_end, new_start)
+    };
+    let ok = |end: &str, start: &str| Ok((end.to_owned(), start.to_owned()));
+    // The month of the move goes to the new room.
+    assert_eq!(
+      months("2027-03-15", "2026-12", "", ""),
+      ok("2027-02", "2027-03")
+    );
+    assert_eq!(
+      months("2027-01-02", "2026-12 ", "", ""),
+      ok("2026-12", "2027-01")
+    );
+    // Unless the old room was only billed from that month (or later).
+    assert_eq!(
+      months("2027-03-15", "2027-03", "", ""),
+      ok("2027-03", "2027-04")
+    );
+    assert_eq!(
+      months("2027-03-15", "2027-05", "", ""),
+      ok("2027-05", "2027-06")
+    );
+    // One month given: the other follows.
+    assert_eq!(
+      months("2027-03-15", "2026-12", "2027-03", ""),
+      ok("2027-03", "2027-04")
+    );
+    assert_eq!(
+      months("2027-03-15", "2026-12", "2027-01", ""),
+      ok("2027-01", "2027-03")
+    );
+    assert_eq!(
+      months("2027-03-15", "2026-12", "", "2027-04"),
+      ok("2027-03", "2027-04")
+    );
+    assert!(months("2027-03-15", "2027-03", "", "2027-03").is_err());
+    // Both given: as typed.
+    assert_eq!(
+      months("2027-03-15", "2027-03", "2027-03", "2027-03"),
+      ok("2027-03", "2027-03")
+    );
+    assert_eq!(
+      months("2027-03-15", "2027-03", "2027-02", ""),
+      Err(BILLING_ORDER.to_owned())
+    );
+    assert!(months("1950-03-15", "2026-12", "", "").is_err());
+  }
+
+  #[test]
+  fn audit_details() {
+    for action in [
+      "stay.transfer",
+      "rate_change.set",
+      "adjustment.create",
+      "room.update",
+    ] {
+      let kind = entity_type(action);
+      assert!(
+        audit::ENTITY_TYPES.iter().any(|(slug, _)| *slug == kind),
+        "{action}"
+      );
+    }
+    let details = diff(
+      json!({ "rent": 2000, "notes": null }),
+      json!({ "rent": 2200, "notes": null }),
+    );
+    assert_eq!(details["changed"], json!(["rent"]));
+    assert_eq!(details["before"]["rent"], 2000);
+    assert_eq!(details["after"]["rent"], 2200);
+  }
+
+  #[test]
+  fn document_numbers_are_masked() {
+    assert_eq!(mask_doc_number(None), None);
+    for (number, masked) in [
+      ("1234 5678 9012", "••••9012"),
+      ("ABCDE1234F", "••••34F"),
+      ("12345", "••••5"),
+      ("1234", "••••"),
+      ("7", "••••"),
+      ("आधार१२३४", "••••३४"),
+    ] {
+      assert_eq!(mask_doc_number(Some(number)).as_deref(), Some(masked));
+    }
+    let doc = renter_documents::Model {
+      id: 1,
+      renter_id: 1,
+      doc_type: DocumentType::Aadhaar,
+      label: None,
+      number: Some("1234 5678 9012".into()),
+      created_by: "u".into(),
+      created_at: now(),
+    };
+    assert_eq!(document_json(&doc)["number"], "••••9012");
+  }
+
+  #[test]
+  fn linked_records_block_deleting() {
+    let none = LinkedRecords {
+      stays: 0,
+      payments: 0,
+      adjustments: 0,
+      documents: 0,
+      files: 0,
+      opening_balance: 0,
+    };
+    assert!(none.blockers().is_empty());
+    let some = LinkedRecords {
+      stays: 2,
+      payments: 1,
+      files: 3,
+      ..none
+    };
+    assert_eq!(
+      some.blockers(),
+      ["2 stays", "1 payment", "3 uploaded files"]
+    );
+    let rest = LinkedRecords {
+      adjustments: 1,
+      documents: 1,
+      opening_balance: 5000,
+      ..none
+    };
+    assert_eq!(
+      rest.blockers(),
+      ["1 adjustment", "1 document", "₹5,000 opening balance"]
+    );
+  }
+
+  #[test]
   fn labels() {
     assert_eq!(period_label(None, None), "Before records – now");
     assert_eq!(
@@ -1391,17 +2363,20 @@ mod tests {
       dob: "1990-01-01".into(),
       age: "40".into(),
       notes: "".into(),
+      opening_balance: "-₹1,500".into(),
     };
     let valid = input.validate().unwrap();
     assert_eq!(valid.name, "Ravi");
     assert_eq!(valid.age, None);
+    assert_eq!(valid.opening_balance, -1500);
     assert!(
       RenterInput {
         name: " ".into(),
         phone: "".into(),
         dob: "".into(),
         age: "".into(),
-        notes: "".into()
+        notes: "".into(),
+        opening_balance: "".into(),
       }
       .validate()
       .is_err()

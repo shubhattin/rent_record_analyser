@@ -2,17 +2,19 @@
 //! validation and writes. No markup here; access checks happen in the callers
 //! (shards and procedures, via [`crate::features::auth`]).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{Datelike, FixedOffset, NaiveDate, Utc};
 use sea_orm::{
-  ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
-  QuerySelect, Set, TransactionTrait,
+  ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
+  QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
   sea_query::{Expr, ExprTrait, Query},
 };
+use serde_json::{Value, json};
 
 use crate::entities::rent_data::{self, RentType};
-use crate::entities::verification_requests;
+use crate::entities::{renters, tenancies, verification_requests};
+use crate::features::audit::{self, Actor, AuditEntry};
 use crate::utils::db::{by_id, db_error, now};
 
 pub const MONTH_NAMES: [&str; 12] = [
@@ -32,6 +34,8 @@ pub const MONTH_NAMES: [&str; 12] = [
 
 /// Largest amount accepted for one record (₹).
 pub const AMOUNT_MAX: i32 = 10_000_000;
+/// Longest note on a record, in characters.
+pub const NOTES_MAX: usize = 500;
 
 /// One record as the UI needs it.
 #[derive(Clone, Debug)]
@@ -45,6 +49,9 @@ pub struct Record {
   pub user_id: String,
   /// Added by a non-admin and not approved yet.
   pub pending: bool,
+  /// Who paid; `None` for electricity and for payments not linked to a renter.
+  pub renter_id: Option<i32>,
+  pub notes: Option<String>,
 }
 
 impl Record {
@@ -162,6 +169,8 @@ async fn with_pending(
         month: r.month.trim().to_owned(),
         rent_type: r.rent_type,
         user_id: r.user_id,
+        renter_id: r.renter_id,
+        notes: r.notes,
       })
       .collect(),
   )
@@ -313,6 +322,113 @@ pub async fn pending_count(db: &DatabaseConnection) -> Result<u64, DbErr> {
 }
 
 // ---------------------------------------------------------------------------
+// Renters a payment can be linked to
+// ---------------------------------------------------------------------------
+
+/// A renter in the "Renter" select of the record form.
+#[derive(Clone, Debug)]
+pub struct RenterOption {
+  pub id: i32,
+  pub name: String,
+  /// Codes of the rooms they live in or, for a past renter, lived in.
+  pub rooms: Vec<String>,
+  /// Has a stay that has not ended.
+  pub is_current: bool,
+}
+
+impl RenterOption {
+  /// `Ravi Kumar · Room 03, 04`, `Sita Devi (past)`, or just the name of a
+  /// renter who never had a room.
+  pub fn label(&self) -> String {
+    if self.rooms.is_empty() {
+      self.name.clone()
+    } else if self.is_current {
+      format!("{} · Room {}", self.name, self.rooms.join(", "))
+    } else {
+      format!("{} (past)", self.name)
+    }
+  }
+}
+
+/// Combines `(id, name)` renters with their `(renter id, room code, still open)`
+/// stays: current renters first, then by name.
+fn group_renters(
+  renters: Vec<(i32, String)>,
+  stays: Vec<(i32, String, bool)>,
+) -> Vec<RenterOption> {
+  let mut by_renter: HashMap<i32, Vec<(String, bool)>> = HashMap::new();
+  for (renter_id, room, open) in stays {
+    by_renter.entry(renter_id).or_default().push((room, open));
+  }
+  let mut options: Vec<RenterOption> = renters
+    .into_iter()
+    .map(|(id, name)| {
+      let stays = by_renter.remove(&id).unwrap_or_default();
+      let is_current = stays.iter().any(|(_, open)| *open);
+      let mut rooms: Vec<String> = stays
+        .into_iter()
+        .filter(|(_, open)| *open == is_current)
+        .map(|(room, _)| room)
+        .collect();
+      rooms.sort_unstable();
+      rooms.dedup();
+      RenterOption {
+        id,
+        name,
+        rooms,
+        is_current,
+      }
+    })
+    .collect();
+  options.sort_by_cached_key(|r| (!r.is_current, r.name.to_lowercase(), r.id));
+  options
+}
+
+/// Every renter: those with an ongoing stay first, then the others, by name.
+pub async fn renter_options(db: &DatabaseConnection) -> Result<Vec<RenterOption>, DbErr> {
+  let renters: Vec<(i32, String)> = renters::Entity::find()
+    .select_only()
+    .column(renters::Column::Id)
+    .column(renters::Column::Name)
+    .into_tuple()
+    .all(db)
+    .await?;
+  let stays: Vec<(i32, String, Option<NaiveDate>)> = tenancies::Entity::find()
+    .select_only()
+    .column(tenancies::Column::RenterId)
+    .column(tenancies::Column::RoomCode)
+    .column(tenancies::Column::EndDate)
+    .into_tuple()
+    .all(db)
+    .await?;
+  let stays = stays
+    .into_iter()
+    .map(|(renter_id, room, end)| (renter_id, room, end.is_none()))
+    .collect();
+  Ok(group_renters(renters, stays))
+}
+
+/// Names of the renters `ids` (repeats are fine).
+pub async fn renter_names(
+  db: &DatabaseConnection,
+  ids: impl IntoIterator<Item = i32>,
+) -> Result<HashMap<i32, String>, DbErr> {
+  let ids: HashSet<i32> = ids.into_iter().collect();
+  if ids.is_empty() {
+    return Ok(HashMap::new());
+  }
+  let rows: Vec<(i32, String)> = renters::Entity::find()
+    .select_only()
+    .column(renters::Column::Id)
+    .column(renters::Column::Name)
+    .filter(renters::Column::Id.is_in(ids))
+    .into_tuple()
+    .all(db)
+    .await?;
+  Ok(rows.into_iter().collect())
+}
+
+// ---------------------------------------------------------------------------
 // Overview grouping (year → month → day)
 // ---------------------------------------------------------------------------
 
@@ -410,6 +526,9 @@ pub struct RecordInput {
   /// `YYYY-MM`.
   pub month: String,
   pub amount: String,
+  /// Empty or `0`: not linked to a renter.
+  pub renter_id: String,
+  pub notes: String,
 }
 
 pub struct ValidRecord {
@@ -417,6 +536,9 @@ pub struct ValidRecord {
   pub date: NaiveDate,
   pub month: String,
   pub amount: i32,
+  /// Always `None` for electricity.
+  pub renter_id: Option<i32>,
+  pub notes: Option<String>,
 }
 
 impl RecordInput {
@@ -441,41 +563,141 @@ impl RecordInput {
         inr(AMOUNT_MAX.into())
       ));
     }
+    let renter_id = match self.renter_id.trim() {
+      "" | "0" => None,
+      raw => Some(
+        raw
+          .parse::<i32>()
+          .ok()
+          .filter(|id| *id > 0)
+          .ok_or_else(|| "Pick a valid renter".to_owned())?,
+      ),
+    };
+    if rent_type == RentType::Electricity && renter_id.is_some() {
+      return Err("Electricity records cannot be linked to a renter".to_owned());
+    }
+    let notes = self.notes.trim();
+    if notes.chars().count() > NOTES_MAX {
+      return Err(format!("Notes can be at most {NOTES_MAX} characters"));
+    }
     Ok(ValidRecord {
       rent_type,
       date,
       month: format!("{year:04}-{month:02}"),
       amount,
+      renter_id,
+      notes: (!notes.is_empty()).then(|| notes.to_owned()),
     })
   }
 }
 
 const MISSING: &str = "This record no longer exists";
+const RENTER_MISSING: &str = "Selected renter no longer exists";
+const RENTER_REQUIRED: &str = "Pick the renter for this payment";
 
-/// `₹5,000 for March 2026`, for toasts.
-fn describe(amount: i32, month: &str) -> String {
-  format!("{} for {}", inr(amount.into()), month_label(month.trim()))
+/// ` from Ravi Kumar`, or nothing.
+fn from_renter(renter: Option<&str>) -> String {
+  renter
+    .map(|name| format!(" from {name}"))
+    .unwrap_or_default()
 }
 
-/// Add a record for `user_id`. Records added by non-admins are rent only and wait
-/// for approval. Returns a short description for the toast.
+/// `₹5,000 for March 2026 from Ravi Kumar`, for toasts.
+fn describe(amount: i32, month: &str, renter: Option<&str>) -> String {
+  format!(
+    "{} for {}{}",
+    inr(amount.into()),
+    month_label(month.trim()),
+    from_renter(renter)
+  )
+}
+
+/// `Added ₹5,000 rent for March 2026 from Ravi Kumar`, for the audit log.
+fn audit_summary(verb: &str, row: &rent_data::Model, renter: Option<&str>) -> String {
+  format!(
+    "{verb} {} {} for {}{}",
+    inr(row.amount.into()),
+    row.rent_type.slug(),
+    month_label(row.month.trim()),
+    from_renter(renter)
+  )
+}
+
+/// The fields of a record that users enter, for the audit log.
+fn snapshot(row: &rent_data::Model, renter: Option<&str>) -> Value {
+  json!({
+    "amount": row.amount,
+    "date": row.date.to_string(),
+    "month": row.month.trim(),
+    "rent_type": row.rent_type.slug(),
+    "renter_id": row.renter_id,
+    "renter_name": renter,
+    "notes": row.notes,
+  })
+}
+
+/// Name of the renter `id`, who must exist.
+async fn renter_name(db: &impl ConnectionTrait, id: Option<i32>) -> Result<Option<String>, String> {
+  match id {
+    Some(id) => {
+      let renter = by_id::<renters::Entity>(db, id, RENTER_MISSING).await?;
+      Ok(Some(renter.name))
+    }
+    None => Ok(None),
+  }
+}
+
+/// Logs `action` on record `id` in the caller's transaction.
+async fn log(
+  db: &impl ConnectionTrait,
+  actor: Actor<'_>,
+  action: &str,
+  id: i32,
+  summary: &str,
+  details: Value,
+) -> Result<(), String> {
+  audit::record(
+    db,
+    AuditEntry {
+      actor,
+      action,
+      entity_type: "record",
+      entity_id: id.to_string(),
+      summary,
+      details,
+    },
+  )
+  .await
+}
+
+/// Add a record as `actor`. Records added by non-admins are rent only, need a
+/// renter and wait for approval. Returns a short description for the toast.
 pub async fn create(
   db: &DatabaseConnection,
-  user_id: &str,
+  actor: Actor<'_>,
   is_admin: bool,
   input: &RecordInput,
 ) -> Result<String, String> {
   let valid = input.validate()?;
-  if !is_admin && valid.rent_type != RentType::Rent {
-    return Err("Only admins can add electricity records".to_owned());
+  if !is_admin {
+    if valid.rent_type != RentType::Rent {
+      return Err("Only admins can add electricity records".to_owned());
+    }
+    if valid.renter_id.is_none() {
+      return Err(RENTER_REQUIRED.to_owned());
+    }
   }
   let txn = db.begin().await.map_err(db_error("begin"))?;
+  let renter = renter_name(&txn, valid.renter_id).await?;
+  let renter = renter.as_deref();
   let created = rent_data::ActiveModel {
     amount: Set(valid.amount),
     date: Set(valid.date),
-    month: Set(valid.month.clone()),
-    user_id: Set(user_id.to_owned()),
+    month: Set(valid.month),
+    user_id: Set(actor.user_id.to_owned()),
     rent_type: Set(valid.rent_type),
+    renter_id: Set(valid.renter_id),
+    notes: Set(valid.notes),
     created_at: Set(now()),
     updated_at: Set(now()),
     ..Default::default()
@@ -491,44 +713,67 @@ pub async fn create(
     .await
     .map_err(db_error("insert verification request"))?;
   }
+  let mut details = snapshot(&created, renter);
+  details["pending"] = json!(!is_admin);
+  let logged = audit_summary("Added", &created, renter);
+  log(&txn, actor, "record.create", created.id, &logged, details).await?;
   txn.commit().await.map_err(db_error("commit"))?;
-  Ok(describe(valid.amount, &valid.month))
+  Ok(describe(created.amount, &created.month, renter))
 }
 
 /// Update every field of record `id`. Admins edit anything and the approval
-/// status is kept. Adders edit rent records only; an approved record they change
-/// goes back to awaiting approval. Returns a short description for the toast.
+/// status is kept. Adders edit rent records linked to a renter only; an approved
+/// record they change goes back to awaiting approval. Saving without a change
+/// does nothing. Returns a short description for the toast.
 pub async fn update(
   db: &DatabaseConnection,
   id: i32,
+  actor: Actor<'_>,
   is_admin: bool,
   input: &RecordInput,
 ) -> Result<String, String> {
   let valid = input.validate()?;
   let txn = db.begin().await.map_err(db_error("begin"))?;
   let existing = by_id::<rent_data::Entity>(&txn, id, MISSING).await?;
-  let summary = describe(valid.amount, &valid.month);
   if !is_admin {
     if existing.rent_type != RentType::Rent {
       return Err("Only admins can edit electricity records".to_owned());
     }
+    if existing.renter_id.is_none() {
+      return Err("Only admins can edit unlinked records".to_owned());
+    }
     if valid.rent_type != RentType::Rent {
       return Err("Only admins can add electricity records".to_owned());
     }
-    let unchanged = existing.amount == valid.amount
-      && existing.date == valid.date
-      && existing.month.trim() == valid.month;
-    if unchanged {
-      return Ok(summary);
+    if valid.renter_id.is_none() {
+      return Err(RENTER_REQUIRED.to_owned());
     }
   }
+  let renter = renter_name(&txn, valid.renter_id).await?;
+  let renter = renter.as_deref();
+  let summary = describe(valid.amount, &valid.month, renter);
+  let unchanged = existing.amount == valid.amount
+    && existing.date == valid.date
+    && existing.month.trim() == valid.month
+    && existing.rent_type == valid.rent_type
+    && existing.renter_id == valid.renter_id
+    && existing.notes == valid.notes;
+  if unchanged {
+    return Ok(summary);
+  }
+  let before = {
+    let renter = renter_name(&txn, existing.renter_id).await?;
+    snapshot(&existing, renter.as_deref())
+  };
   let mut active: rent_data::ActiveModel = existing.into();
   active.amount = Set(valid.amount);
   active.date = Set(valid.date);
-  active.month = Set(valid.month.clone());
+  active.month = Set(valid.month);
   active.rent_type = Set(valid.rent_type);
+  active.renter_id = Set(valid.renter_id);
+  active.notes = Set(valid.notes);
   active.updated_at = Set(now());
-  active
+  let updated = active
     .update(&txn)
     .await
     .map_err(db_error("update record"))?;
@@ -546,6 +791,13 @@ pub async fn update(
       reopened = true;
     }
   }
+  let details = json!({
+    "before": before,
+    "after": snapshot(&updated, renter),
+    "reopened_verification": reopened,
+  });
+  let logged = audit_summary("Edited", &updated, renter);
+  log(&txn, actor, "record.update", id, &logged, details).await?;
   txn.commit().await.map_err(db_error("commit"))?;
   Ok(if reopened {
     format!("{summary}. It now awaits approval again.")
@@ -555,23 +807,52 @@ pub async fn update(
 }
 
 /// Delete record `id` (its verification request goes with it).
-pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<String, String> {
-  let existing = by_id::<rent_data::Entity>(db, id, MISSING).await?;
-  rent_data::Entity::delete_by_id(id)
-    .exec(db)
+pub async fn delete(db: &DatabaseConnection, id: i32, actor: Actor<'_>) -> Result<String, String> {
+  let txn = db.begin().await.map_err(db_error("begin"))?;
+  let existing = by_id::<rent_data::Entity>(&txn, id, MISSING).await?;
+  let renter = renter_name(&txn, existing.renter_id).await?;
+  let renter = renter.as_deref();
+  let deleted = rent_data::Entity::delete_by_id(id)
+    .exec(&txn)
     .await
     .map_err(db_error("delete record"))?;
-  Ok(describe(existing.amount, &existing.month))
+  // Someone else deleted it since it was loaded.
+  if deleted.rows_affected == 0 {
+    return Err(MISSING.to_owned());
+  }
+  let mut details = snapshot(&existing, renter);
+  details["added_by"] = json!(existing.user_id);
+  let logged = audit_summary("Deleted", &existing, renter);
+  let details = json!({ "deleted": details });
+  log(&txn, actor, "record.delete", id, &logged, details).await?;
+  txn.commit().await.map_err(db_error("commit"))?;
+  Ok(describe(existing.amount, &existing.month, renter))
 }
 
-/// Approve record `id` (remove its verification request).
-pub async fn approve(db: &DatabaseConnection, id: i32) -> Result<String, String> {
-  let existing = by_id::<rent_data::Entity>(db, id, MISSING).await?;
-  verification_requests::Entity::delete_by_id(id)
-    .exec(db)
+/// Approve record `id` (remove its verification request). Nothing is logged if
+/// it was approved already.
+pub async fn approve(db: &DatabaseConnection, id: i32, actor: Actor<'_>) -> Result<String, String> {
+  let txn = db.begin().await.map_err(db_error("begin"))?;
+  let existing = by_id::<rent_data::Entity>(&txn, id, MISSING).await?;
+  let renter = renter_name(&txn, existing.renter_id).await?;
+  let renter = renter.as_deref();
+  let approved = verification_requests::Entity::delete_by_id(id)
+    .exec(&txn)
     .await
     .map_err(db_error("approve record"))?;
-  Ok(describe(existing.amount, &existing.month))
+  if approved.rows_affected > 0 {
+    let details = json!({
+      "amount": existing.amount,
+      "month": existing.month.trim(),
+      "date": existing.date.to_string(),
+      "renter_id": existing.renter_id,
+      "renter_name": renter,
+    });
+    let logged = audit_summary("Approved", &existing, renter);
+    log(&txn, actor, "record.approve", id, &logged, details).await?;
+  }
+  txn.commit().await.map_err(db_error("commit"))?;
+  Ok(describe(existing.amount, &existing.month, renter))
 }
 
 #[cfg(test)]
@@ -619,6 +900,8 @@ mod tests {
       date: d.into(),
       month: m.into(),
       amount: a.into(),
+      renter_id: String::new(),
+      notes: String::new(),
     };
     let ok = input("rent", "2026-03-05", "2026-02", "5000")
       .validate()
@@ -652,6 +935,127 @@ mod tests {
     );
   }
 
+  fn linked(rent_type: &str, renter_id: &str, notes: &str) -> Result<ValidRecord, String> {
+    RecordInput {
+      rent_type: rent_type.into(),
+      date: "2026-03-05".into(),
+      month: "2026-02".into(),
+      amount: "5000".into(),
+      renter_id: renter_id.into(),
+      notes: notes.into(),
+    }
+    .validate()
+  }
+
+  #[test]
+  fn validates_renter() {
+    for (raw, id) in [
+      ("", None),
+      (" ", None),
+      ("0", None),
+      ("5", Some(5)),
+      (" 12 ", Some(12)),
+    ] {
+      assert_eq!(linked("rent", raw, "").unwrap().renter_id, id, "{raw:?}");
+    }
+    for raw in ["-1", "abc", "1.5", "99999999999"] {
+      assert_eq!(
+        linked("rent", raw, "").err().as_deref(),
+        Some("Pick a valid renter"),
+        "{raw:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn electricity_has_no_renter() {
+    assert_eq!(linked("electricity", "", "").unwrap().renter_id, None);
+    assert_eq!(linked("electricity", "0", "").unwrap().renter_id, None);
+    assert_eq!(
+      linked("electricity", "5", "").err().as_deref(),
+      Some("Electricity records cannot be linked to a renter")
+    );
+  }
+
+  #[test]
+  fn validates_notes() {
+    assert_eq!(linked("rent", "", "  ").unwrap().notes, None);
+    assert_eq!(
+      linked("electricity", "", " UPI ").unwrap().notes.as_deref(),
+      Some("UPI")
+    );
+    // Characters, not bytes.
+    assert!(linked("rent", "", &"₹".repeat(NOTES_MAX)).is_ok());
+    assert!(linked("rent", "", &"a".repeat(NOTES_MAX + 1)).is_err());
+  }
+
+  #[test]
+  fn lists_current_renters_first() {
+    let renters = [
+      (1, "Mohan"),
+      (2, "Sita Devi"),
+      (3, "ravi Kumar"),
+      (4, "Anil"),
+      (5, "Anil"),
+    ]
+    .map(|(id, name)| (id, name.to_owned()));
+    let stays = [
+      (2, "11", false),
+      (3, "04", true),
+      (3, "03", true),
+      (3, "12", false),
+      (5, "05", true),
+      (4, "06", true),
+    ]
+    .map(|(id, room, open)| (id, room.to_owned(), open));
+    let options = group_renters(renters.into(), stays.into());
+    let labels: Vec<_> = options.iter().map(|r| (r.id, r.label())).collect();
+    let expected = [
+      (4, "Anil · Room 06"),
+      (5, "Anil · Room 05"),
+      (3, "ravi Kumar · Room 03, 04"),
+      (1, "Mohan"),
+      (2, "Sita Devi (past)"),
+    ];
+    assert_eq!(labels, expected.map(|(id, label)| (id, label.to_owned())));
+  }
+
+  #[test]
+  fn audit_texts() {
+    let row = rent_data::Model {
+      id: 1,
+      amount: 5000,
+      date: NaiveDate::from_ymd_opt(2026, 3, 5).unwrap(),
+      month: "2026-02".into(),
+      user_id: "u".into(),
+      rent_type: RentType::Rent,
+      renter_id: Some(5),
+      notes: None,
+      created_at: now(),
+      updated_at: now(),
+    };
+    assert_eq!(
+      describe(row.amount, &row.month, None),
+      "₹5,000 for February 2026"
+    );
+    assert_eq!(
+      audit_summary("Added", &row, Some("Ravi")),
+      "Added ₹5,000 rent for February 2026 from Ravi"
+    );
+    assert_eq!(
+      snapshot(&row, Some("Ravi")),
+      json!({
+        "amount": 5000,
+        "date": "2026-03-05",
+        "month": "2026-02",
+        "rent_type": "rent",
+        "renter_id": 5,
+        "renter_name": "Ravi",
+        "notes": null,
+      })
+    );
+  }
+
   #[test]
   fn parses_status() {
     assert_eq!(Status::parse("approved"), Status::Approved);
@@ -670,6 +1074,8 @@ mod tests {
       rent_type: kind,
       user_id: "u".into(),
       pending: false,
+      renter_id: None,
+      notes: None,
     };
     let records = vec![
       rec(3, "2026-02", "2026-03-01", RentType::Rent, 5000),

@@ -1,5 +1,5 @@
 //! Sticky top bar: brand, Ledger / Rooms links, theme menu, account popover (admins
-//! also get "Manage users").
+//! also get "Manage users" and "Audit logs").
 //!
 //! Theme changes and sign-out are plain form POSTs (no client code).
 
@@ -227,6 +227,19 @@ pub async fn app_header(
                                             attrs: attributes! { class="size-4" }
                                         )
                                         "Manage users"
+                                    </a>
+                                    <a
+                                        href="/audit"
+                                        class=(topcoat::view::class!(
+                                            button_variants(ButtonVariant::Ghost, ButtonSize::Md),
+                                            "w-full justify-start gap-2",
+                                        ))
+                                    >
+                                        icon(
+                                            data: iconify_icon!("lucide:scroll-text"),
+                                            attrs: attributes! { class="size-4" }
+                                        )
+                                        "Audit logs"
                                     </a>
                                 </div>
                             }

@@ -12,6 +12,9 @@
 //! ledger, every section is a shard that reads `version`, which the browser
 //! bumps after a write (and `assets/cropper.js` after an upload, through the
 //! hidden `#rooms-refresh` button).
+//!
+//! The mode and the selection are mirrored in the URL (`?view=`, `&room=`,
+//! `&renter=`), so a refresh stays in place.
 
 pub mod activity;
 pub mod plan;
@@ -25,7 +28,6 @@ use topcoat::{
   Result,
   context::{Cx, context},
   icon::{IconData, icon, iconify::iconify_icon},
-  router::query_params,
   runtime::{Event, Signal, shard, signal},
   view::{View, attributes, component, view},
 };
@@ -39,40 +41,28 @@ use crate::features::rooms::{self, RoomState};
 use crate::state::AppState;
 use widgets::cropper_dialog;
 
-const MODES: [(&str, &str, IconData); 4] = [
+/// The modes: `view` query value, label, icon.
+pub const MODES: [(&str, &str, IconData); 4] = [
   ("plan", "Plan", iconify_icon!("lucide:map")),
   ("rooms", "Rooms", iconify_icon!("lucide:door-closed")),
   ("renters", "Renters", iconify_icon!("lucide:users")),
   ("activity", "Activity", iconify_icon!("lucide:history")),
 ];
 
-#[query_params]
-pub struct RoomsQuery {
-  view: Option<String>,
-  room: Option<String>,
-  renter: Option<i32>,
-}
-
 #[component]
-pub async fn rooms_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
-  let (initial_mode, initial_room, initial_renter) = match query_params::<RoomsQuery>(cx) {
-    Ok(q) => (
-      q.view
-        .as_deref()
-        .filter(|v| MODES.iter().any(|(m, _, _)| m == v))
-        .unwrap_or("plan")
-        .to_owned(),
-      q.room
-        .as_deref()
-        .and_then(rooms::valid_code)
-        .unwrap_or_default(),
-      q.renter.filter(|id| *id > 0).unwrap_or(0),
-    ),
-    Err(_) => ("plan".to_owned(), String::new(), 0),
-  };
-  let mode = signal(cx, move || initial_mode);
-  let room_sel = signal(cx, move || initial_room);
-  let renter_sel = signal(cx, move || initial_renter);
+pub async fn rooms_view(
+  cx: &Cx,
+  viewer: &Viewer,
+  /// One of [`MODES`].
+  initial_mode: &str,
+  /// Selected room's code, or empty.
+  initial_room: &str,
+  /// Selected renter's id, or 0.
+  initial_renter: i32,
+) -> Result<impl View> {
+  let mode = signal(cx, || initial_mode.to_owned());
+  let room_sel = signal(cx, || initial_room.to_owned());
+  let renter_sel = signal(cx, || initial_renter);
   let version = signal(cx, || 0usize);
   let toast = signal(cx, Toast::default);
 
@@ -112,6 +102,10 @@ pub async fn rooms_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                                     @click=$(|e: Event| {
                                         e.prevent_default();
                                         mode.set(target.clone());
+                                        let _js = raw!(
+                                            "(() => { const view = ${target}.toString(); const room = ${room_sel}.get().toString(); const renter = ${renter_sel}.get().toString(); const query = new URLSearchParams({ view }); if ((view === 'plan' || view === 'rooms') && room) query.set('room', room); if (view === 'renters' && Number(renter) > 0) query.set('renter', renter); window.history.replaceState(null, '', '/rooms?' + query); })()",
+                                            (),
+                                        );
                                     })
                                 },
                                 icon(data: glyph, attrs: attributes! { class="size-4" })

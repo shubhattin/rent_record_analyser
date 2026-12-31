@@ -18,6 +18,8 @@ pub struct Model {
   pub usage: Option<String>,
   #[sea_orm(column_type = "Text", nullable)]
   pub notes: Option<String>,
+  /// Monthly rent (₹) suggested for new stays.
+  pub default_rent: Option<i32>,
   #[sea_orm(column_type = "Text", nullable)]
   pub updated_by: Option<String>,
   pub updated_at: DateTimeWithTimeZone,

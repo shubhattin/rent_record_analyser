@@ -36,7 +36,22 @@ fn action_icon(action: &str) -> IconData {
     "document_add" | "file_add" => iconify_icon!("lucide:file-plus"),
     "photo_set" => iconify_icon!("lucide:camera"),
     "room_update" => iconify_icon!("lucide:settings-2"),
+    "rent_change_set" => iconify_icon!("lucide:indian-rupee"),
+    // The rent before it applies again.
+    "rent_change_delete" => iconify_icon!("lucide:undo-2"),
+    "adjustment_add" => iconify_icon!("lucide:diff"),
+    "adjustment_delete" => iconify_icon!("lucide:trash-2"),
     _ => iconify_icon!("lucide:dot"),
+  }
+}
+
+/// Colours of the icon's badge: billing changes stand out.
+fn action_tone(action: &str) -> &'static str {
+  match action {
+    "rent_change_set" => "bg-primary/10 text-primary",
+    "adjustment_add" => "bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    "rent_change_delete" | "adjustment_delete" => "bg-destructive/10 text-destructive",
+    _ => "bg-muted text-muted-foreground",
   }
 }
 
@@ -77,7 +92,10 @@ pub async fn activity_list(
                     class=(if compact { "flex gap-2.5" } else { "flex gap-3 px-4 py-3" })
                 >
                     <span
-                        class="mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md bg-muted text-muted-foreground"
+                        class=(topcoat::view::class!(
+                            "mt-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded-md",
+                            action_tone(&entry.action),
+                        ))
                     >
                         icon(
                             data: action_icon(&entry.action),

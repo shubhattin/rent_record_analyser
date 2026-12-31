@@ -23,6 +23,7 @@ use topcoat::{
   },
 };
 
+use crate::features::audit::Actor;
 use crate::features::auth::{require_access, require_adder};
 use crate::features::rooms::{self, UploadTarget};
 use crate::state::AppState;
@@ -125,7 +126,8 @@ pub async fn upload(cx: &Cx, bytes: Bytes) -> Result<Json<UploadResult>> {
       "Couldn't store the file, try again.".to_owned(),
     )));
   }
-  let result = rooms::add_file(&state.db, &viewer.user.id, &target, &key, mime, size).await;
+  let actor = Actor::from_viewer(viewer);
+  let result = rooms::add_file(&state.db, actor, &target, &key, mime, size).await;
   Ok(answer(match result {
     Ok((summary, replaced)) => {
       storage.delete_all(&state.http, &replaced).await;

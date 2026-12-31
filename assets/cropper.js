@@ -8,6 +8,10 @@
 //   (photos ≤ 640 px, documents ≤ 2000 px on the long side) and encode as WebP
 //   (JPEG where the browser can't encode WebP).
 // - PDFs (documents only): uploaded as they are, up to 4 MB.
+// A `[data-camera-upload="<url>"]` button opens the same dialog on a live camera
+// picture; the captured frame then goes through the cropper like a picked image.
+// Without camera access from the page (no `getUserMedia`, e.g. plain http) it
+// clicks the `[data-camera-fallback]` file input next to it instead.
 // The result is POSTed to the url as the raw body. On success the dialog
 // closes and `#rooms-refresh` is clicked with the server's message as its
 // value, which shows a toast and re-renders the shards.
@@ -43,6 +47,18 @@
     $('cropper-cancel').disabled = busy;
     $('cropper-spin').hidden = !busy;
     if (state) state.busy = busy;
+  };
+
+  // Shows one part of the dialog: 'image', 'pdf', 'camera', or null for just the
+  // error and Cancel.
+  const showView = (view, opts = {}) => {
+    for (const name of ['image', 'pdf', 'camera']) $(`cropper-${name}`).hidden = name !== view;
+    $('cropper-save').hidden = view !== 'image' && view !== 'pdf';
+    $('cropper-retake').hidden = !state.fromCamera;
+    const retry = $('cropper-retry');
+    if (retry) retry.hidden = !opts.retry;
+    const fallback = $('cropper-choose-file');
+    if (fallback) fallback.hidden = !(opts.chooseFile && state.fallbackInput);
   };
 
   const loadImage = (file) =>
@@ -259,10 +275,26 @@
     return result.message || '';
   };
 
+  const dropImage = () => {
+    if (state.objectUrl) URL.revokeObjectURL(state.objectUrl);
+    Object.assign(state, { objectUrl: null, img: null, src: null, rot: 0, drag: null });
+  };
+
+  const stopTracks = (stream) => stream.getTracks().forEach((track) => track.stop());
+
+  const stopCamera = () => {
+    if (!state) return;
+    state.request += 1; // a camera still being opened is dropped when it arrives
+    if (state.stream) stopTracks(state.stream);
+    state.stream = null;
+    $('cropper-video').srcObject = null;
+  };
+
   const close = () => {
+    stopCamera();
     const dialog = $('cropper');
     if (dialog.open) dialog.close();
-    if (state && state.objectUrl) URL.revokeObjectURL(state.objectUrl);
+    if (state) dropImage();
     state = null;
   };
 
@@ -286,43 +318,159 @@
     }
   };
 
-  const open = async (input, file) => {
-    const dialog = $('cropper');
-    if (!dialog) return;
-    const mode = input.dataset.mode === 'doc' ? 'doc' : 'photo';
-    state = { url: input.dataset.upload, mode, rot: 0, aspect: null, busy: false, pdf: null };
-    $('cropper-title').textContent = input.dataset.title || 'Upload';
+  // Resets the dialog for the clicked button or file input, and opens it.
+  const begin = (el, url, view) => {
+    if (state) close();
+    const mode = el.dataset.mode === 'doc' ? 'doc' : 'photo';
+    state = {
+      url,
+      mode,
+      rot: 0,
+      aspect: null,
+      busy: false,
+      pdf: null,
+      fromCamera: view === 'camera',
+      facingMode: mode === 'doc' ? 'environment' : 'user',
+      fallbackInput: view === 'camera' && el.parentElement
+        ? el.parentElement.querySelector('[data-camera-fallback]')
+        : null,
+      stream: null,
+      request: 0,
+    };
+    $('cropper-title').textContent = el.dataset.title || 'Upload';
     $('cropper-info').textContent = '';
     showError('');
     setBusy(false);
-    const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
-    $('cropper-image').hidden = isPdf;
-    $('cropper-pdf').hidden = !isPdf;
+    showView(view);
+    const dialog = $('cropper');
     if (!dialog.open) dialog.showModal();
+  };
+
+  // Loads a picked or captured image into the cropper.
+  const cropImage = async (file) => {
+    const session = state;
+    showView('image');
+    try {
+      const { img, url } = await loadImage(file);
+      if (state !== session) return URL.revokeObjectURL(url);
+      state.img = img;
+      state.objectUrl = url;
+      state.src = rotated();
+      state.aspect = state.mode === 'photo' ? 1 : null;
+      state.box = fullBox(state.aspect);
+      pressAspect();
+      layout();
+    } catch (error) {
+      if (state !== session) return;
+      showError(error.message);
+      showView(null);
+    }
+  };
+
+  const open = async (input, file) => {
+    if (!$('cropper')) return;
+    const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+    begin(input, input.dataset.upload, isPdf ? 'pdf' : 'image');
     if (isPdf) {
       $('cropper-pdf-name').textContent = file.name;
       $('cropper-info').textContent = `PDF \u00b7 ${fmtSize(file.size)}`;
-      if (mode !== 'doc') return showError('Pick a photo, not a PDF.');
+      if (state.mode !== 'doc') return showError('Pick a photo, not a PDF.');
       if (file.size > MAX_BYTES) return showError('This PDF is larger than 4 MB. Compress it first, or upload photos of the pages.');
       state.pdf = file.slice(0, file.size, 'application/pdf');
       return;
     }
     if (!file.type.startsWith('image/') && file.type !== '') return showError('Pick a photo or a PDF.');
+    await cropImage(file);
+  };
+
+  const requestCamera = async (facingMode) => {
     try {
-      const { img, url } = await loadImage(file);
-      if (!state) return URL.revokeObjectURL(url);
-      state.img = img;
-      state.objectUrl = url;
-      state.src = rotated();
-      state.aspect = mode === 'photo' ? 1 : null;
-      state.box = fullBox(state.aspect);
-      pressAspect();
-      layout();
+      return await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: { ideal: facingMode }, width: { ideal: 1920 }, height: { ideal: 1080 } },
+        audio: false,
+      });
     } catch (error) {
-      showError(error.message);
-      $('cropper-image').hidden = true;
-      $('cropper-save').disabled = true;
+      if (error.name !== 'OverconstrainedError') throw error;
+      return navigator.mediaDevices.getUserMedia({ video: true, audio: false });
     }
+  };
+
+  const cameraError = (error) => {
+    switch (error.name) {
+      case 'NotAllowedError':
+      case 'PermissionDeniedError':
+        return 'Camera permission was denied. Allow camera access or choose a file instead.';
+      case 'NotFoundError':
+      case 'NotReadableError':
+        return 'No camera available. Choose a file instead.';
+      default:
+        return `The camera could not be started (${error.message || error.name}). Choose a file instead.`;
+    }
+  };
+
+  // Shows the live picture of the `state.facingMode` camera. Closing the dialog or
+  // flipping again while the browser still asks for permission drops this request.
+  const startCamera = async () => {
+    stopCamera();
+    const session = state;
+    const request = state.request;
+    const stale = () => state !== session || state.request !== request;
+    showError('');
+    showView('camera');
+    $('cropper-info').textContent = 'Camera';
+    $('cropper-snap').disabled = true; // until there is a picture
+    try {
+      const stream = await requestCamera(state.facingMode);
+      if (stale()) return stopTracks(stream);
+      state.stream = stream;
+      const video = $('cropper-video');
+      video.srcObject = stream;
+      await video.play();
+      if (!stale()) $('cropper-snap').disabled = false;
+    } catch (error) {
+      if (stale()) return;
+      stopCamera();
+      showView(null, { chooseFile: true });
+      showError(cameraError(error));
+    }
+  };
+
+  const openCamera = (btn) => {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      const input = btn.parentElement.querySelector('[data-camera-fallback]');
+      if (input) input.click();
+      return;
+    }
+    if (!$('cropper')) return;
+    begin(btn, btn.dataset.cameraUpload, 'camera');
+    startCamera();
+  };
+
+  const flipCamera = () => {
+    state.facingMode = state.facingMode === 'user' ? 'environment' : 'user';
+    startCamera();
+  };
+
+  const retake = () => {
+    dropImage();
+    startCamera();
+  };
+
+  const snap = async () => {
+    const video = $('cropper-video');
+    if (!state.stream || !video.videoWidth) return;
+    const c = document.createElement('canvas');
+    c.width = video.videoWidth;
+    c.height = video.videoHeight;
+    c.getContext('2d').drawImage(video, 0, 0);
+    stopCamera();
+    const session = state;
+    const request = state.request;
+    const blob = await encode(c, 'image/jpeg', 0.95);
+    if (state !== session || state.request !== request) return; // closed or flipped
+    if (blob) return cropImage(blob);
+    showView(null);
+    showError('The photo could not be taken. Try again.');
   };
 
   document.addEventListener('change', (event) => {
@@ -333,6 +481,20 @@
     if (file) open(input, file);
   });
 
+  document.addEventListener('click', (event) => {
+    const btn = event.target instanceof Element && event.target.closest('[data-camera-upload]');
+    if (btn) openCamera(btn);
+  });
+
+  // Never leave the camera on behind a left or backgrounded page.
+  window.addEventListener('pagehide', () => state && state.stream && close());
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden || !state || !state.stream) return;
+    stopCamera();
+    showView(null, { retry: true, chooseFile: true });
+    showError('Camera paused while the app was in the background.');
+  });
+
   const ready = () => {
     const dialog = $('cropper');
     if (!dialog) return;
@@ -341,6 +503,16 @@
       if (!state || state.busy) return;
       if (t.closest('#cropper-cancel')) return close();
       if (t.closest('#cropper-save')) return save();
+      if (t.closest('#cropper-flip')) return flipCamera();
+      if (t.closest('#cropper-snap')) return snap();
+      if (t.closest('#cropper-retake')) return retake();
+      if (t.closest('#cropper-retry')) return startCamera();
+      if (t.closest('#cropper-choose-file')) {
+        const input = state.fallbackInput;
+        close();
+        if (input) input.click();
+        return;
+      }
       const rot = t.closest('[data-crop-rotate]');
       if (rot && state.src) return rotate(Number(rot.dataset.cropRotate));
       const aspect = t.closest('[data-crop-aspect]');
