@@ -1,6 +1,6 @@
 ### चित्र और प्रलेख उपारोपण (`features/uploads.rs`)।
 
-upload_err_renter = किरायेदार अनुपस्थित
+upload_err_renter = अधिवासी अनुपस्थित
 upload_err_no_storage = इस सर्वर पर संचिका-भंडार स्थापित नहीं है।
 upload_err_empty = संचिका रिक्त है।
 upload_err_too_large = संचिका 4 MB से बड़ी है।

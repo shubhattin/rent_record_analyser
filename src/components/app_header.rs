@@ -189,7 +189,7 @@ pub async fn lang_menu(cx: &Cx) -> Result<impl View> {
                 >
                     <span
                         class=(if option == Lang::Hi {
-                            "inline-flex size-5 items-center justify-center rounded-md border border-border bg-muted font-deva-sans text-[13px] leading-none font-semibold"
+                            "inline-flex size-5 items-center justify-center rounded-md border border-border bg-muted text-[13px] leading-none font-semibold"
                         } else {
                             "inline-flex size-5 items-center justify-center rounded-md border border-border bg-muted text-xs leading-none font-semibold"
                         })

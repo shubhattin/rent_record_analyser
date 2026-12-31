@@ -1,12 +1,12 @@
-### कक्ष, किरायेदार, निवास और प्रलेख: `features/rooms.rs` की जाँच और सूचनाएँ।
+### कक्ष, अधिवासी, निवास और प्रलेख: `features/rooms.rs` की जाँच और सूचनाएँ।
 
 ## त्रुटियों में क्षेत्रों के नाम।
 
 rooms_field = { $what ->
     [usage] उपयोग
     [notes] टिप्पणी
-    [default_rent] मानक किराया
-    [monthly_rent] मासिक किराया
+    [default_rent] मानक भाड़ा
+    [monthly_rent] मासिक भाड़ा
     [deposit] प्रतिभूति राशि
     [start_date] आरंभ-तिथि
     [billing_start] देय-आरंभ मास
@@ -18,10 +18,10 @@ rooms_field = { $what ->
     [old_room_end] पुराने कक्ष का अंतिम देय मास
     [new_room_start] नए कक्ष का प्रथम देय मास
     [effective_month] प्रभावी मास
-    [new_rent] नया मासिक किराया
+    [new_rent] नया मासिक भाड़ा
     [reason] कारण
     [month] मास
-    [override_rent] विशेष किराया
+    [override_rent] विशेष भाड़ा
     [adjustment_amount] समायोजन राशि
     [dob] जन्मतिथि
     [address] पता
@@ -29,7 +29,7 @@ rooms_field = { $what ->
     [phone_label] दूरभाष-विवरण
     [name] नाम
     [number] क्रमांक
-    [rent] किराया
+    [rent] भाड़ा
    *[date] तिथि
 }
 rooms_err_too_long = { rooms_field }: अधिकतम { $max } अक्षर
@@ -42,22 +42,22 @@ rooms_err_occupants_whole = निवासी-संख्या पूर्�
 rooms_err_occupants_range = निवासी-संख्या 1 से { $max } के बीच हो
 rooms_err_phone = मान्य दूरभाष क्रमांक भरें
 rooms_err_phone_required = दूरभाष क्रमांक भरें
-rooms_err_name = किरायेदार का नाम भरें
+rooms_err_name = अधिवासी का नाम भरें
 
 ## अन्य त्रुटियाँ।
 
-rooms_err_no_renter = यह किरायेदार अब उपलब्ध नहीं
+rooms_err_no_renter = यह अधिवासी अब उपलब्ध नहीं
 rooms_err_no_document = यह प्रलेख अब उपलब्ध नहीं
 rooms_err_no_phone = यह दूरभाष क्रमांक अब उपलब्ध नहीं
 rooms_err_no_room = यह कक्ष अब उपलब्ध नहीं
 rooms_err_no_stay = यह निवास अब उपलब्ध नहीं
-rooms_err_no_rent_change = यह किराया-परिवर्तन अब उपलब्ध नहीं
+rooms_err_no_rent_change = यह भाड़ा-परिवर्तन अब उपलब्ध नहीं
 rooms_err_no_adjustment = यह समायोजन अब उपलब्ध नहीं
 rooms_err_no_file = यह संचिका अब उपलब्ध नहीं
 rooms_err_billing_order = देय-अंत मास देय-आरंभ मास से पहले नहीं हो सकता
 rooms_err_room_missing = कक्ष { $code } उपलब्ध नहीं
-rooms_err_not_rentable = कक्ष { $code } किराये हेतु नहीं है{ $hint ->
-    [settings] । पहले कक्ष की व्यवस्था में इसे बदलें।
+rooms_err_not_rentable = कक्ष { $code } भाड़े हेतु नहीं है{ $hint ->
+    [settings] । पहले कक्ष की व्यवस्था में इसे परिवर्तित करें।
    *[none] { "" }
 }
 rooms_err_pick_room = कक्ष चुनें
@@ -71,16 +71,16 @@ rooms_err_pick_target = वह कक्ष चुनें जिसमें �
 rooms_err_same_room = कोई दूसरा कक्ष चुनें
 rooms_err_moving_before = स्थानांतरण-तिथि आगमन से पहले है
 rooms_err_effective_before = प्रभावी मास निवास के देय-आरंभ मास से पहले नहीं हो सकता
-rooms_err_adjustment_kind = विशेष किराया अथवा समायोजन चुनें
-rooms_err_override_exists = { month_year } का विशेष किराया पहले से है। बदलने के लिए पहले उसे हटाएँ।
+rooms_err_adjustment_kind = विशेष भाड़ा अथवा समायोजन चुनें
+rooms_err_override_exists = { month_year } का विशेष भाड़ा पहले से है। परिवर्तित करने के लिए पहले उसे हटाएँ।
 rooms_err_dob_future = जन्मतिथि भविष्य की है
 rooms_err_age_whole = आयु पूर्ण संख्या हो
 rooms_err_age_range = आयु 0 से 130 के बीच हो
-rooms_err_phones_max = एक किरायेदार के अधिकतम { $max } दूरभाष क्रमांक हो सकते हैं
+rooms_err_phones_max = एक अधिवासी के अधिकतम { $max } दूरभाष क्रमांक हो सकते हैं
 rooms_err_document_type = प्रलेख का प्रकार चुनें
 rooms_err_document_name = प्रलेख का नाम लिखें (जैसे वाहन-चालन अनुज्ञप्ति)
 rooms_err_files_max = एक प्रलेख में अधिकतम { $max } संचिकाएँ हो सकती हैं
-rooms_err_cannot_delete = { $name } को हटाया नहीं जा सकता: इनके { $list } हैं। जिन किरायेदारों के निवास, भुगतान, समायोजन, प्रलेख, चित्र अथवा शून्येतर आरंभिक शेष हों, उन्हें हटाया नहीं जा सकता।
+rooms_err_cannot_delete = { $name } को हटाया नहीं जा सकता: इनके { $list } हैं। जिन अधिवासियों के निवास, भुगतान, समायोजन, प्रलेख, चित्र अथवा शून्येतर आरंभिक शेष हों, उन्हें हटाया नहीं जा सकता।
 rooms_blocker = { $what ->
     [stay] { $count } निवास
     [payment] { $count } भुगतान
@@ -98,21 +98,21 @@ rooms_blocker_opening = { $amount } आरंभिक शेष
 rooms_done = { $action ->
     [room_update] कक्ष { $room } अद्यतित
     [assign] कक्ष { $room } में निवास आरंभ
-    [assign_new] नया किरायेदार जुड़ा, कक्ष { $room } में निवास आरंभ
+    [assign_new] नया अधिवासी जुड़ा, कक्ष { $room } में निवास आरंभ
     [stay_update] कक्ष { $room } का निवास संपादित
     [stay_end] कक्ष { $room } का निवास समाप्त
     [transfer] कक्ष { $room } में स्थानांतरित
     [stay_delete] निवास हटाया गया
-    [rent_change_set] किराया-परिवर्तन सहेजा गया
-    [rent_change_delete] किराया-परिवर्तन हटाया गया
+    [rent_change_set] भाड़ा-परिवर्तन सहेजा गया
+    [rent_change_delete] भाड़ा-परिवर्तन हटाया गया
     [adjustment_add] समायोजन जोड़ा गया
     [adjustment_delete] समायोजन हटाया गया
-    [renter_create] किरायेदार जोड़ा गया
-    [renter_update] किरायेदार का विवरण अद्यतित
-    [renter_delete] किरायेदार हटाया गया
+    [renter_create] अधिवासी जोड़ा गया
+    [renter_update] अधिवासी का विवरण अद्यतित
+    [renter_delete] अधिवासी हटाया गया
     [phone_add] दूरभाष क्रमांक जोड़ा गया
     [phone_update] दूरभाष क्रमांक अद्यतित
-    [phone_primary] मुख्य दूरभाष क्रमांक बदला गया
+    [phone_primary] मुख्य दूरभाष क्रमांक परिवर्तित
     [phone_delete] दूरभाष क्रमांक हटाया गया
     [document_add] प्रलेख जोड़ा गया
     [document_delete] प्रलेख हटाया गया
@@ -122,7 +122,7 @@ rooms_done = { $action ->
     [file_delete] संचिका हटाई गई
    *[other] परिवर्तन सहेजा गया
 }
-rooms_nothing_changed = कुछ नहीं बदला।
+rooms_nothing_changed = कोई परिवर्तन नहीं हुआ।
 rooms_already_primary = यह पहले से मुख्य क्रमांक है।
 
 ## नाम।
@@ -130,7 +130,7 @@ rooms_already_primary = यह पहले से मुख्य क्रम�
 room_state = { $state ->
     [occupied] भरा
     [vacant] रिक्त
-   *[not_rentable] किराये हेतु नहीं
+   *[not_rentable] भाड़े हेतु नहीं
 }
 rooms_before_records = अभिलेखों से पूर्व
 rooms_now = अब तक
@@ -150,15 +150,15 @@ rooms_mode = { $mode ->
    *[rooms] { header_rooms }
 }
 rooms_none = कोई नहीं
-rooms_of_rentable = किराये योग्य कक्षों में से
-rooms_renters_now = वर्तमान किरायेदार
+rooms_of_rentable = भाड़े योग्य कक्षों में से
+rooms_renters_now = वर्तमान अधिवासी
 rooms_rent_agreed = { rent_per_month } निर्धारित
 room_name = कक्ष { $code }
 rooms_filter_label = कक्ष छाँटें
 rooms_filter = { $filter ->
     [vacant] रिक्त
     [occupied] भरे
-    [not_rentable] किराये हेतु नहीं
+    [not_rentable] भाड़े हेतु नहीं
    *[all] सब
 }
 rooms_table_empty = यहाँ कोई कक्ष नहीं

@@ -2,7 +2,7 @@
 
 header_ledger = लेखा
 header_rooms = कक्ष
-# दोनों भाषाओं में, ताकि किसी भी भाषा में पढ़ा जा सके।
+# दोनों भाषाओं में, जिससे किसी भी भाषा में पढ़ा जा सके।
 header_language = भाषा · Language
 header_theme = रंग-रूप
 theme_option = { $theme ->
