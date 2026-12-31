@@ -16,7 +16,8 @@ use crate::components::button::{ButtonVariant, button};
 use crate::components::empty::empty;
 use crate::entities::room_activity;
 use crate::features::auth::{require_access, user_names};
-use crate::features::rooms::{self, ActivityScope, date_label};
+use crate::features::records::date_label;
+use crate::features::rooms::{self, ActivityScope};
 use crate::state::AppState;
 
 const PAGE: usize = 40;

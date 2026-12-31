@@ -1,5 +1,5 @@
 //! Pieces shared by the rooms page: form fields bound to signals, the stay
-//! terms fields, the upload button, the photo/document cropper dialog (driven
+//! terms and renter fields, the upload button, the photo/document cropper dialog (driven
 //! by `assets/cropper.js`) and small helpers.
 
 use topcoat::{
@@ -15,6 +15,9 @@ use crate::components::input::input;
 use crate::components::label::label;
 use crate::features::rooms::{MONEY_MAX, OCCUPANTS_MAX, RoomState};
 
+/// What the page's procedures return: a toast text, or the message to show.
+pub type Answer = std::result::Result<String, String>;
+
 /// Native `<select>` styled like the inputs.
 pub const SELECT: &str = "h-9 w-full min-w-0 cursor-pointer rounded-lg border border-input bg-card px-2.5 \
   text-sm shadow-xs outline-none transition-[color,box-shadow,border-color] \
@@ -25,12 +28,6 @@ pub const TEXTAREA: &str = "min-h-16 w-full min-w-0 rounded-lg border border-inp
   text-sm shadow-xs outline-none transition-[color,box-shadow,border-color] \
   placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-[3px] \
   focus-visible:ring-ring/50 dark:bg-input/30";
-
-/// Segmented-control button (filters, mode switches).
-pub const SEGMENT: &str = "inline-flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1 \
-  text-xs font-medium text-muted-foreground transition-colors outline-none hover:text-foreground \
-  focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-pressed:bg-background \
-  aria-pressed:text-foreground aria-pressed:shadow-xs";
 
 /// Badge colours per room state.
 pub fn state_badge(state: RoomState) -> &'static str {
@@ -99,7 +96,12 @@ pub async fn text_field(
 
 /// A labelled textarea bound to `value`.
 #[component]
-pub async fn notes_field(cx: &Cx, id: &str, value: &Signal<String>) -> Result<impl View> {
+pub async fn notes_field(
+  cx: &Cx,
+  id: &str,
+  value: &Signal<String>,
+  #[default(2)] rows: u8,
+) -> Result<impl View> {
   Ok(view! {
     <div class="flex flex-col gap-1.5">
         label(
@@ -109,12 +111,38 @@ pub async fn notes_field(cx: &Cx, id: &str, value: &Signal<String>) -> Result<im
         )
         <textarea
             id=(id)
-            rows="2"
+            rows=(rows)
             maxlength="1000"
             class=(TEXTAREA)
             :value=$(value.get())
             @input=$(|e: Event| value.set(e.target.value))
         ></textarea>
+    </div>
+})
+}
+
+/// A labelled `<select>` of `(value, text)` options bound to `value`.
+#[component]
+pub async fn select_field(
+  cx: &Cx,
+  id: &str,
+  title: &str,
+  value: &Signal<String>,
+  options: &[(String, String)],
+) -> Result<impl View> {
+  Ok(view! {
+    <div class="flex flex-col gap-1.5">
+        label(attrs: attributes! { for=(id) }, (title))
+        <select
+            id=(id)
+            class=(SELECT)
+            :value=$(value.get())
+            @change=$(|e: Event| value.set(e.target.value))
+        >
+            for (option, text) in options {
+                <option value=(option)>(text)</option>
+            }
+        </select>
     </div>
 })
 }
@@ -137,58 +165,37 @@ pub async fn terms_fields(
   let occupants_max = OCCUPANTS_MAX.to_string();
   Ok(view! {
     <div class="grid grid-cols-2 gap-3">
-        <div class="flex min-w-0 flex-col gap-1.5">
-            label(
-                attrs: attributes! { for=(&rent_id) },
-                "Monthly rent"
-                <span class="font-normal text-muted-foreground">" (optional)"</span>
-            )
-            <div class="relative">
-                <span
-                    class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm text-muted-foreground"
-                >
-                    "₹"
-                </span>
-                input(
-                    attrs: attributes! {
-                        id=(&rent_id)
-                        type="number"
-                        inputmode="numeric"
-                        min="0"
-                        max=(&money_max)
-                        class="pl-7 tabular-nums"
-                        :value=$(rent.get())
-                        @input=$(|e: Event| rent.set(e.target.value))
-                    }
+        for (id, title, value) in [
+            (&rent_id, "Monthly rent", rent),
+            (&deposit_id, "Deposit", deposit),
+        ] {
+            <div class="flex min-w-0 flex-col gap-1.5">
+                label(
+                    attrs: attributes! { for=(id) },
+                    (title)
+                    <span class="font-normal text-muted-foreground">" (optional)"</span>
                 )
+                <div class="relative">
+                    <span
+                        class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm text-muted-foreground"
+                    >
+                        "₹"
+                    </span>
+                    input(
+                        attrs: attributes! {
+                            id=(id)
+                            type="number"
+                            inputmode="numeric"
+                            min="0"
+                            max=(&money_max)
+                            class="pl-7 tabular-nums"
+                            :value=$(value.get())
+                            @input=$(|e: Event| value.set(e.target.value))
+                        }
+                    )
+                </div>
             </div>
-        </div>
-        <div class="flex min-w-0 flex-col gap-1.5">
-            label(
-                attrs: attributes! { for=(&deposit_id) },
-                "Deposit"
-                <span class="font-normal text-muted-foreground">" (optional)"</span>
-            )
-            <div class="relative">
-                <span
-                    class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm text-muted-foreground"
-                >
-                    "₹"
-                </span>
-                input(
-                    attrs: attributes! {
-                        id=(&deposit_id)
-                        type="number"
-                        inputmode="numeric"
-                        min="0"
-                        max=(&money_max)
-                        class="pl-7 tabular-nums"
-                        :value=$(deposit.get())
-                        @input=$(|e: Event| deposit.set(e.target.value))
-                    }
-                )
-            </div>
-        </div>
+        }
         <div class="col-span-2 flex min-w-0 flex-col gap-1.5 sm:col-span-1">
             label(
                 attrs: attributes! { for=(&occupants_id) },
@@ -213,33 +220,56 @@ pub async fn terms_fields(
 })
 }
 
-/// The error line under a form (hidden while empty).
+/// Name, phone, date of birth, age and notes of a renter.
 #[component]
-pub async fn form_error(cx: &Cx, error: &Signal<String>) -> Result<impl View> {
+pub async fn renter_fields(
+  cx: &Cx,
+  prefix: &str,
+  name: &Signal<String>,
+  phone: &Signal<String>,
+  dob: &Signal<String>,
+  age: &Signal<String>,
+  notes: &Signal<String>,
+  /// Example values in the empty name and phone.
+  #[default]
+  examples: bool,
+) -> Result<impl View> {
+  let id = |field: &str| format!("{prefix}-{field}");
+  let (name_id, phone_id, dob_id) = (id("name"), id("phone"), id("dob"));
+  let (age_id, notes_id) = (id("age"), id("notes"));
   Ok(view! {
-    <p
-        class="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
-        role="alert"
-        :hidden=$(error.get().is_empty())
-    >
-        $(error.get())
-    </p>
-})
-}
-
-/// The spinner shown in a button while `busy`.
-#[component]
-pub async fn busy_icon(cx: &Cx, busy: &Signal<bool>, glyph: IconData) -> Result<impl View> {
-  Ok(view! {
-    <span class="contents" :hidden=$(!busy.get())>
-        icon(
-            data: iconify_icon!("lucide:loader-circle"),
-            attrs: attributes! { class="size-4 animate-spin" }
-        )
-    </span>
-    <span class="contents" :hidden=$(busy.get())>
-        icon(data: glyph, attrs: attributes! { class="size-4" })
-    </span>
+    <div class="flex flex-col gap-4">
+        <div class="grid gap-3 sm:grid-cols-2">
+            text_field(
+                id: &name_id,
+                title: "Name",
+                value: name,
+                required: true,
+                placeholder: examples.then_some("Full name")
+            )
+            text_field(
+                id: &phone_id,
+                title: "Phone",
+                value: phone,
+                kind: Some("tel"),
+                placeholder: examples.then_some("98765 43210")
+            )
+            text_field(
+                id: &dob_id,
+                title: "Date of birth",
+                value: dob,
+                kind: Some("date")
+            )
+            text_field(
+                id: &age_id,
+                title: "Age",
+                value: age,
+                kind: Some("number"),
+                hint: Some("If the date of birth isn't known")
+            )
+        </div>
+        notes_field(id: &notes_id, value: notes)
+    </div>
 })
 }
 
@@ -506,16 +536,6 @@ pub async fn cropper_dialog(
 /// `₹5,000/mo` style rent text.
 pub fn rent_text(rent: Option<i64>) -> Option<String> {
   rent.map(|r| format!("{}/mo", crate::features::records::inr(r)))
-}
-
-/// Initials for an avatar placeholder.
-pub fn initials(name: &str) -> String {
-  name
-    .split_whitespace()
-    .filter_map(|w| w.chars().next())
-    .take(2)
-    .collect::<String>()
-    .to_uppercase()
 }
 
 /// `2026-03-05` for date inputs (empty for `None`).

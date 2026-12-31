@@ -10,19 +10,18 @@ use topcoat::{
   view::{View, attributes, view},
 };
 
-use crate::components::button::{ButtonSize, ButtonVariant, button};
-use crate::components::dialog::{
-  dialog, dialog_content, dialog_description, dialog_footer, dialog_header, dialog_title,
-};
+use crate::components::app_header::initials;
+use crate::components::button::{ButtonSize, button};
 use crate::components::empty::empty;
+use crate::components::form_dialog::form_dialog;
 use crate::components::input::input;
+use crate::components::segments::segments;
 use crate::components::toast::Toast;
 use crate::features::auth::{require_access, require_adder};
-use crate::features::rooms::{self, RenterInput, date_label};
+use crate::features::records::date_label;
+use crate::features::rooms::{self, RenterInput};
 use crate::state::AppState;
-use crate::views::rooms::widgets::{
-  SEGMENT, busy_icon, form_error, initials, notes_field, text_field,
-};
+use crate::views::rooms::widgets::renter_fields;
 
 #[procedure]
 async fn create_renter_proc(
@@ -131,27 +130,7 @@ pub async fn renters_list(
                     }
                 )
             </div>
-            <div
-                class="inline-flex items-center gap-1 rounded-lg border bg-muted/60 p-1"
-                role="group"
-                aria-label="Show"
-            >
-                for (value, label) in FILTERS {
-                    let v = value.to_owned();
-                    <button
-                        type="button"
-                        class=(SEGMENT)
-                        :aria-pressed=$(if filter.get() == value {
-                            "true"
-                        } else {
-                            "false"
-                        })
-                        @click=$(|_e: Event| filter.set(v.clone()))
-                    >
-                        (label)
-                    </button>
-                }
-            </div>
+            segments(label: "Show", options: &FILTERS, value: &filter)
             if can_manage {
                 button(
                     size: ButtonSize::Sm,
@@ -279,110 +258,56 @@ pub async fn renters_list(
         </div>
     </div>
 
-    dialog(
-        open: $(n_open.get()),
-        attrs: attributes! {
-            id="new-renter-dialog"
-            aria-labelledby="new-renter-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !n_saving.get() {
+    form_dialog(
+        id: "new-renter-dialog",
+        open: &n_open,
+        saving: &n_saving,
+        error: Some(&n_error),
+        wide: true,
+        title: view! { "New renter" },
+        description: view! {
+            "Only the name is needed. Photo, documents and a room can be added after."
+        },
+        submit_text: "Add renter",
+        glyph: Some(iconify_icon!("lucide:check")),
+        // Not `submit!`: the procedure returns the new renter's id, to select them.
+        submit: attributes! {
+            @click=$(async |_e: Event| {
+                n_saving.set(true);
+                let result = create_renter_proc(
+                    n_name.get(),
+                    n_phone.get(),
+                    n_dob.get(),
+                    n_age.get(),
+                    n_notes.get(),
+                ).await;
+                n_saving.set(false);
+                if result.is_ok() {
                     n_open.set(false);
-                }
-            })
-            @click=$(|e: Event| if e.target.id == "new-renter-dialog" {
-                if !n_saving.get() {
-                    n_open.set(false);
+                    renter_sel.set(result.unwrap());
+                    toast.set(
+                        Toast {
+                            seq: toast.get().seq + 1,
+                            kind: "success".to_owned(),
+                            title: "Renter added".to_owned(),
+                            description: n_name.get().trim().to_owned(),
+                        },
+                    );
+                    filter.set("all".to_owned());
+                    version.increment();
+                } else {
+                    n_error.set(result.unwrap_err());
                 }
             })
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-lg" },
-            dialog_header(
-                dialog_title(attrs: attributes! { id="new-renter-title" }, "New renter")
-                dialog_description(
-                    "Only the name is needed. Photo, documents and a room can be added after."
-                )
-            )
-            <div class="flex flex-col gap-4">
-                <div class="grid gap-3 sm:grid-cols-2">
-                    text_field(
-                        id: "new-renter-name",
-                        title: "Name",
-                        value: &n_name,
-                        required: true,
-                        placeholder: Some("Full name")
-                    )
-                    text_field(
-                        id: "new-renter-phone",
-                        title: "Phone",
-                        value: &n_phone,
-                        kind: Some("tel"),
-                        placeholder: Some("98765 43210")
-                    )
-                    text_field(
-                        id: "new-renter-dob",
-                        title: "Date of birth",
-                        value: &n_dob,
-                        kind: Some("date")
-                    )
-                    text_field(
-                        id: "new-renter-age",
-                        title: "Age",
-                        value: &n_age,
-                        kind: Some("number"),
-                        hint: Some("If the date of birth isn't known")
-                    )
-                </div>
-                notes_field(id: "new-renter-notes", value: &n_notes)
-            </div>
-            form_error(error: &n_error)
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(n_saving.get())
-                        @click=$(|_e: Event| n_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(n_saving.get())
-                        @click=$(async |_e: Event| {
-                            n_saving.set(true);
-                            let result = create_renter_proc(
-                                n_name.get(),
-                                n_phone.get(),
-                                n_dob.get(),
-                                n_age.get(),
-                                n_notes.get(),
-                            ).await;
-                            n_saving.set(false);
-                            if result.is_ok() {
-                                n_open.set(false);
-                                renter_sel.set(result.unwrap());
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "Renter added".to_owned(),
-                                        description: n_name.get().trim().to_owned(),
-                                    },
-                                );
-                                filter.set("all".to_owned());
-                                version.increment();
-                            } else {
-                                n_error.set(result.unwrap_err());
-                            }
-                        })
-                    },
-                    busy_icon(busy: &n_saving, glyph: iconify_icon!("lucide:check"))
-                    "Add renter"
-                )
-            )
+        renter_fields(
+            prefix: "new-renter",
+            name: &n_name,
+            phone: &n_phone,
+            dob: &n_dob,
+            age: &n_age,
+            notes: &n_notes,
+            examples: true
         )
     )
 })

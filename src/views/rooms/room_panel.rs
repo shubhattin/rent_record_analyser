@@ -17,35 +17,29 @@ use topcoat::{
   view::{View, ViewExt, attributes, component, element_id, view},
 };
 
-use crate::components::alert_dialog::alert_dialog;
 use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
-use crate::components::dialog::{
-  dialog, dialog_content, dialog_description, dialog_footer, dialog_header, dialog_title,
-};
 use crate::components::dropdown_menu::{
   dropdown_menu, dropdown_menu_content, dropdown_menu_item, dropdown_menu_separator,
   dropdown_menu_trigger,
 };
 use crate::components::empty::empty;
 use crate::components::floating::FloatingAlign;
-use crate::components::label::label;
+use crate::components::form_dialog::{Tone, form_dialog, submit};
+use crate::components::segments::{Choice, switch};
 use crate::components::toast::Toast;
 use crate::entities::tenancies;
 use crate::features::auth::{require_access, require_adder, user_names};
 use crate::features::floor_plan::floor_name;
-use crate::features::records::{inr, today};
+use crate::features::records::{date_label, inr, today};
 use crate::features::rooms::{
-  self, ActivityScope, AssignInput, RoomInput, RoomState, StayInput, TermsInput, date_label,
-  period_label,
+  self, ActivityScope, AssignInput, RoomInput, RoomState, StayInput, TermsInput, period_label,
 };
 use crate::state::AppState;
 use crate::views::rooms::activity::activity_list;
 use crate::views::rooms::widgets::{
-  SEGMENT, SELECT, TEXTAREA, busy_icon, date_value, form_error, num_value, state_badge, state_icon,
-  terms_fields, text_field,
+  Answer, date_value, notes_field, num_value, select_field, state_badge, state_icon, terms_fields,
+  text_field,
 };
-
-type Answer = std::result::Result<String, String>;
 
 // ---------------------------------------------------------------------------
 // Procedures (own endpoints: always re-check access)
@@ -731,684 +725,330 @@ pub async fn room_panel(
         </section>
     </div>
 
+    // Borrowed: the nested `view!`s would move them.
+    let (code, s_name, m_name) = (&code, &s_name, &m_name);
+    let (t_name, d_summary) = (&t_name, &d_summary);
+
     // ---------------- Room settings ----------------
-    dialog(
-        open: $(r_open.get()),
-        attrs: attributes! {
-            id="room-settings-dialog"
-            aria-labelledby="room-settings-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !r_saving.get() {
-                    r_open.set(false);
-                }
-            })
-            @click=$(|e: Event| if e.target.id == "room-settings-dialog" {
-                if !r_saving.get() {
-                    r_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "room-settings-dialog",
+        open: &r_open,
+        saving: &r_saving,
+        error: Some(&r_error),
+        title: view! {
+            "Room "
+            (code)
+            " settings"
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-md" },
-            dialog_header(
-                dialog_title(
-                    attrs: attributes! { id="room-settings-title" },
-                    "Room "
-                    (&code)
-                    " settings"
+        description: view! {
+            "Rooms not for rent (owner's use, store, …) are left out of the vacancy counts."
+        },
+        submit_text: "Save",
+        glyph: Some(iconify_icon!("lucide:check")),
+        submit: attributes! {
+            @click=(submit!(
+                (r_open, r_saving, toast, version)
+                update_room_proc(code_r.clone(), r_rentable.get(), r_usage.get(), r_notes.get());
+                ok "Room updated";
+                error r_error
+            ))
+        },
+        <div class="flex flex-col gap-4">
+            <div class="flex flex-col gap-2">
+                <span class="text-sm font-medium">"Status"</span>
+                switch(
+                    label: "Status",
+                    value: &r_rentable,
+                    choices: [
+                        Choice {
+                            on: true,
+                            glyph: iconify_icon!("lucide:door-open"),
+                            text: "For rent",
+                            disabled: false,
+                        },
+                        Choice {
+                            on: false,
+                            glyph: iconify_icon!("lucide:ban"),
+                            text: "Not for rent",
+                            disabled: false,
+                        },
+                    ]
                 )
-                dialog_description(
-                    "Rooms not for rent (owner's use, store, …) are left out of the vacancy counts."
-                )
-            )
-            <div class="flex flex-col gap-4">
-                <div class="flex flex-col gap-2">
-                    <span class="text-sm font-medium">"Status"</span>
-                    <div
-                        class="inline-flex w-fit items-center gap-1 rounded-lg border bg-muted/60 p-1"
-                        role="group"
-                        aria-label="Status"
+                if !info.current.is_empty() {
+                    <p
+                        class="text-xs text-muted-foreground"
+                        :hidden=$(r_rentable.get())
                     >
-                        <button
-                            type="button"
-                            class=(SEGMENT)
-                            :aria-pressed=$(if r_rentable.get() {
-                                "true"
-                            } else {
-                                "false"
-                            })
-                            @click=$(|_e: Event| r_rentable.set(true))
-                        >
-                            icon(
-                                data: iconify_icon!("lucide:door-open"),
-                                attrs: attributes! { class="size-3.5" }
-                            )
-                            "For rent"
-                        </button>
-                        <button
-                            type="button"
-                            class=(SEGMENT)
-                            :aria-pressed=$(if r_rentable.get() {
-                                "false"
-                            } else {
-                                "true"
-                            })
-                            @click=$(|_e: Event| r_rentable.set(false))
-                        >
-                            icon(
-                                data: iconify_icon!("lucide:ban"),
-                                attrs: attributes! { class="size-3.5" }
-                            )
-                            "Not for rent"
-                        </button>
-                    </div>
-                    if !info.current.is_empty() {
-                        <p
-                            class="text-xs text-muted-foreground"
-                            :hidden=$(r_rentable.get())
-                        >
-                            "People still live here: the room shows as occupied until they move out."
-                        </p>
-                    }
-                </div>
-                text_field(
-                    id: "room-usage",
-                    title: "Used as",
-                    value: &r_usage,
-                    placeholder: Some("e.g. Store room, family use"),
-                    hint: Some("Shown on the plan when the room isn't rented.")
-                )
-                <div class="flex flex-col gap-1.5">
-                    label(
-                        attrs: attributes! { for="room-notes" },
-                        "Notes"
-                        <span class="font-normal text-muted-foreground">
-                            " (optional)"
-                        </span>
-                    )
-                    <textarea
-                        id="room-notes"
-                        rows="3"
-                        maxlength="1000"
-                        class=(TEXTAREA)
-                        :value=$(r_notes.get())
-                        @input=$(|e: Event| r_notes.set(e.target.value))
-                    ></textarea>
-                </div>
+                        "People still live here: the room shows as occupied until they move out."
+                    </p>
+                }
             </div>
-            form_error(error: &r_error)
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(r_saving.get())
-                        @click=$(|_e: Event| r_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(r_saving.get())
-                        @click=$(async |_e: Event| {
-                            r_saving.set(true);
-                            let result = update_room_proc(
-                                code_r.clone(),
-                                r_rentable.get(),
-                                r_usage.get(),
-                                r_notes.get(),
-                            ).await;
-                            r_saving.set(false);
-                            if result.is_ok() {
-                                r_open.set(false);
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "Room updated".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                version.increment();
-                            } else {
-                                r_error.set(result.unwrap_err());
-                            }
-                        })
-                    },
-                    busy_icon(busy: &r_saving, glyph: iconify_icon!("lucide:check"))
-                    "Save"
-                )
+            text_field(
+                id: "room-usage",
+                title: "Used as",
+                value: &r_usage,
+                placeholder: Some("e.g. Store room, family use"),
+                hint: Some("Shown on the plan when the room isn't rented.")
             )
-        )
+            notes_field(id: "room-notes", value: &r_notes, rows: 3)
+        </div>
     )
 
     // ---------------- Add renter ----------------
-    dialog(
-        open: $(a_open.get()),
-        attrs: attributes! {
-            id="assign-dialog"
-            aria-labelledby="assign-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !a_saving.get() {
-                    a_open.set(false);
-                }
-            })
-            @click=$(|e: Event| if e.target.id == "assign-dialog" {
-                if !a_saving.get() {
-                    a_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "assign-dialog",
+        open: &a_open,
+        saving: &a_saving,
+        error: Some(&a_error),
+        wide: true,
+        title: view! {
+            "Add a renter to room "
+            (code)
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-lg" },
-            dialog_header(
-                dialog_title(
-                    attrs: attributes! { id="assign-title" },
-                    "Add a renter to room "
-                    (&code)
-                )
-                dialog_description(
-                    "Pick someone already listed, or type a new name to add them."
-                )
+        description: view! {
+            "Pick someone already listed, or type a new name to add them."
+        },
+        submit_text: "Add to room",
+        glyph: Some(iconify_icon!("lucide:check")),
+        submit: attributes! {
+            @click=(submit!(
+                (a_open, a_saving, toast, version)
+                assign_proc(
+                    code_a.clone(),
+                    if a_new.get() { "0".to_owned() } else { a_renter.get() },
+                    a_name.get(),
+                    a_phone.get(),
+                    a_start.get(),
+                    a_rent.get(),
+                    a_deposit.get(),
+                    a_occupants.get(),
+                    a_notes.get()
+                );
+                ok "Renter added";
+                error a_error
+            ))
+        },
+        <form
+            id="assign-form"
+            class="flex flex-col gap-4"
+            @submit=$(|e: Event| e.prevent_default())
+        >
+            switch(
+                label: "Renter",
+                value: &a_new,
+                choices: [
+                    Choice {
+                        on: false,
+                        glyph: iconify_icon!("lucide:users"),
+                        text: "Existing renter",
+                        disabled: !has_choices,
+                    },
+                    Choice {
+                        on: true,
+                        glyph: iconify_icon!("lucide:user-plus"),
+                        text: "New renter",
+                        disabled: false,
+                    },
+                ]
             )
-            <form
-                id="assign-form"
-                class="flex flex-col gap-4"
-                @submit=$(|e: Event| e.prevent_default())
-            >
-                <div
-                    class="inline-flex w-fit items-center gap-1 rounded-lg border bg-muted/60 p-1"
-                    role="group"
-                    aria-label="Renter"
-                >
-                    <button
-                        type="button"
-                        class=(SEGMENT)
-                        disabled=(!has_choices)
-                        :aria-pressed=$(if a_new.get() { "false" } else { "true" })
-                        @click=$(|_e: Event| a_new.set(false))
-                    >
-                        icon(
-                            data: iconify_icon!("lucide:users"),
-                            attrs: attributes! { class="size-3.5" }
-                        )
-                        "Existing renter"
-                    </button>
-                    <button
-                        type="button"
-                        class=(SEGMENT)
-                        :aria-pressed=$(if a_new.get() { "true" } else { "false" })
-                        @click=$(|_e: Event| a_new.set(true))
-                    >
-                        icon(
-                            data: iconify_icon!("lucide:user-plus"),
-                            attrs: attributes! { class="size-3.5" }
-                        )
-                        "New renter"
-                    </button>
-                </div>
-                <div class="flex flex-col gap-1.5" :hidden=$(a_new.get())>
-                    label(attrs: attributes! { for="assign-renter" }, "Renter")
-                    <select
-                        id="assign-renter"
-                        class=(SELECT)
-                        :value=$(a_renter.get())
-                        @change=$(|e: Event| a_renter.set(e.target.value))
-                    >
-                        for (value, text) in &choices {
-                            <option value=(value)>(text)</option>
-                        }
-                    </select>
-                </div>
-                <div class="grid gap-3 sm:grid-cols-2" :hidden=$(!a_new.get())>
-                    text_field(
-                        id: "assign-name",
-                        title: "Name",
-                        value: &a_name,
-                        required: true,
-                        placeholder: Some("Full name")
-                    )
-                    text_field(
-                        id: "assign-phone",
-                        title: "Phone",
-                        value: &a_phone,
-                        kind: Some("tel"),
-                        placeholder: Some("98765 43210")
-                    )
-                </div>
+            <div :hidden=$(a_new.get())>
+                select_field(
+                    id: "assign-renter",
+                    title: "Renter",
+                    value: &a_renter,
+                    options: &choices
+                )
+            </div>
+            <div class="grid gap-3 sm:grid-cols-2" :hidden=$(!a_new.get())>
                 text_field(
-                    id: "assign-start",
-                    title: "Moved in on",
-                    value: &a_start,
-                    kind: Some("date"),
-                    hint: Some("Leave empty if they lived here before records began.")
+                    id: "assign-name",
+                    title: "Name",
+                    value: &a_name,
+                    required: true,
+                    placeholder: Some("Full name")
                 )
-                terms_fields(
-                    prefix: "assign",
-                    rent: &a_rent,
-                    deposit: &a_deposit,
-                    occupants: &a_occupants,
-                    notes: &a_notes
+                text_field(
+                    id: "assign-phone",
+                    title: "Phone",
+                    value: &a_phone,
+                    kind: Some("tel"),
+                    placeholder: Some("98765 43210")
                 )
-            </form>
-            form_error(error: &a_error)
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(a_saving.get())
-                        @click=$(|_e: Event| a_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(a_saving.get())
-                        @click=$(async |_e: Event| {
-                            a_saving.set(true);
-                            let result = assign_proc(
-                                code_a.clone(),
-                                if a_new.get() { "0".to_owned() } else { a_renter.get() },
-                                a_name.get(),
-                                a_phone.get(),
-                                a_start.get(),
-                                a_rent.get(),
-                                a_deposit.get(),
-                                a_occupants.get(),
-                                a_notes.get(),
-                            ).await;
-                            a_saving.set(false);
-                            if result.is_ok() {
-                                a_open.set(false);
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "Renter added".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                version.increment();
-                            } else {
-                                a_error.set(result.unwrap_err());
-                            }
-                        })
-                    },
-                    busy_icon(busy: &a_saving, glyph: iconify_icon!("lucide:check"))
-                    "Add to room"
-                )
+            </div>
+            text_field(
+                id: "assign-start",
+                title: "Moved in on",
+                value: &a_start,
+                kind: Some("date"),
+                hint: Some("Leave empty if they lived here before records began.")
             )
-        )
+            terms_fields(
+                prefix: "assign",
+                rent: &a_rent,
+                deposit: &a_deposit,
+                occupants: &a_occupants,
+                notes: &a_notes
+            )
+        </form>
     )
 
     // ---------------- Edit stay ----------------
-    dialog(
-        open: $(s_open.get()),
-        attrs: attributes! {
-            id="stay-dialog"
-            aria-labelledby="stay-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !s_saving.get() {
-                    s_open.set(false);
-                }
-            })
-            @click=$(|e: Event| if e.target.id == "stay-dialog" {
-                if !s_saving.get() {
-                    s_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "stay-dialog",
+        open: &s_open,
+        saving: &s_saving,
+        error: Some(&s_error),
+        wide: true,
+        title: view! { "Edit stay" },
+        description: view! {
+            $(s_name.get())
+            " in room "
+            (code)
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-lg" },
-            dialog_header(
-                dialog_title(attrs: attributes! { id="stay-title" }, "Edit stay")
-                dialog_description(
-                    $(s_name.get())
-                    " in room "
-                    (&code)
+        submit_text: "Save",
+        glyph: Some(iconify_icon!("lucide:check")),
+        submit: attributes! {
+            @click=(submit!(
+                (s_open, s_saving, toast, version)
+                update_stay_proc(
+                    s_id.get(),
+                    s_start.get(),
+                    s_end.get(),
+                    s_rent.get(),
+                    s_deposit.get(),
+                    s_occupants.get(),
+                    s_notes.get()
+                );
+                ok "Stay updated";
+                error s_error
+            ))
+        },
+        <div class="flex flex-col gap-4">
+            <div class="grid grid-cols-2 gap-3">
+                text_field(
+                    id: "stay-start",
+                    title: "From",
+                    value: &s_start,
+                    kind: Some("date"),
+                    hint: Some("Empty = before records")
                 )
-            )
-            <div class="flex flex-col gap-4">
-                <div class="grid grid-cols-2 gap-3">
-                    text_field(
-                        id: "stay-start",
-                        title: "From",
-                        value: &s_start,
-                        kind: Some("date"),
-                        hint: Some("Empty = before records")
-                    )
-                    text_field(
-                        id: "stay-end",
-                        title: "To",
-                        value: &s_end,
-                        kind: Some("date"),
-                        hint: Some("Empty = still here")
-                    )
-                </div>
-                terms_fields(
-                    prefix: "stay",
-                    rent: &s_rent,
-                    deposit: &s_deposit,
-                    occupants: &s_occupants,
-                    notes: &s_notes
+                text_field(
+                    id: "stay-end",
+                    title: "To",
+                    value: &s_end,
+                    kind: Some("date"),
+                    hint: Some("Empty = still here")
                 )
             </div>
-            form_error(error: &s_error)
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(s_saving.get())
-                        @click=$(|_e: Event| s_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(s_saving.get())
-                        @click=$(async |_e: Event| {
-                            s_saving.set(true);
-                            let result = update_stay_proc(
-                                s_id.get(),
-                                s_start.get(),
-                                s_end.get(),
-                                s_rent.get(),
-                                s_deposit.get(),
-                                s_occupants.get(),
-                                s_notes.get(),
-                            ).await;
-                            s_saving.set(false);
-                            if result.is_ok() {
-                                s_open.set(false);
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "Stay updated".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                version.increment();
-                            } else {
-                                s_error.set(result.unwrap_err());
-                            }
-                        })
-                    },
-                    busy_icon(busy: &s_saving, glyph: iconify_icon!("lucide:check"))
-                    "Save"
-                )
+            terms_fields(
+                prefix: "stay",
+                rent: &s_rent,
+                deposit: &s_deposit,
+                occupants: &s_occupants,
+                notes: &s_notes
             )
-        )
+        </div>
     )
 
     // ---------------- Move out ----------------
-    dialog(
-        open: $(m_open.get()),
-        attrs: attributes! {
-            id="move-out-dialog"
-            aria-labelledby="move-out-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !m_saving.get() {
-                    m_open.set(false);
-                }
-            })
-            @click=$(|e: Event| if e.target.id == "move-out-dialog" {
-                if !m_saving.get() {
-                    m_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "move-out-dialog",
+        open: &m_open,
+        saving: &m_saving,
+        error: Some(&m_error),
+        title: view! { "Move out" },
+        description: view! {
+            <span class="font-medium text-foreground">$(m_name.get())</span>
+            " leaves room "
+            (code)
+            ". The stay is kept in the history."
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-md" },
-            dialog_header(
-                dialog_title(attrs: attributes! { id="move-out-title" }, "Move out")
-                dialog_description(
-                    <span class="font-medium text-foreground">$(m_name.get())</span>
-                    " leaves room "
-                    (&code)
-                    ". The stay is kept in the history."
-                )
-            )
-            text_field(
-                id: "move-out-date",
-                title: "Last day",
-                value: &m_date,
-                kind: Some("date"),
-                required: true
-            )
-            form_error(error: &m_error)
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(m_saving.get())
-                        @click=$(|_e: Event| m_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(m_saving.get())
-                        @click=$(async |_e: Event| {
-                            m_saving.set(true);
-                            let result = end_stay_proc(m_id.get(), m_date.get()).await;
-                            m_saving.set(false);
-                            if result.is_ok() {
-                                m_open.set(false);
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "Moved out".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                version.increment();
-                            } else {
-                                m_error.set(result.unwrap_err());
-                            }
-                        })
-                    },
-                    busy_icon(busy: &m_saving, glyph: iconify_icon!("lucide:log-out"))
-                    "Move out"
-                )
-            )
+        submit_text: "Move out",
+        glyph: Some(iconify_icon!("lucide:log-out")),
+        submit: attributes! {
+            @click=(submit!(
+                (m_open, m_saving, toast, version)
+                end_stay_proc(m_id.get(), m_date.get());
+                ok "Moved out";
+                error m_error
+            ))
+        },
+        text_field(
+            id: "move-out-date",
+            title: "Last day",
+            value: &m_date,
+            kind: Some("date"),
+            required: true
         )
     )
 
     // ---------------- Move to another room ----------------
-    dialog(
-        open: $(t_open.get()),
-        attrs: attributes! {
-            id="transfer-dialog"
-            aria-labelledby="transfer-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !t_saving.get() {
-                    t_open.set(false);
-                }
-            })
-            @click=$(|e: Event| if e.target.id == "transfer-dialog" {
-                if !t_saving.get() {
-                    t_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "transfer-dialog",
+        open: &t_open,
+        saving: &t_saving,
+        error: Some(&t_error),
+        title: view! { "Move to another room" },
+        description: view! {
+            <span class="font-medium text-foreground">$(t_name.get())</span>
+            " leaves room "
+            (code)
+            " that day and starts a new stay with the same rent, deposit and people."
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-md" },
-            dialog_header(
-                dialog_title(
-                    attrs: attributes! { id="transfer-title" },
-                    "Move to another room"
-                )
-                dialog_description(
-                    <span class="font-medium text-foreground">$(t_name.get())</span>
-                    " leaves room "
-                    (&code)
-                    " that day and starts a new stay with the same rent, deposit and people."
-                )
+        submit_text: "Move",
+        glyph: Some(iconify_icon!("lucide:arrow-right-left")),
+        submit: attributes! {
+            @click=(submit!(
+                (t_open, t_saving, toast, version)
+                transfer_proc(t_id.get(), t_to.get(), t_date.get());
+                ok "Room changed";
+                error t_error;
+                then { room_sel.set(t_to.get()); }
+            ))
+        },
+        if targets.is_empty() {
+            <p class="text-sm text-muted-foreground">
+                "There is no other room for rent."
+            </p>
+        } else {
+            select_field(
+                id: "transfer-to",
+                title: "New room",
+                value: &t_to,
+                options: &targets
             )
-            if targets.is_empty() {
-                <p class="text-sm text-muted-foreground">
-                    "There is no other room for rent."
-                </p>
-            } else {
-                <div class="flex flex-col gap-1.5">
-                    label(attrs: attributes! { for="transfer-to" }, "New room")
-                    <select
-                        id="transfer-to"
-                        class=(SELECT)
-                        :value=$(t_to.get())
-                        @change=$(|e: Event| t_to.set(e.target.value))
-                    >
-                        for (value, text) in &targets {
-                            <option value=(value)>(text)</option>
-                        }
-                    </select>
-                </div>
-            }
-            text_field(
-                id: "transfer-date",
-                title: "Moving day",
-                value: &t_date,
-                kind: Some("date"),
-                required: true
-            )
-            form_error(error: &t_error)
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(t_saving.get())
-                        @click=$(|_e: Event| t_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(t_saving.get())
-                        @click=$(async |_e: Event| {
-                            t_saving.set(true);
-                            let result = transfer_proc(
-                                t_id.get(),
-                                t_to.get(),
-                                t_date.get(),
-                            ).await;
-                            t_saving.set(false);
-                            if result.is_ok() {
-                                t_open.set(false);
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "Room changed".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                room_sel.set(t_to.get());
-                                version.increment();
-                            } else {
-                                t_error.set(result.unwrap_err());
-                            }
-                        })
-                    },
-                    busy_icon(
-                        busy: &t_saving,
-                        glyph: iconify_icon!("lucide:arrow-right-left")
-                    )
-                    "Move"
-                )
-            )
+        }
+        text_field(
+            id: "transfer-date",
+            title: "Moving day",
+            value: &t_date,
+            kind: Some("date"),
+            required: true
         )
     )
 
     // ---------------- Delete stay ----------------
-    alert_dialog(
-        open: $(d_open.get()),
-        attrs: attributes! {
-            id="stay-delete-dialog"
-            aria-labelledby="stay-delete-title"
-            aria-describedby="stay-delete-description"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !d_saving.get() {
-                    d_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "stay-delete-dialog",
+        open: &d_open,
+        saving: &d_saving,
+        alert: true,
+        tone: Tone::Danger,
+        title: view! { "Delete this stay?" },
+        description: view! {
+            <span class="font-medium text-foreground">$(d_summary.get())</span>
+            ". Use this for stays entered by mistake; to record someone leaving, use Move out."
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-md" },
-            dialog_header(
-                dialog_title(
-                    attrs: attributes! { id="stay-delete-title" },
-                    "Delete this stay?"
-                )
-                dialog_description(
-                    attrs: attributes! { id="stay-delete-description" },
-                    <span class="font-medium text-foreground">$(d_summary.get())</span>
-                    ". Use this for stays entered by mistake; to record someone leaving, use Move out."
-                )
-            )
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(d_saving.get())
-                        @click=$(|_e: Event| d_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    variant: ButtonVariant::Destructive,
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(d_saving.get())
-                        @click=$(async |_e: Event| {
-                            d_saving.set(true);
-                            let result = delete_stay_proc(d_id.get()).await;
-                            d_saving.set(false);
-                            d_open.set(false);
-                            if result.is_ok() {
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "Stay deleted".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                version.increment();
-                            } else {
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "error".to_owned(),
-                                        title: "Could not delete".to_owned(),
-                                        description: result.unwrap_err(),
-                                    },
-                                );
-                            }
-                        })
-                    },
-                    busy_icon(busy: &d_saving, glyph: iconify_icon!("lucide:trash-2"))
-                    "Delete"
-                )
-            )
-        )
+        submit_text: "Delete",
+        glyph: Some(iconify_icon!("lucide:trash-2")),
+        submit: attributes! {
+            @click=(submit!(
+                (d_open, d_saving, toast, version)
+                delete_stay_proc(d_id.get());
+                ok "Stay deleted";
+                failed "Could not delete"
+            ))
+        }
     )
 }
 .boxed())

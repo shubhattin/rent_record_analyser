@@ -3,7 +3,6 @@
 //! components.
 
 pub mod accordion;
-pub mod alert_dialog;
 pub mod badge;
 pub mod button;
 pub mod dialog;
@@ -21,5 +20,7 @@ pub mod app_header;
 pub mod auth_screens;
 pub mod charts;
 pub mod empty;
+pub mod form_dialog;
 pub mod pwa_install;
+pub mod segments;
 pub mod toast;

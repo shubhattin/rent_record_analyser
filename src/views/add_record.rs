@@ -1,6 +1,6 @@
 //! "Add payment": an icon button beside the tabs (admins and adders) that opens a dialog with the
-//! record form, then a confirmation step. Also the form fields shared with the
-//! edit dialog ([`record_fields`]).
+//! record form, then a confirmation step. The dialog itself ([`record_dialog`]) is
+//! shared with "Edit" on the Records tab.
 //!
 //! Validation lives on the server only ([`crate::features::records::RecordInput`]):
 //! the procedure returns the message, which the dialog shows.
@@ -8,15 +8,14 @@
 use topcoat::{
   Result,
   context::{Cx, context},
-  icon::{icon, iconify::iconify_icon},
+  icon::{IconData, icon, iconify::iconify_icon},
   runtime::{Event, Signal, procedure, signal},
-  view::{View, attributes, component, view},
+  view::{Attributes, Child, View, attributes, component, view},
 };
 
 use crate::components::button::{ButtonSize, ButtonVariant, button};
-use crate::components::dialog::{
-  dialog, dialog_content, dialog_footer, dialog_header, dialog_title,
-};
+use crate::components::dialog::{dialog_footer, dialog_title};
+use crate::components::form_dialog::{busy_icon, dialog_frame, form_error, submit};
 use crate::components::input::input;
 use crate::components::label::label;
 use crate::components::toast::Toast;
@@ -66,7 +65,7 @@ pub fn month_text(month: &Signal<String>) -> topcoat::runtime::Expr<String> {
 /// Type, payment date, month and amount inputs bound to the given signals.
 /// `prefix` keeps element ids unique between the add and edit dialogs.
 #[component]
-pub async fn record_fields(
+async fn record_fields(
   cx: &Cx,
   prefix: &str,
   kind: &Signal<String>,
@@ -184,7 +183,7 @@ pub async fn record_fields(
 
 /// Summary shown on a confirmation step.
 #[component]
-pub async fn record_summary(
+async fn record_summary(
   cx: &Cx,
   kind: &Signal<String>,
   date: &Signal<String>,
@@ -227,6 +226,103 @@ pub async fn record_summary(
             </div>
         </div>
     </div>
+})
+}
+
+/// The dialog to add or edit a record: the form, then a summary to confirm.
+#[component]
+pub async fn record_dialog(
+  cx: &Cx,
+  /// `add` or `edit`; the dialog's id is `<prefix>-record-dialog`.
+  prefix: &str,
+  open: &Signal<bool>,
+  saving: &Signal<bool>,
+  error: &Signal<String>,
+  /// Whether it is at the second step.
+  confirming: &Signal<bool>,
+  kind: &Signal<String>,
+  date: &Signal<String>,
+  month: &Signal<String>,
+  amount: &Signal<String>,
+  show_kind: bool,
+  #[into] header: Child<'_>,
+  /// Content of the button that leads to the second step, and its attributes.
+  #[into]
+  next: Child<'_>,
+  #[default] next_attrs: Attributes,
+  confirm_text: &str,
+  #[default] glyph: Option<IconData>,
+  submit: Attributes,
+  /// Shown above the buttons, in both steps.
+  #[default]
+  child: Child<'_>,
+) -> Result<impl View> {
+  let dialog_id = format!("{prefix}-record-dialog");
+  let form_id = format!("{prefix}-record-form");
+  Ok(view! {
+    dialog_frame(
+        id: &dialog_id,
+        open: open,
+        locked: saving,
+        header: header,
+        <form
+            id=(&form_id)
+            :hidden=$(confirming.get())
+            @submit=$(|e: Event| {
+                e.prevent_default();
+                error.set("".to_owned());
+                confirming.set(true);
+            })
+        >
+            record_fields(
+                prefix: prefix,
+                kind: kind,
+                date: date,
+                month: month,
+                amount: amount,
+                show_kind: show_kind
+            )
+        </form>
+        <div :hidden=$(!confirming.get())>
+            record_summary(kind: kind, date: date, month: month, amount: amount)
+        </div>
+        (child)
+        form_error(error: error)
+        dialog_footer(
+            <div class="contents" :hidden=$(confirming.get())>
+                button(
+                    variant: ButtonVariant::Outline,
+                    attrs: attributes! { type="button" @click=$(|_e: Event| open.set(false)) },
+                    "Cancel"
+                )
+                button(
+                    attrs: attributes! { type="submit" form=(&form_id) class="gap-2" (next_attrs) },
+                    (next)
+                )
+            </div>
+            <div class="contents" :hidden=$(!confirming.get())>
+                button(
+                    variant: ButtonVariant::Outline,
+                    attrs: attributes! {
+                        type="button"
+                        :disabled=$(saving.get())
+                        @click=$(|_e: Event| confirming.set(false))
+                    },
+                    "Back"
+                )
+                button(
+                    attrs: attributes! {
+                        type="button"
+                        class="gap-2"
+                        :disabled=$(saving.get())
+                        (submit)
+                    },
+                    busy_icon(busy: saving, glyph: glyph)
+                    (confirm_text)
+                )
+            </div>
+        )
+    )
 })
 }
 
@@ -278,145 +374,53 @@ pub async fn add_record(
         icon(data: iconify_icon!("lucide:plus"), attrs: attributes! { class="size-4" })
     )
 
-    dialog(
-        open: $(open.get()),
-        attrs: attributes! {
-            id="add-record-dialog"
-            aria-labelledby="add-record-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !saving.get() {
-                    open.set(false);
-                }
-            })
-            @click=$(|e: Event| if e.target.id == "add-record-dialog" {
-                if !saving.get() {
-                    open.set(false);
-                }
-            })
-        },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-md" },
-            dialog_header(
-                <div class="flex items-center gap-3">
-                    <span
-                        class="brand-gradient inline-flex size-9 items-center justify-center rounded-xl text-primary-foreground"
-                    >
-                        icon(
-                            data: iconify_icon!("lucide:receipt-indian-rupee"),
-                            attrs: attributes! { class="size-4" }
-                        )
-                    </span>
-                    dialog_title(
-                        attrs: attributes! { id="add-record-title" },
-                        <span :hidden=$(confirming.get())>"Add payment"</span>
-                        <span :hidden=$(!confirming.get())>"Confirm payment"</span>
+    let confirming = &confirming;
+    record_dialog(
+        prefix: "add",
+        open: &open,
+        saving: &saving,
+        error: &error,
+        confirming: &confirming,
+        kind: &kind,
+        date: &date,
+        month: &month,
+        amount: &amount,
+        show_kind: is_admin,
+        header: view! {
+            <div class="flex items-center gap-3">
+                <span
+                    class="brand-gradient inline-flex size-9 items-center justify-center rounded-xl text-primary-foreground"
+                >
+                    icon(
+                        data: iconify_icon!("lucide:receipt-indian-rupee"),
+                        attrs: attributes! { class="size-4" }
                     )
-                </div>
-            )
-            <form
-                id="add-record-form"
-                class="flex flex-col gap-4"
-                :hidden=$(confirming.get())
-                @submit=$(|e: Event| {
-                    e.prevent_default();
-                    error.set("".to_owned());
-                    confirming.set(true);
-                })
-            >
-                record_fields(
-                    prefix: "add",
-                    kind: &kind,
-                    date: &date,
-                    month: &month,
-                    amount: &amount,
-                    show_kind: is_admin
+                </span>
+                dialog_title(
+                    attrs: attributes! { id="add-record-dialog-title" },
+                    <span :hidden=$(confirming.get())>"Add payment"</span>
+                    <span :hidden=$(!confirming.get())>"Confirm payment"</span>
                 )
-            </form>
-            <div :hidden=$(!confirming.get())>
-                record_summary(kind: &kind, date: &date, month: &month, amount: &amount)
             </div>
-            <p
-                class="rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
-                role="alert"
-                :hidden=$(error.get().is_empty())
-            >
-                $(error.get())
-            </p>
-            dialog_footer(
-                <div class="contents" :hidden=$(confirming.get())>
-                    button(
-                        variant: ButtonVariant::Outline,
-                        attrs: attributes! { type="button" @click=$(|_e: Event| open.set(false)) },
-                        "Cancel"
-                    )
-                    button(
-                        attrs: attributes! { type="submit" form="add-record-form" class="gap-2" },
-                        "Continue"
-                        icon(
-                            data: iconify_icon!("lucide:arrow-right"),
-                            attrs: attributes! { class="size-4" }
-                        )
-                    )
-                </div>
-                <div class="contents" :hidden=$(!confirming.get())>
-                    button(
-                        variant: ButtonVariant::Outline,
-                        attrs: attributes! {
-                            type="button"
-                            :disabled=$(saving.get())
-                            @click=$(|_e: Event| confirming.set(false))
-                        },
-                        "Back"
-                    )
-                    button(
-                        attrs: attributes! {
-                            type="button"
-                            class="gap-2"
-                            :disabled=$(saving.get())
-                            @click=$(async |_e: Event| {
-                                saving.set(true);
-                                let result = add_record_proc(
-                                    kind.get(),
-                                    date.get(),
-                                    month.get(),
-                                    amount.get(),
-                                ).await;
-                                saving.set(false);
-                                if result.is_ok() {
-                                    open.set(false);
-                                    confirming.set(false);
-                                    toast.set(
-                                        Toast {
-                                            seq: toast.get().seq + 1,
-                                            kind: "success".to_owned(),
-                                            title: "Payment added".to_owned(),
-                                            description: result.unwrap(),
-                                        },
-                                    );
-                                    version.increment();
-                                } else {
-                                    error.set(result.unwrap_err());
-                                    confirming.set(false);
-                                }
-                            })
-                        },
-                        <span class="contents" :hidden=$(!saving.get())>
-                            icon(
-                                data: iconify_icon!("lucide:loader-circle"),
-                                attrs: attributes! { class="size-4 animate-spin" }
-                            )
-                        </span>
-                        <span class="contents" :hidden=$(saving.get())>
-                            icon(
-                                data: iconify_icon!("lucide:check"),
-                                attrs: attributes! { class="size-4" }
-                            )
-                        </span>
-                        "Add payment"
-                    )
-                </div>
+        },
+        next: view! {
+            "Continue"
+            icon(
+                data: iconify_icon!("lucide:arrow-right"),
+                attrs: attributes! { class="size-4" }
             )
-        )
+        },
+        confirm_text: "Add payment",
+        glyph: Some(iconify_icon!("lucide:check")),
+        submit: attributes! {
+            @click=(submit!(
+                  (open, saving, toast, version)
+                  add_record_proc(kind.get(), date.get(), month.get(), amount.get());
+                  ok "Payment added";
+                  error error;
+                  always { confirming.set(false); }
+              ))
+        }
     )
 })
 }

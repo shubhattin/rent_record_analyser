@@ -9,7 +9,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 dotenvy = "0.15"
 http = "1"
 # Presigned R2 (S3) requests for renter files, sent with reqwest; random object keys.
-rusty-s3 = "0.12"
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto"] }
 uuid = { version = "1.30", features = ["v4"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 sea-orm = { version = "2.0", default-features = false, features = [
@@ -30,10 +30,8 @@ topcoat = { version = "0.12.1", default-features = false, features = [
     "runtime",
     "serve",
     "tailwind",
-    "ui",
     "view",
 ] }
-urlencoding = "2"
 
 # Vercel entry point only (`api/vercel.rs`): adapts `Router::handle` to
 # `vercel_runtime` and streams response bodies.

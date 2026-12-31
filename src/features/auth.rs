@@ -251,7 +251,13 @@ pub fn public_origin(cx: &Cx) -> String {
 
 /// `/login?error=<code>`: the sign-in screen shows the code as a message.
 pub(crate) fn error_redirect(code: &str) -> SeeOther {
-  see_other(format!("/login?error={}", urlencoding::encode(code)))
+  see_other(format!("/login?{}", query(&[("error", code)])))
+}
+
+/// `a=1&b=2`, percent-encoded.
+fn query(pairs: &[(&str, &str)]) -> String {
+  let url = reqwest::Url::parse_with_params("http://localhost", pairs).expect("valid url");
+  url.query().unwrap_or_default().to_owned()
 }
 
 /// Human-readable form of an `?error=` code (`invalid_credentials` /
@@ -390,12 +396,11 @@ pub async fn sign_out(cx: &Cx) -> Result<SeeOther> {
 /// `/login?error=<code>`).
 fn social_sign_in(cx: &Cx, provider: &str) -> SeeOther {
   let origin = public_origin(cx);
-  let home = urlencoding::encode(&format!("{origin}/")).into_owned();
-  let login = urlencoding::encode(&format!("{origin}/login")).into_owned();
-  see_other(auth_url(
-    cx,
-    &format!("/api/social/{provider}?callbackURL={home}&errorCallbackURL={login}"),
-  ))
+  let query = query(&[
+    ("callbackURL", &format!("{origin}/")),
+    ("errorCallbackURL", &format!("{origin}/login")),
+  ]);
+  see_other(auth_url(cx, &format!("/api/social/{provider}?{query}")))
 }
 
 /// `GET /api/auth/google`: Google sign-in via the auth server.
@@ -450,13 +455,8 @@ pub async fn user_profiles(cx: &Cx, ids: &[&str]) -> HashMap<String, Profile> {
   if unique.is_empty() {
     return HashMap::new();
   }
-  let url = auth_url(
-    cx,
-    &format!(
-      "/api/users/names?ids={}",
-      urlencoding::encode(&unique.join(","))
-    ),
-  );
+  let ids = query(&[("ids", &unique.join(","))]);
+  let url = auth_url(cx, &format!("/api/users/names?{ids}"));
   let result = async {
     state(cx)
       .http

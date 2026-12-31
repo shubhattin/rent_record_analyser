@@ -7,7 +7,6 @@
 //! The list is a shard: after a change it re-renders through its own `refresh` signal.
 //! The search results are a nested shard that re-renders as the query or page changes.
 
-use chrono::Datelike;
 use topcoat::{
   Result,
   context::{Cx, context},
@@ -16,28 +15,26 @@ use topcoat::{
   view::{View, attributes, component, element_id, view},
 };
 
-use crate::components::alert_dialog::alert_dialog;
 use crate::components::app_header::app_header;
 use crate::components::badge::{BadgeVariant, badge};
 use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
-use crate::components::dialog::dialog;
-use crate::components::dialog::{
-  dialog_content, dialog_description, dialog_footer, dialog_header, dialog_title,
-};
+use crate::components::dialog::{dialog_description, dialog_footer, dialog_title};
 use crate::components::dropdown_menu::{
   dropdown_menu, dropdown_menu_content, dropdown_menu_item, dropdown_menu_label,
   dropdown_menu_separator, dropdown_menu_trigger,
 };
 use crate::components::empty::empty;
 use crate::components::floating::FloatingAlign;
+use crate::components::form_dialog::{Tone, dialog_frame, form_dialog, submit};
 use crate::components::input::input;
+use crate::components::segments::segments;
 use crate::components::table::{
   table, table_body, table_cell, table_head, table_header, table_row,
 };
 use crate::components::toast::{Toast, toaster};
 use crate::features::auth::{UserSearch, Viewer, require_admin, search_users, user_profiles};
 use crate::features::permissions::{self, GRANTABLE, ROLES, role_label};
-use crate::features::records::MONTH_NAMES;
+use crate::features::records::date_label;
 use crate::state::AppState;
 
 /// The `/users` page body: header, title, the managed-users list.
@@ -121,11 +118,6 @@ async fn remove_user_access(
   let state = context::<AppState>(cx);
   Ok(permissions::remove(&state.db, &user_id).await)
 }
-
-const ROLE_BUTTON: &str = "inline-flex cursor-pointer items-center rounded-md px-3 py-1 text-xs \
-  font-medium text-muted-foreground transition-colors outline-none hover:text-foreground \
-  focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-pressed:bg-background \
-  aria-pressed:text-foreground aria-pressed:shadow-xs";
 
 /// The user picked in the add dialog.
 #[record]
@@ -344,6 +336,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
   let adding = signal(cx, || false);
   let pick = signal(cx, Picked::default);
   let pick_role = signal(cx, || "adder".to_owned());
+  let grantable = GRANTABLE.map(|role| (role, role_label(role)));
 
   Ok(view! {
     <div class="flex flex-col gap-4">
@@ -418,13 +411,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                     |p| p.name.clone(),
                                 );
                                 let username = profile.and_then(|p| p.username.clone());
-                                let since = row.created_at.date_naive();
-                                let since = format!(
-                                    "{} {} {}",
-                                    since.day(),
-                                    &MONTH_NAMES[since.month0() as usize][..3],
-                                    since.year(),
-                                );
+                                let since = date_label(row.created_at.date_naive());
                                 let current = row.role.clone();
                                 let remove_id = row.user_id.clone();
                                 let remove_name = name.clone();
@@ -580,388 +567,149 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
         </div>
     </div>
 
-    alert_dialog(
-        open: $(open.get()),
-        attrs: attributes! {
-            id="user-access-dialog"
-            aria-labelledby="user-access-title"
-            aria-describedby="user-access-description"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !saving.get() {
-                    open.set(false);
-                }
-            })
+    // ---------------- Change access ----------------
+    // Borrowed: the nested `view!`s would move them.
+    let (c_name, c_label, r_name, pick) = (&c_name, &c_label, &r_name, &pick);
+    form_dialog(
+        id: "user-access-dialog",
+        open: &open,
+        saving: &saving,
+        alert: true,
+        badge: Some(iconify_icon!("lucide:user-cog")),
+        title: view! { "Change access?" },
+        description: view! {
+            "Set "
+            <span class="font-medium text-foreground">$(c_name.get())</span>
+            " to "
+            <span class="font-medium text-foreground">$(c_label.get())</span>
+            ". It applies on their next page load."
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-md" },
-            dialog_header(
-                <div class="flex items-start gap-3">
-                    <span
-                        class="inline-flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"
-                    >
-                        icon(
-                            data: iconify_icon!("lucide:user-cog"),
-                            attrs: attributes! { class="size-4" }
-                        )
-                    </span>
-                    <div class="flex flex-col gap-1.5">
-                        dialog_title(
-                            attrs: attributes! { id="user-access-title" },
-                            "Change access?"
-                        )
-                        dialog_description(
-                            attrs: attributes! { id="user-access-description" },
-                            "Set "
-                            <span class="font-medium text-foreground">
-                                $(c_name.get())
-                            </span>
-                            " to "
-                            <span class="font-medium text-foreground">
-                                $(c_label.get())
-                            </span>
-                            ". It applies on their next page load."
-                        )
-                    </div>
-                </div>
-            )
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(saving.get())
-                        @click=$(|_e: Event| open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(saving.get())
-                        @click=$(async |_e: Event| {
-                            saving.set(true);
-                            let result = set_user_access(c_id.get(), c_role.get()).await;
-                            saving.set(false);
-                            open.set(false);
-                            if result.is_ok() {
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "Access updated".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                refresh.increment();
-                            } else {
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "error".to_owned(),
-                                        title: "Could not change access".to_owned(),
-                                        description: result.unwrap_err(),
-                                    },
-                                );
-                            }
-                        })
-                    },
-                    <span class="contents" :hidden=$(!saving.get())>
-                        icon(
-                            data: iconify_icon!("lucide:loader-circle"),
-                            attrs: attributes! { class="size-4 animate-spin" }
-                        )
-                    </span>
-                    "Confirm"
-                )
-            )
-        )
+        submit_text: "Confirm",
+        submit: attributes! {
+            @click=(submit!(
+                  (open, saving, toast, refresh)
+                  set_user_access(c_id.get(), c_role.get());
+                  ok "Access updated";
+                  failed "Could not change access"
+              ))
+        }
     )
 
     // ---------------- Remove ----------------
-    alert_dialog(
-        open: $(r_open.get()),
-        attrs: attributes! {
-            id="user-remove-dialog"
-            aria-labelledby="user-remove-title"
-            aria-describedby="user-remove-description"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !removing.get() {
-                    r_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "user-remove-dialog",
+        open: &r_open,
+        saving: &removing,
+        alert: true,
+        tone: Tone::Danger,
+        badge: Some(iconify_icon!("lucide:user-minus")),
+        title: view! { "Remove from the list?" },
+        description: view! {
+            <span class="font-medium text-foreground">$(r_name.get())</span>
+            " loses access and leaves this list. Records they added stay. You can add them again later."
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-md" },
-            dialog_header(
-                <div class="flex items-start gap-3">
-                    <span
-                        class="inline-flex size-9 shrink-0 items-center justify-center rounded-xl bg-destructive/10 text-destructive"
-                    >
-                        icon(
-                            data: iconify_icon!("lucide:user-minus"),
-                            attrs: attributes! { class="size-4" }
-                        )
-                    </span>
-                    <div class="flex flex-col gap-1.5">
-                        dialog_title(
-                            attrs: attributes! { id="user-remove-title" },
-                            "Remove from the list?"
-                        )
-                        dialog_description(
-                            attrs: attributes! { id="user-remove-description" },
-                            <span class="font-medium text-foreground">
-                                $(r_name.get())
-                            </span>
-                            " loses access and leaves this list. Records they added stay. You can add them again later."
-                        )
-                    </div>
-                </div>
-            )
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(removing.get())
-                        @click=$(|_e: Event| r_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    variant: ButtonVariant::Destructive,
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(removing.get())
-                        @click=$(async |_e: Event| {
-                            removing.set(true);
-                            let result = remove_user_access(r_id.get()).await;
-                            removing.set(false);
-                            r_open.set(false);
-                            if result.is_ok() {
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "User removed".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                refresh.increment();
-                            } else {
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "error".to_owned(),
-                                        title: "Could not remove".to_owned(),
-                                        description: result.unwrap_err(),
-                                    },
-                                );
-                            }
-                        })
-                    },
-                    <span class="contents" :hidden=$(!removing.get())>
-                        icon(
-                            data: iconify_icon!("lucide:loader-circle"),
-                            attrs: attributes! { class="size-4 animate-spin" }
-                        )
-                    </span>
-                    "Remove"
-                )
-            )
-        )
+        submit_text: "Remove",
+        submit: attributes! {
+            @click=(submit!(
+                  (r_open, removing, toast, refresh)
+                  remove_user_access(r_id.get());
+                  ok "User removed";
+                  failed "Could not remove"
+              ))
+        }
     )
 
     // ---------------- Add: search ----------------
-    dialog(
-        open: $(add_open.get()),
-        attrs: attributes! {
-            id="user-add-dialog"
-            aria-labelledby="user-add-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !pick_open.get() {
-                    add_open.set(false);
-                }
-            })
-            @click=$(|e: Event| if e.target.id == "user-add-dialog" {
-                add_open.set(false);
-            })
+    dialog_frame(
+        id: "user-add-dialog",
+        open: &add_open,
+        // Escape closes the confirmation above it first.
+        locked: &pick_open,
+        wide: true,
+        header: view! {
+            dialog_title(
+                attrs: attributes! { id="user-add-dialog-title" },
+                "Add a user"
+            )
+            dialog_description(
+                "Search everyone who has signed in to the auth server. Admins and people already listed aren't shown."
+            )
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-lg" },
-            dialog_header(
-                dialog_title(attrs: attributes! { id="user-add-title" }, "Add a user")
-                dialog_description(
-                    "Search everyone who has signed in to the auth server. Admins and people already listed aren't shown."
-                )
+        <div class="relative">
+            icon(
+                data: iconify_icon!("lucide:search"),
+                attrs: attributes! {
+                    class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
+                }
             )
-            <div class="relative">
-                icon(
-                    data: iconify_icon!("lucide:search"),
-                    attrs: attributes! {
-                        class="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground"
-                    }
-                )
-                input(
-                    attrs: attributes! {
-                        type="search"
-                        class="pl-9"
-                        placeholder="Name, email or username"
-                        aria-label="Search users"
-                        autocomplete="off"
-                        autocapitalize="none"
-                        :value=$(query.get())
-                        @input=$(|e: Event| {
-                            query.set(e.target.value);
-                            page.set(1);
-                        })
-                    }
-                )
-            </div>
-            user_search(
-                active: add_open.clone(),
-                query: query.clone(),
-                page: page.clone(),
-                pick: pick.clone(),
-                pick_role: pick_role.clone(),
-                pick_open: pick_open.clone()
+            input(
+                attrs: attributes! {
+                    type="search"
+                    class="pl-9"
+                    placeholder="Name, email or username"
+                    aria-label="Search users"
+                    autocomplete="off"
+                    autocapitalize="none"
+                    :value=$(query.get())
+                    @input=$(|e: Event| {
+                        query.set(e.target.value);
+                        page.set(1);
+                    })
+                }
             )
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! { type="button" @click=$(|_e: Event| add_open.set(false)) },
-                    "Close"
-                )
+        </div>
+        user_search(
+            active: add_open.clone(),
+            query: query.clone(),
+            page: page.clone(),
+            pick: pick.clone(),
+            pick_role: pick_role.clone(),
+            pick_open: pick_open.clone()
+        )
+        dialog_footer(
+            button(
+                variant: ButtonVariant::Outline,
+                attrs: attributes! { type="button" @click=$(|_e: Event| add_open.set(false)) },
+                "Close"
             )
         )
     )
 
     // ---------------- Add: confirm ----------------
-    alert_dialog(
-        open: $(pick_open.get()),
-        attrs: attributes! {
-            id="user-add-confirm-dialog"
-            aria-labelledby="user-add-confirm-title"
-            aria-describedby="user-add-confirm-description"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !adding.get() {
-                    pick_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "user-add-confirm-dialog",
+        open: &pick_open,
+        saving: &adding,
+        alert: true,
+        badge: Some(iconify_icon!("lucide:user-plus")),
+        title: view! { "Give access?" },
+        description: view! {
+            <span class="font-medium text-foreground">$(pick.get().name)</span>
+            <span class="block truncate">$(pick.get().email)</span>
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-md" },
-            dialog_header(
-                <div class="flex items-start gap-3">
-                    <span
-                        class="inline-flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary"
-                    >
-                        icon(
-                            data: iconify_icon!("lucide:user-plus"),
-                            attrs: attributes! { class="size-4" }
-                        )
-                    </span>
-                    <div class="flex min-w-0 flex-col gap-1.5">
-                        dialog_title(
-                            attrs: attributes! { id="user-add-confirm-title" },
-                            "Give access?"
-                        )
-                        dialog_description(
-                            attrs: attributes! { id="user-add-confirm-description" },
-                            <span class="font-medium text-foreground">
-                                $(pick.get().name)
-                            </span>
-                            <span class="block truncate">$(pick.get().email)</span>
-                        )
-                    </div>
-                </div>
-            )
-            <div class="flex flex-col gap-2">
-                <p class="text-sm font-medium">"Access"</p>
-                <div
-                    class="inline-flex w-fit items-center gap-1 rounded-lg border bg-muted/60 p-1"
-                    role="group"
-                    aria-label="Access level"
-                >
-                    for role in GRANTABLE {
-                        let role_s = role.to_owned();
-                        <button
-                            type="button"
-                            class=(ROLE_BUTTON)
-                            :aria-pressed=$(if pick_role.get() == role {
-                                "true"
-                            } else {
-                                "false"
-                            })
-                            @click=$(|_e: Event| pick_role.set(role_s.clone()))
-                        >
-                            (role_label(role))
-                        </button>
-                    }
-                </div>
-                <p class="text-xs text-muted-foreground">
-                    <span :hidden=$(pick_role.get() != "adder")>
-                        "Can view and add rent; additions wait for an admin's approval."
-                    </span>
-                    <span :hidden=$(pick_role.get() != "viewer")>
-                        "Can only view records."
-                    </span>
-                </p>
-            </div>
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(adding.get())
-                        @click=$(|_e: Event| pick_open.set(false))
-                    },
-                    "Back"
-                )
-                button(
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(adding.get())
-                        @click=$(async |_e: Event| {
-                            adding.set(true);
-                            let result = add_user_access(pick.get().id, pick_role.get()).await;
-                            adding.set(false);
-                            pick_open.set(false);
-                            if result.is_ok() {
-                                add_open.set(false);
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "User added".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                refresh.increment();
-                            } else {
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "error".to_owned(),
-                                        title: "Could not add".to_owned(),
-                                        description: result.unwrap_err(),
-                                    },
-                                );
-                            }
-                        })
-                    },
-                    <span class="contents" :hidden=$(!adding.get())>
-                        icon(
-                            data: iconify_icon!("lucide:loader-circle"),
-                            attrs: attributes! { class="size-4 animate-spin" }
-                        )
-                    </span>
-                    "Add"
-                )
-            )
-        )
+        cancel_text: "Back",
+        submit_text: "Add",
+        submit: attributes! {
+            @click=(submit!(
+                  (pick_open, adding, toast, refresh)
+                  add_user_access(pick.get().id, pick_role.get());
+                  ok "User added";
+                  failed "Could not add";
+                  then { add_open.set(false); }
+              ))
+        },
+        <div class="flex flex-col gap-2">
+            <p class="text-sm font-medium">"Access"</p>
+            segments(label: "Access level", options: &grantable, value: &pick_role)
+            <p class="text-xs text-muted-foreground">
+                <span :hidden=$(pick_role.get() != "adder")>
+                    "Can view and add rent; additions wait for an admin's approval."
+                </span>
+                <span :hidden=$(pick_role.get() != "viewer")>
+                    "Can only view records."
+                </span>
+            </p>
+        </div>
     )
 })
 }

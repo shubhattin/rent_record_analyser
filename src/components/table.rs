@@ -85,26 +85,6 @@ pub async fn table_body(
 })
 }
 
-/// The closing section of a [`table`], for totals and other summaries.
-#[component]
-pub async fn table_footer(
-  cx: &Cx,
-  #[default] mut attrs: Attributes,
-  #[default] child: Child<'_>,
-) -> Result<impl View> {
-  Ok(view! {
-    <tfoot
-        class=(class!(
-            "border-t border-border bg-foreground/5 font-medium [&>tr]:last:border-b-0",
-            attrs.remove("class"),
-        ))
-        (attrs)
-    >
-        (child)
-    </tfoot>
-})
-}
-
 /// A table row with a separator and hover styling.
 #[component]
 pub async fn table_row(
@@ -163,22 +143,5 @@ pub async fn table_cell(
     >
         (child)
     </td>
-})
-}
-
-/// A caption describing the table.
-#[component]
-pub async fn table_caption(
-  cx: &Cx,
-  #[default] mut attrs: Attributes,
-  #[default] child: Child<'_>,
-) -> Result<impl View> {
-  Ok(view! {
-    <caption
-        class=(class!("mt-4 text-sm text-muted-foreground", attrs.remove("class")))
-        (attrs)
-    >
-        (child)
-    </caption>
 })
 }

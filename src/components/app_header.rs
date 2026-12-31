@@ -26,8 +26,8 @@ const MENU_ITEM: &str = "flex w-full items-center gap-2 rounded-md px-2 py-1.5 t
   active:bg-foreground/10 disabled:pointer-events-none disabled:opacity-50 \
   [&_svg]:size-4 [&_svg]:shrink-0";
 
-/// Initials for the avatar (`Shubham Anand` → `SA`).
-fn initials(name: &str) -> String {
+/// Initials for an avatar (`Shubham Anand` → `SA`).
+pub fn initials(name: &str) -> String {
   let letters: String = name
     .split_whitespace()
     .filter_map(|w| w.chars().next())
