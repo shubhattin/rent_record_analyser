@@ -22,29 +22,26 @@ use crate::components::pwa_install::pwa_install;
 use crate::components::tabs::{tabs, tabs_content, tabs_list, tabs_trigger};
 use crate::components::toast::{Toast, toaster};
 use crate::features::auth::{Access, Viewer};
+use crate::t;
 use crate::views::add_record::add_record;
 use crate::views::charts::trends_panel;
 use crate::views::holds::holds_panel;
 use crate::views::overview::{overview_panel, summary_strip, summary_tiles};
 use crate::views::records_table::records_panel;
 
-/// The tabs: query value, label, icon.
-pub const TABS: [(&str, &str, IconData); 3] = [
-  ("monthly", "Monthly", iconify_icon!("lucide:calendar-days")),
-  (
-    "records",
-    "Records",
-    iconify_icon!("lucide:table-properties"),
-  ),
-  ("trends", "Trends", iconify_icon!("lucide:chart-column-big")),
+/// The tabs: query value (also the `home_tab` variant), icon.
+pub const TABS: [(&str, IconData); 3] = [
+  ("monthly", iconify_icon!("lucide:calendar-days")),
+  ("records", iconify_icon!("lucide:table-properties")),
+  ("trends", iconify_icon!("lucide:chart-column-big")),
 ];
 
-/// Links beside the tabs: address, label, icon.
+/// Links beside the tabs: address, `home_link` variant, icon.
 const QUICK_LINKS: [(&str, &str, IconData); 2] = [
-  ("/rooms?view=plan", "Rooms", iconify_icon!("lucide:map")),
+  ("/rooms?view=plan", "plan", iconify_icon!("lucide:map")),
   (
     "/rooms?view=renters",
-    "Renters",
+    "renters",
     iconify_icon!("lucide:users"),
   ),
 ];
@@ -84,7 +81,7 @@ pub async fn home_view(
                     <div class="overflow-x-auto">
                         tabs_list(
                             attrs: attributes! { class="bg-card/70 shadow-xs backdrop-blur" },
-                            for (value, text, glyph) in TABS {
+                            for (value, glyph) in TABS {
                                 let target = value.to_owned();
                                 let href = format!("?tab={value}");
                                 tabs_trigger(
@@ -102,16 +99,16 @@ pub async fn home_view(
                                         })
                                     },
                                     icon(data: glyph, attrs: attributes! { class="size-4" })
-                                    (text)
+                                    (t!(home_tab, tab: value))
                                 )
                             }
                         )
                     </div>
                     <nav
                         class="flex items-center gap-2 max-sm:w-full"
-                        aria-label="Rooms and renters"
+                        aria-label=(t!(home_links))
                     >
-                        for (href, text, glyph) in QUICK_LINKS {
+                        for (href, link, glyph) in QUICK_LINKS {
                             <a
                                 href=(href)
                                 class=(topcoat::view::class!(
@@ -120,7 +117,7 @@ pub async fn home_view(
                                 ))
                             >
                                 icon(data: glyph, attrs: attributes! { class="size-4" })
-                                (text)
+                                (t!(home_link, link))
                             </a>
                         }
                     </nav>

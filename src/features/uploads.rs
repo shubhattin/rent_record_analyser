@@ -26,7 +26,9 @@ use topcoat::{
 
 use crate::features::audit::Actor;
 use crate::features::auth::{require_access, require_adder};
+use crate::features::lang::Msg;
 use crate::features::rooms::{self, UploadTarget};
+use crate::msg;
 use crate::state::AppState;
 use crate::utils::storage::KEY_PREFIX;
 
@@ -39,10 +41,16 @@ pub struct UploadResult {
   message: String,
 }
 
-fn answer(result: std::result::Result<String, String>) -> Json<UploadResult> {
+fn answer(cx: &Cx, result: std::result::Result<Msg, Msg>) -> Json<UploadResult> {
   Json(match result {
-    Ok(message) => UploadResult { ok: true, message },
-    Err(message) => UploadResult { ok: false, message },
+    Ok(message) => UploadResult {
+      ok: true,
+      message: message.text(cx),
+    },
+    Err(message) => UploadResult {
+      ok: false,
+      message: message.text(cx),
+    },
   })
 }
 
@@ -95,36 +103,37 @@ pub async fn upload(cx: &Cx, bytes: Bytes) -> Result<Json<UploadResult>> {
     Err(_) => (0, None),
   };
   if renter_id <= 0 {
-    return Ok(answer(Err("Missing renter".to_owned())));
+    return Ok(answer(cx, Err(msg!(upload_err_renter))));
   }
   let Some(storage) = state.config.storage.as_ref() else {
-    return Ok(answer(Err(
-      "File storage isn't set up on this server.".to_owned(),
-    )));
+    return Ok(answer(cx, Err(msg!(upload_err_no_storage))));
   };
   if bytes.is_empty() {
-    return Ok(answer(Err("The file is empty.".to_owned())));
+    return Ok(answer(cx, Err(msg!(upload_err_empty))));
   }
   if bytes.len() > MAX_UPLOAD_BYTES {
-    return Ok(answer(Err("The file is larger than 4 MB.".to_owned())));
+    return Ok(answer(cx, Err(msg!(upload_err_too_large))));
   }
   let Some((mime, ext)) = kind_of(
     content_type(cx).unwrap_or(""),
     &bytes,
     document_id.is_some(),
   ) else {
-    return Ok(answer(Err(if document_id.is_some() {
-      "Only photos (WebP, JPEG, PNG) and PDFs can be uploaded.".to_owned()
-    } else {
-      "Only photos (WebP, JPEG, PNG) can be uploaded.".to_owned()
-    })));
+    return Ok(answer(
+      cx,
+      Err(if document_id.is_some() {
+        msg!(upload_err_type_document)
+      } else {
+        msg!(upload_err_type_photo)
+      }),
+    ));
   };
   let target = UploadTarget {
     renter_id,
     document_id,
   };
   if let Err(e) = rooms::check_target(&state.db, &target).await {
-    return Ok(answer(Err(e)));
+    return Ok(answer(cx, Err(e)));
   }
   let folder = if document_id.is_some() {
     "documents"
@@ -138,23 +147,24 @@ pub async fn upload(cx: &Cx, bytes: Bytes) -> Result<Json<UploadResult>> {
   let size = bytes.len();
   if let Err(e) = storage.put(&state.http, &key, mime, bytes.to_vec()).await {
     eprintln!("{e}");
-    return Ok(answer(Err(
-      "Couldn't store the file, try again.".to_owned(),
-    )));
+    return Ok(answer(cx, Err(msg!(upload_err_store))));
   }
   let actor = Actor::from_viewer(viewer);
   let result = rooms::add_file(&state.db, actor, &target, &key, mime, size).await;
-  Ok(answer(match result {
-    Ok((summary, replaced)) => {
-      storage.delete_all(&state.http, &replaced).await;
-      Ok(summary)
-    }
-    Err(e) => {
-      // The row wasn't written: don't leave the object behind.
-      storage.delete_all(&state.http, &[key]).await;
-      Err(e)
-    }
-  }))
+  Ok(answer(
+    cx,
+    match result {
+      Ok((summary, replaced)) => {
+        storage.delete_all(&state.http, &replaced).await;
+        Ok(summary)
+      }
+      Err(e) => {
+        // The row wasn't written: don't leave the object behind.
+        storage.delete_all(&state.http, &[key]).await;
+        Err(e)
+      }
+    },
+  ))
 }
 
 path_param!(file_id: i32 else not_found);

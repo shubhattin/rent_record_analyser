@@ -21,7 +21,9 @@ use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
 use crate::entities::rent_data::{self, RentType};
 use crate::entities::renter_adjustments::{self, AdjustmentKind};
 use crate::entities::{renters, tenancies, tenancy_rent_changes, verification_requests};
+use crate::features::lang::Msg;
 use crate::features::records::parse_month;
+use crate::msg;
 use crate::utils::db::db_error;
 
 /// Most months [`months_between`] returns (200 years), whatever the input.
@@ -152,15 +154,6 @@ impl MonthStatus {
       Self::Partial => "partial",
       Self::Unpaid => "unpaid",
       Self::Waived => "waived",
-    }
-  }
-
-  pub fn label(self) -> &'static str {
-    match self {
-      Self::Paid => "Paid",
-      Self::Partial => "Partial",
-      Self::Unpaid => "Unpaid",
-      Self::Waived => "Waived",
     }
   }
 }
@@ -339,9 +332,9 @@ async fn load_ledgers(
   db: &DatabaseConnection,
   renters: &[renters::Model],
   as_of_month: &str,
-) -> Result<Vec<RenterLedger>, String> {
+) -> Result<Vec<RenterLedger>, Msg> {
   if parse_month(as_of_month).is_none() {
-    return Err("Choose a valid month".to_owned());
+    return Err(msg!(billing_err_month));
   }
   if renters.is_empty() {
     return Ok(Vec::new());
@@ -407,7 +400,7 @@ pub async fn renter_ledger(
   db: &DatabaseConnection,
   renter_id: i32,
   as_of_month: &str,
-) -> Result<Option<RenterLedger>, String> {
+) -> Result<Option<RenterLedger>, Msg> {
   let renter = renters::Entity::find_by_id(renter_id)
     .one(db)
     .await
@@ -423,7 +416,7 @@ pub async fn renter_ledger(
 pub async fn all_renter_ledgers(
   db: &DatabaseConnection,
   as_of_month: &str,
-) -> Result<HashMap<i32, RenterLedger>, String> {
+) -> Result<HashMap<i32, RenterLedger>, Msg> {
   let renters = renters::Entity::find()
     .all(db)
     .await
@@ -660,7 +653,6 @@ mod tests {
   #[test]
   fn status_text() {
     assert_eq!(MonthStatus::Partial.slug(), "partial");
-    assert_eq!(MonthStatus::Waived.label(), "Waived");
   }
 
   #[test]

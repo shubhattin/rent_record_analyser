@@ -26,8 +26,12 @@ use crate::entities::{
 };
 use crate::features::audit::{self, Actor, AuditEntry};
 use crate::features::billing::{self, RenterLedger, effective_stay_rent};
+use crate::features::lang::{self, Msg};
 use crate::features::records::{date_label, default_month, inr, month_label, parse_month, today};
 use crate::utils::db::{by_id, db_error, now};
+use crate::{msg, t, tr, tr_in};
+use topcoat::context::Cx;
+use topcoat::l10n::Translation;
 
 /// Longest name, label, phone or note accepted.
 const NAME_MAX: usize = 100;
@@ -39,12 +43,40 @@ const REASON_MAX: usize = 500;
 pub const MONEY_MAX: i32 = 10_000_000;
 pub const OCCUPANTS_MAX: i16 = 50;
 
-const NO_RENTER: &str = "This renter no longer exists";
-const NO_DOCUMENT: &str = "This document no longer exists";
-const NO_PHONE: &str = "This phone number no longer exists";
-const BILLING_ORDER: &str = "Billing end month cannot be before billing start month";
+fn no_renter() -> Msg {
+  msg!(rooms_err_no_renter)
+}
 
-/// `5 Mar 2026 – now`, `before records – 2 Jan 2026`.
+fn no_document() -> Msg {
+  msg!(rooms_err_no_document)
+}
+
+fn no_phone() -> Msg {
+  msg!(rooms_err_no_phone)
+}
+
+fn billing_order() -> Msg {
+  msg!(rooms_err_billing_order)
+}
+
+/// `(month, year)` arguments for `month_year` in a message; `raw` is `YYYY-MM`.
+fn month_args(raw: &str) -> (u32, String) {
+  let (year, month) = parse_month(raw).unwrap_or((0, 1));
+  (month, year.to_string())
+}
+
+/// [`period_label`] in the request's language, for pages.
+pub fn period_text(cx: &Cx, start: Option<NaiveDate>, end: Option<NaiveDate>) -> String {
+  let start = start.map_or_else(
+    || tr!(cx, rooms_before_records),
+    |d| lang::date_label(cx, d),
+  );
+  let end = end.map_or_else(|| tr!(cx, rooms_now), |d| lang::date_label(cx, d));
+  format!("{start} – {end}")
+}
+
+/// `5 Mar 2026 – now`, `before records – 2 Jan 2026`, in English for the
+/// activity log.
 pub fn period_label(start: Option<NaiveDate>, end: Option<NaiveDate>) -> String {
   let start = start.map_or_else(|| "Before records".to_owned(), date_label);
   let end = end.map_or_else(|| "now".to_owned(), date_label);
@@ -76,35 +108,35 @@ pub fn current_age(renter: &renters::Model, on: NaiveDate) -> Option<i32> {
 // ---------------------------------------------------------------------------
 
 /// Trimmed text, `None` when empty; errors past `max` characters.
-fn optional_text(raw: &str, max: usize, what: &str) -> Result<Option<String>, String> {
+fn optional_text(raw: &str, max: usize, what: &'static str) -> Result<Option<String>, Msg> {
   let text = raw.trim();
   if text.chars().count() > max {
-    return Err(format!("{what} is too long (at most {max} characters)"));
+    return Err(msg!(rooms_err_too_long, what, max));
   }
   Ok((!text.is_empty()).then(|| text.to_owned()))
 }
 
 /// `YYYY-MM-DD` or empty.
-pub fn optional_date(raw: &str, what: &str) -> Result<Option<NaiveDate>, String> {
+pub fn optional_date(raw: &str, what: &'static str) -> Result<Option<NaiveDate>, Msg> {
   let raw = raw.trim();
   if raw.is_empty() {
     return Ok(None);
   }
   let date =
-    NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| format!("Enter a valid {what}"))?;
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d").map_err(|_| msg!(rooms_err_invalid, what))?;
   if !(1900..=2100).contains(&date.year()) {
-    return Err(format!("Enter a valid {what}"));
+    return Err(msg!(rooms_err_invalid, what));
   }
   Ok(Some(date))
 }
 
-fn required_date(raw: &str, what: &str) -> Result<NaiveDate, String> {
-  optional_date(raw, what)?.ok_or_else(|| format!("Enter the {what}"))
+fn required_date(raw: &str, what: &'static str) -> Result<NaiveDate, Msg> {
+  optional_date(raw, what)?.ok_or_else(|| msg!(rooms_err_required, what))
 }
 
 /// Whole rupees from `min` to [`MONEY_MAX`], `None` when empty. Takes a sign, then
 /// `₹`, and commas: `-₹1,500`.
-fn parse_money(raw: &str, what: &str, min: i32) -> Result<Option<i32>, String> {
+fn parse_money(raw: &str, what: &'static str, min: i32) -> Result<Option<i32>, Msg> {
   let raw = raw.trim();
   let (sign, rest) = match raw.strip_prefix(['+', '-']) {
     Some(rest) => (if raw.starts_with('-') { -1 } else { 1 }, rest),
@@ -119,74 +151,73 @@ fn parse_money(raw: &str, what: &str, min: i32) -> Result<Option<i32>, String> {
     .parse::<i64>()
     .ok()
     .filter(|_| digits.starts_with(|c: char| c.is_ascii_digit()))
-    .ok_or_else(|| format!("{what} must be a whole number of rupees"))?;
+    .ok_or_else(|| msg!(rooms_err_money_whole, what))?;
   i32::try_from(value * sign)
     .ok()
     .filter(|v| (min..=MONEY_MAX).contains(v))
     .map(Some)
     .ok_or_else(|| {
-      format!(
-        "{what} must be between {} and {}",
-        inr(min.into()),
-        inr(MONEY_MAX.into())
+      msg!(
+        rooms_err_money_range,
+        what,
+        min: inr(min.into()),
+        max: inr(MONEY_MAX.into()),
       )
     })
 }
 
 /// Whole rupees or empty.
-fn optional_money(raw: &str, what: &str) -> Result<Option<i32>, String> {
+fn optional_money(raw: &str, what: &'static str) -> Result<Option<i32>, Msg> {
   parse_money(raw, what, 0)
 }
 
 /// Whole rupees; 0 is fine (a room clubbed with another, a rent-free stay).
-fn required_money(raw: &str, what: &str) -> Result<i32, String> {
-  parse_money(raw, what, 0)?.ok_or_else(|| format!("Enter the {what}"))
+fn required_money(raw: &str, what: &'static str) -> Result<i32, Msg> {
+  parse_money(raw, what, 0)?.ok_or_else(|| msg!(rooms_err_required, what))
 }
 
 /// Whole rupees with an optional sign; empty is 0.
-fn optional_signed_money(raw: &str, what: &str) -> Result<i32, String> {
+fn optional_signed_money(raw: &str, what: &'static str) -> Result<i32, Msg> {
   Ok(parse_money(raw, what, -MONEY_MAX)?.unwrap_or(0))
 }
 
 /// Whole rupees with an optional sign, not 0.
-fn required_signed_nonzero_money(raw: &str, what: &str) -> Result<i32, String> {
+fn required_signed_nonzero_money(raw: &str, what: &'static str) -> Result<i32, Msg> {
   match parse_money(raw, what, -MONEY_MAX)? {
-    None => Err(format!("Enter the {what}")),
-    Some(0) => Err(format!("{what} cannot be ₹0")),
+    None => Err(msg!(rooms_err_required, what)),
+    Some(0) => Err(msg!(rooms_err_money_zero, what)),
     Some(value) => Ok(value),
   }
 }
 
 /// A month as `YYYY-MM`, or empty.
-fn optional_month(raw: &str, what: &str) -> Result<Option<String>, String> {
+fn optional_month(raw: &str, what: &'static str) -> Result<Option<String>, Msg> {
   if raw.trim().is_empty() {
     return Ok(None);
   }
-  let (year, month) = parse_month(raw).ok_or_else(|| format!("Enter a valid {what}"))?;
+  let (year, month) = parse_month(raw).ok_or_else(|| msg!(rooms_err_invalid, what))?;
   Ok(Some(billing::format_month(year, month)))
 }
 
 /// A month as `YYYY-MM`.
-fn required_month(raw: &str, what: &str) -> Result<String, String> {
-  optional_month(raw, what)?.ok_or_else(|| format!("Enter the {what}"))
+fn required_month(raw: &str, what: &'static str) -> Result<String, Msg> {
+  optional_month(raw, what)?.ok_or_else(|| msg!(rooms_err_required, what))
 }
 
-fn optional_occupants(raw: &str) -> Result<Option<i16>, String> {
+fn optional_occupants(raw: &str) -> Result<Option<i16>, Msg> {
   let raw = raw.trim();
   if raw.is_empty() {
     return Ok(None);
   }
-  let value: i16 = raw
-    .parse()
-    .map_err(|_| "Occupants must be a whole number".to_owned())?;
+  let value: i16 = raw.parse().map_err(|_| msg!(rooms_err_occupants_whole))?;
   if !(1..=OCCUPANTS_MAX).contains(&value) {
-    return Err(format!("Occupants must be between 1 and {OCCUPANTS_MAX}"));
+    return Err(msg!(rooms_err_occupants_range, max: OCCUPANTS_MAX));
   }
   Ok(Some(value))
 }
 
 /// Digits with optional `+`, spaces, dashes or brackets; 6 to 15 digits.
-pub fn optional_phone(raw: &str) -> Result<Option<String>, String> {
+pub fn optional_phone(raw: &str) -> Result<Option<String>, Msg> {
   let raw = raw.trim();
   if raw.is_empty() {
     return Ok(None);
@@ -196,13 +227,13 @@ pub fn optional_phone(raw: &str) -> Result<Option<String>, String> {
     .all(|c| c.is_ascii_digit() || matches!(c, '+' | ' ' | '-' | '(' | ')'));
   let digits = raw.chars().filter(char::is_ascii_digit).count();
   if !allowed || !(6..=15).contains(&digits) {
-    return Err("Enter a valid phone number".to_owned());
+    return Err(msg!(rooms_err_phone));
   }
   Ok(Some(raw.split_whitespace().collect::<Vec<_>>().join(" ")))
 }
 
-fn required_name(raw: &str) -> Result<String, String> {
-  optional_text(raw, NAME_MAX, "Name")?.ok_or_else(|| "Enter the renter's name".to_owned())
+fn required_name(raw: &str) -> Result<String, Msg> {
+  optional_text(raw, NAME_MAX, "name")?.ok_or_else(|| msg!(rooms_err_name))
 }
 
 /// A room code: 2 or 3 digits.
@@ -224,7 +255,7 @@ struct Write<'a> {
 }
 
 impl<'a> Write<'a> {
-  async fn begin(db: &DatabaseConnection, actor: Actor<'a>) -> Result<Self, String> {
+  async fn begin(db: &DatabaseConnection, actor: Actor<'a>) -> Result<Self, Msg> {
     let txn = db.begin().await.map_err(db_error("begin"))?;
     Ok(Self { txn, actor })
   }
@@ -236,7 +267,7 @@ impl<'a> Write<'a> {
     summary: &str,
     room_code: Option<&str>,
     renter_id: Option<i32>,
-  ) -> Result<(), String> {
+  ) -> Result<(), Msg> {
     room_activity::ActiveModel {
       user_id: Set(self.actor.user_id.to_owned()),
       action: Set(action.to_owned()),
@@ -259,7 +290,7 @@ impl<'a> Write<'a> {
     entity_id: impl ToString,
     summary: &str,
     details: Value,
-  ) -> Result<(), String> {
+  ) -> Result<(), Msg> {
     let entry = AuditEntry {
       actor: self.actor,
       action,
@@ -271,18 +302,29 @@ impl<'a> Write<'a> {
     audit::record(&self.txn, entry).await
   }
 
-  /// Log the change and commit. Returns the summary, for the toast.
+  /// Log the change and commit. Returns the toast: [`done`] for `action`.
   async fn finish(
     self,
-    action: &str,
+    action: &'static str,
     summary: String,
     room_code: Option<&str>,
     renter_id: Option<i32>,
-  ) -> Result<String, String> {
+  ) -> Result<Msg, Msg> {
     self.log(action, &summary, room_code, renter_id).await?;
     self.txn.commit().await.map_err(db_error("commit"))?;
-    Ok(summary)
+    Ok(done(action, summary, room_code))
   }
+}
+
+/// The toast after a write: in English the activity `summary` itself, in Hindi
+/// a sentence of its own for `action` (`rooms_done`), with the room code.
+fn done(action: &'static str, summary: String, room: Option<&str>) -> Msg {
+  msg!(
+    rooms_done,
+    action,
+    summary,
+    room: room.unwrap_or_default().to_owned(),
+  )
 }
 
 /// `stay.transfer` → `stay`.
@@ -448,7 +490,7 @@ pub async fn activity(
   db: &DatabaseConnection,
   scope: ActivityScope<'_>,
   limit: u64,
-) -> Result<Vec<room_activity::Model>, String> {
+) -> Result<Vec<room_activity::Model>, Msg> {
   let mut query = room_activity::Entity::find();
   query = match scope {
     ActivityScope::All => query,
@@ -495,12 +537,8 @@ impl RoomState {
     }
   }
 
-  pub fn label(self) -> &'static str {
-    match self {
-      Self::Occupied => "Occupied",
-      Self::Vacant => "Vacant",
-      Self::NotRentable => "Not for rent",
-    }
+  pub fn label(self) -> Translation<'static> {
+    t!(room_state, state: self.slug())
   }
 }
 
@@ -532,7 +570,7 @@ impl RoomInfo {
 async fn renter_names(
   db: &impl ConnectionTrait,
   ids: impl IntoIterator<Item = i32>,
-) -> Result<HashMap<i32, String>, String> {
+) -> Result<HashMap<i32, String>, Msg> {
   let mut ids: Vec<i32> = ids.into_iter().collect();
   ids.sort_unstable();
   ids.dedup();
@@ -555,7 +593,7 @@ async fn renter_names(
 async fn rent_changes_of(
   db: &impl ConnectionTrait,
   stays: &[tenancies::Model],
-) -> Result<Vec<tenancy_rent_changes::Model>, String> {
+) -> Result<Vec<tenancy_rent_changes::Model>, Msg> {
   if stays.is_empty() {
     return Ok(Vec::new());
   }
@@ -572,7 +610,7 @@ async fn rent_changes_of(
 async fn with_details(
   db: &impl ConnectionTrait,
   stays: Vec<tenancies::Model>,
-) -> Result<Vec<Stay>, String> {
+) -> Result<Vec<Stay>, Msg> {
   let names = renter_names(db, stays.iter().map(|s| s.renter_id)).await?;
   let mut changes: HashMap<i32, Vec<tenancy_rent_changes::Model>> = HashMap::new();
   for change in rent_changes_of(db, &stays).await? {
@@ -611,7 +649,7 @@ fn sort_stays(stays: &mut [tenancies::Model]) {
 }
 
 /// Every room (by code) with its current stays.
-pub async fn rooms_overview(db: &DatabaseConnection) -> Result<Vec<RoomInfo>, String> {
+pub async fn rooms_overview(db: &DatabaseConnection) -> Result<Vec<RoomInfo>, Msg> {
   let rooms = rooms::Entity::find()
     .order_by_asc(rooms::Column::Code)
     .all(db)
@@ -646,7 +684,7 @@ pub async fn rooms_overview(db: &DatabaseConnection) -> Result<Vec<RoomInfo>, St
 pub async fn room_detail(
   db: &DatabaseConnection,
   code: &str,
-) -> Result<Option<(RoomInfo, Vec<Stay>)>, String> {
+) -> Result<Option<(RoomInfo, Vec<Stay>)>, Msg> {
   let Some(room) = rooms::Entity::find_by_id(code.to_owned())
     .one(db)
     .await
@@ -684,7 +722,7 @@ pub struct RenterRow {
 }
 
 /// Every renter, current ones first, then by name.
-pub async fn renters_list(db: &DatabaseConnection) -> Result<Vec<RenterRow>, String> {
+pub async fn renters_list(db: &DatabaseConnection) -> Result<Vec<RenterRow>, Msg> {
   let people = renters::Entity::find()
     .all(db)
     .await
@@ -777,7 +815,7 @@ pub struct RenterDetail {
   /// The account up to the month payments are due for now ([`default_month`]).
   pub ledger: RenterLedger,
   /// What keeps them from being deleted (`2 stays`, `1 payment`).
-  pub delete_blockers: Vec<String>,
+  pub delete_blockers: Vec<Msg>,
 }
 
 impl RenterDetail {
@@ -800,29 +838,29 @@ struct LinkedRecords {
 
 impl LinkedRecords {
   /// `2 stays`, `1 payment`, `₹5,000 opening balance`: only what there is.
-  fn blockers(&self) -> Vec<String> {
-    let mut parts: Vec<String> = [
+  fn blockers(&self) -> Vec<Msg> {
+    let mut parts: Vec<Msg> = [
       (self.stays, "stay"),
       (self.payments, "payment"),
       (self.adjustments, "adjustment"),
       (self.documents, "document"),
-      (self.files, "uploaded file"),
+      (self.files, "file"),
     ]
     .into_iter()
     .filter(|(count, _)| *count > 0)
-    .map(|(count, what)| format!("{count} {what}{}", if count == 1 { "" } else { "s" }))
+    .map(|(count, what)| msg!(rooms_blocker, count, what))
     .collect();
     if self.opening_balance != 0 {
-      parts.push(format!(
-        "{} opening balance",
-        inr(self.opening_balance.into())
+      parts.push(msg!(
+        rooms_blocker_opening,
+        amount: inr(self.opening_balance.into()),
       ));
     }
     parts
   }
 }
 
-async fn payment_count(db: &impl ConnectionTrait, renter_id: i32) -> Result<u64, String> {
+async fn payment_count(db: &impl ConnectionTrait, renter_id: i32) -> Result<u64, Msg> {
   rent_data::Entity::find()
     .filter(rent_data::Column::RenterId.eq(renter_id))
     .count(db)
@@ -830,10 +868,7 @@ async fn payment_count(db: &impl ConnectionTrait, renter_id: i32) -> Result<u64,
     .map_err(db_error("count payments"))
 }
 
-pub async fn renter_detail(
-  db: &DatabaseConnection,
-  id: i32,
-) -> Result<Option<RenterDetail>, String> {
+pub async fn renter_detail(db: &DatabaseConnection, id: i32) -> Result<Option<RenterDetail>, Msg> {
   let Some(renter) = renters::Entity::find_by_id(id)
     .one(db)
     .await
@@ -907,7 +942,7 @@ pub async fn renter_detail(
 async fn adjustments_of(
   db: &impl ConnectionTrait,
   renter_id: i32,
-) -> Result<Vec<renter_adjustments::Model>, String> {
+) -> Result<Vec<renter_adjustments::Model>, Msg> {
   renter_adjustments::Entity::find()
     .filter(renter_adjustments::Column::RenterId.eq(renter_id))
     .order_by_desc(renter_adjustments::Column::Month)
@@ -917,7 +952,7 @@ async fn adjustments_of(
     .map_err(db_error("load adjustments"))
 }
 
-pub async fn file(db: &DatabaseConnection, id: i32) -> Result<Option<renter_files::Model>, String> {
+pub async fn file(db: &DatabaseConnection, id: i32) -> Result<Option<renter_files::Model>, Msg> {
   renter_files::Entity::find_by_id(id)
     .one(db)
     .await
@@ -941,12 +976,12 @@ pub async fn update_room(
   actor: Actor<'_>,
   code: &str,
   input: &RoomInput,
-) -> Result<String, String> {
-  let usage = optional_text(&input.usage, LABEL_MAX, "Use")?;
-  let notes = optional_text(&input.notes, NOTES_MAX, "Notes")?;
-  let default_rent = optional_money(&input.default_rent, "Default rent")?;
+) -> Result<Msg, Msg> {
+  let usage = optional_text(&input.usage, LABEL_MAX, "usage")?;
+  let notes = optional_text(&input.notes, NOTES_MAX, "notes")?;
+  let default_rent = optional_money(&input.default_rent, "default_rent")?;
   let w = Write::begin(db, actor).await?;
-  let room = by_id::<rooms::Entity>(&w.txn, code.to_owned(), "This room no longer exists").await?;
+  let room = by_id::<rooms::Entity>(&w.txn, code.to_owned(), msg!(rooms_err_no_room)).await?;
   let mut changes = Vec::new();
   if room.rentable != input.rentable {
     changes.push(if input.rentable {
@@ -971,7 +1006,7 @@ pub async fn update_room(
     });
   }
   if changes.is_empty() {
-    return Ok("Nothing changed.".to_owned());
+    return Ok(msg!(rooms_nothing_changed));
   }
   let before = room_json(&room);
   let mut active: rooms::ActiveModel = room.into();
@@ -992,10 +1027,15 @@ pub async fn update_room(
 }
 
 /// The room to move into: it must exist and be for rent.
-async fn rentable_room(db: &impl ConnectionTrait, code: &str, hint: &str) -> Result<(), String> {
-  let missing = format!("Room {code} doesn't exist");
-  if !by_id::<rooms::Entity>(db, code, &missing).await?.rentable {
-    return Err(format!("Room {code} is marked not for rent{hint}"));
+/// With `hint`, the error adds that the room's settings can change it.
+async fn rentable_room(db: &impl ConnectionTrait, code: &str, hint: bool) -> Result<(), Msg> {
+  let missing = msg!(rooms_err_room_missing, code: code.to_owned());
+  if !by_id::<rooms::Entity>(db, code, missing).await?.rentable {
+    return Err(msg!(
+      rooms_err_not_rentable,
+      code: code.to_owned(),
+      hint: if hint { "settings" } else { "none" },
+    ));
   }
   Ok(())
 }
@@ -1020,12 +1060,12 @@ struct Terms {
 }
 
 impl TermsInput {
-  fn validate(&self) -> Result<Terms, String> {
+  fn validate(&self) -> Result<Terms, Msg> {
     Ok(Terms {
-      monthly_rent: required_money(&self.monthly_rent, "Monthly rent")?,
-      deposit: optional_money(&self.deposit, "Deposit")?,
+      monthly_rent: required_money(&self.monthly_rent, "monthly_rent")?,
+      deposit: optional_money(&self.deposit, "deposit")?,
       occupants: optional_occupants(&self.occupants)?,
-      notes: optional_text(&self.notes, NOTES_MAX, "Notes")?,
+      notes: optional_text(&self.notes, NOTES_MAX, "notes")?,
     })
   }
 }
@@ -1053,22 +1093,21 @@ pub async fn assign(
   db: &DatabaseConnection,
   actor: Actor<'_>,
   input: &AssignInput,
-) -> Result<String, String> {
-  let code = valid_code(&input.room_code).ok_or_else(|| "Pick a room".to_owned())?;
-  let start = optional_date(&input.start, "start date")?;
-  let billing_start_month = required_month(&input.billing_start_month, "billing start month")?;
+) -> Result<Msg, Msg> {
+  let code = valid_code(&input.room_code).ok_or_else(|| msg!(rooms_err_pick_room))?;
+  let start = optional_date(&input.start, "start_date")?;
+  let billing_start_month = required_month(&input.billing_start_month, "billing_start")?;
   let terms = input.terms.validate()?;
   let w = Write::begin(db, actor).await?;
-  let hint = ". Change that in the room's settings first.";
-  rentable_room(&w.txn, &code, hint).await?;
+  rentable_room(&w.txn, &code, true).await?;
   let (renter_id, name, created) = if input.renter_id > 0 {
-    let renter = by_id::<renters::Entity>(&w.txn, input.renter_id, NO_RENTER).await?;
+    let renter = by_id::<renters::Entity>(&w.txn, input.renter_id, no_renter()).await?;
     (renter.id, renter.name, false)
   } else {
     let name = required_name(&input.new_name)?;
     let (phone, phone_label) = labelled_phone(&input.new_phone, &input.new_phone_label)?;
-    let address = optional_text(&input.new_address, ADDRESS_MAX, "Address")?;
-    let opening_balance = optional_signed_money(&input.new_opening_balance, "Opening balance")?;
+    let address = optional_text(&input.new_address, ADDRESS_MAX, "address")?;
+    let opening_balance = optional_signed_money(&input.new_opening_balance, "opening_balance")?;
     let renter = renters::ActiveModel {
       name: Set(name.clone()),
       phone: Set(phone.clone()),
@@ -1092,7 +1131,7 @@ pub async fn assign(
     (renter.id, name, true)
   };
   if lives_in(&w.txn, &code, renter_id, 0).await? {
-    return Err(format!("{name} already lives in room {code}"));
+    return Err(msg!(rooms_err_already_lives, name: name.clone(), code: code.clone()));
   }
   let stay = tenancies::ActiveModel {
     room_code: Set(code.clone()),
@@ -1118,18 +1157,18 @@ pub async fn assign(
   let summary = format!("{name} moved into room {code} (from {since})");
   let details = json!({ "renter_name": name, "new_renter": created, "stay": stay_json(&stay) });
   w.audit("stay.assign", stay.id, &summary, details).await?;
-  let summary = w
-    .finish("assign", summary, Some(&code), Some(renter_id))
-    .await?;
-  Ok(if created {
-    format!("{summary}. New renter added.")
+  let (action, english) = if created {
+    ("assign_new", format!("{summary}. New renter added."))
   } else {
-    summary
-  })
+    ("assign", summary.clone())
+  };
+  w.finish("assign", summary, Some(&code), Some(renter_id))
+    .await?;
+  Ok(done(action, english, Some(&code)))
 }
 
-async fn find_stay(db: &impl ConnectionTrait, id: i32) -> Result<tenancies::Model, String> {
-  by_id::<tenancies::Entity>(db, id, "This stay no longer exists").await
+async fn find_stay(db: &impl ConnectionTrait, id: i32) -> Result<tenancies::Model, Msg> {
+  by_id::<tenancies::Entity>(db, id, msg!(rooms_err_no_stay)).await
 }
 
 /// Whether the renter has an ongoing stay in the room, other than stay `except`.
@@ -1138,7 +1177,7 @@ async fn lives_in(
   code: &str,
   renter_id: i32,
   except: i32,
-) -> Result<bool, String> {
+) -> Result<bool, Msg> {
   let open = tenancies::Entity::find()
     .filter(tenancies::Column::RoomCode.eq(code))
     .filter(tenancies::Column::RenterId.eq(renter_id))
@@ -1150,7 +1189,7 @@ async fn lives_in(
   Ok(open.is_some())
 }
 
-async fn renter_name(db: &impl ConnectionTrait, id: i32) -> Result<String, String> {
+async fn renter_name(db: &impl ConnectionTrait, id: i32) -> Result<String, Msg> {
   Ok(
     renters::Entity::find_by_id(id)
       .one(db)
@@ -1176,21 +1215,21 @@ pub async fn update_stay(
   actor: Actor<'_>,
   id: i32,
   input: &StayInput,
-) -> Result<String, String> {
-  let start = optional_date(&input.start, "start date")?;
-  let end = optional_date(&input.end, "end date")?;
+) -> Result<Msg, Msg> {
+  let start = optional_date(&input.start, "start_date")?;
+  let end = optional_date(&input.end, "end_date")?;
   if let (Some(s), Some(e)) = (start, end)
     && e < s
   {
-    return Err("The end date is before the start date".to_owned());
+    return Err(msg!(rooms_err_end_before_start));
   }
-  let billing_start = required_month(&input.billing_start_month, "billing start month")?;
+  let billing_start = required_month(&input.billing_start_month, "billing_start")?;
   // A stay that ended is never billed forever; reopening one (both ends empty)
   // clears its last billed month.
-  let billing_end = optional_month(&input.billing_end_month, "billing end month")?
+  let billing_end = optional_month(&input.billing_end_month, "billing_end")?
     .or_else(|| end.map(|end| billing::default_billing_end_month(end, &billing_start)));
   if billing_end.as_ref().is_some_and(|end| *end < billing_start) {
-    return Err(BILLING_ORDER.to_owned());
+    return Err(billing_order());
   }
   let terms = input.terms.validate()?;
   let w = Write::begin(db, actor).await?;
@@ -1199,7 +1238,7 @@ pub async fn update_stay(
     && stay.end_date.is_some()
     && lives_in(&w.txn, &stay.room_code, stay.renter_id, id).await?
   {
-    return Err("They already have an ongoing stay in this room".to_owned());
+    return Err(msg!(rooms_err_ongoing));
   }
   let name = renter_name(&w.txn, stay.renter_id).await?;
   let (code, renter_id) = (stay.room_code.clone(), stay.renter_id);
@@ -1238,21 +1277,21 @@ pub async fn end_stay(
   id: i32,
   end: &str,
   billing_end: &str,
-) -> Result<String, String> {
-  let end = required_date(end, "move-out date")?;
-  let billing_end = optional_month(billing_end, "last billed month")?;
+) -> Result<Msg, Msg> {
+  let end = required_date(end, "move_out")?;
+  let billing_end = optional_month(billing_end, "last_billed")?;
   let w = Write::begin(db, actor).await?;
   let stay = find_stay(&w.txn, id).await?;
   if stay.end_date.is_some() {
-    return Err("This stay has already ended".to_owned());
+    return Err(msg!(rooms_err_ended));
   }
   if stay.start_date.is_some_and(|s| end < s) {
-    return Err("The move-out date is before they moved in".to_owned());
+    return Err(msg!(rooms_err_move_out_before));
   }
   let billing_end = billing_end
     .unwrap_or_else(|| billing::default_billing_end_month(end, &stay.billing_start_month));
   if billing_end.as_str() < stay.billing_start_month.trim() {
-    return Err(BILLING_ORDER.to_owned());
+    return Err(billing_order());
   }
   let name = renter_name(&w.txn, stay.renter_id).await?;
   let (code, renter_id) = (stay.room_code.clone(), stay.renter_id);
@@ -1284,13 +1323,13 @@ fn transfer_months(
   old_start: &str,
   old_end: &str,
   new_start: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, String), Msg> {
   let old_start = old_start.trim();
-  let move_month = required_month(&billing::month_of(date), "moving date")?;
-  let old_end = optional_month(old_end, "last month billed for the old room")?;
-  let new_start = optional_month(new_start, "first month billed for the new room")?;
+  let move_month = required_month(&billing::month_of(date), "moving_date")?;
+  let old_end = optional_month(old_end, "old_room_end")?;
+  let new_start = optional_month(new_start, "new_room_start")?;
   if old_end.as_deref().is_some_and(|end| end < old_start) {
-    return Err(BILLING_ORDER.to_owned());
+    return Err(billing_order());
   }
   let old_end = match (old_end, &new_start) {
     (Some(end), _) => end,
@@ -1299,10 +1338,8 @@ fn transfer_months(
     (None, Some(start)) => billing::prev_month(start)
       .filter(|end| end.as_str() >= old_start)
       .ok_or_else(|| {
-        format!(
-          "The old room is already billed for {}. Bill the new room from a later month, or enter until when the old room is billed.",
-          month_label(old_start)
-        )
+        let (month, year) = month_args(old_start);
+        msg!(rooms_err_old_billed, month, year)
       })?,
     (None, None) => billing::prev_month(&move_month)
       .unwrap_or_else(|| move_month.clone())
@@ -1330,20 +1367,20 @@ pub async fn transfer(
   old_billing_end: &str,
   new_billing_start: &str,
   new_rent: &str,
-) -> Result<String, String> {
-  let to_code = valid_code(to_code).ok_or_else(|| "Pick the room they move to".to_owned())?;
-  let date = required_date(date, "moving date")?;
-  let new_rent = optional_money(new_rent, "Monthly rent")?;
+) -> Result<Msg, Msg> {
+  let to_code = valid_code(to_code).ok_or_else(|| msg!(rooms_err_pick_target))?;
+  let date = required_date(date, "moving_date")?;
+  let new_rent = optional_money(new_rent, "monthly_rent")?;
   let w = Write::begin(db, actor).await?;
   let stay = find_stay(&w.txn, id).await?;
   if stay.end_date.is_some() {
-    return Err("This stay has already ended".to_owned());
+    return Err(msg!(rooms_err_ended));
   }
   if stay.room_code == to_code {
-    return Err("Pick a different room".to_owned());
+    return Err(msg!(rooms_err_same_room));
   }
   if stay.start_date.is_some_and(|s| date < s) {
-    return Err("The moving date is before they moved in".to_owned());
+    return Err(msg!(rooms_err_moving_before));
   }
   let (old_end, new_start) = transfer_months(
     date,
@@ -1351,10 +1388,10 @@ pub async fn transfer(
     old_billing_end,
     new_billing_start,
   )?;
-  rentable_room(&w.txn, &to_code, "").await?;
+  rentable_room(&w.txn, &to_code, false).await?;
   let name = renter_name(&w.txn, stay.renter_id).await?;
   if lives_in(&w.txn, &to_code, stay.renter_id, 0).await? {
-    return Err(format!("{name} already lives in room {to_code}"));
+    return Err(msg!(rooms_err_already_lives, name: name.clone(), code: to_code.clone()));
   }
   let next_rent = match new_rent {
     Some(rent) => rent,
@@ -1405,11 +1442,7 @@ pub async fn transfer(
 }
 
 /// Delete a stay entered by mistake.
-pub async fn delete_stay(
-  db: &DatabaseConnection,
-  actor: Actor<'_>,
-  id: i32,
-) -> Result<String, String> {
+pub async fn delete_stay(db: &DatabaseConnection, actor: Actor<'_>, id: i32) -> Result<Msg, Msg> {
   let w = Write::begin(db, actor).await?;
   let stay = find_stay(&w.txn, id).await?;
   let name = renter_name(&w.txn, stay.renter_id).await?;
@@ -1451,14 +1484,14 @@ pub async fn set_rent_change(
   effective_month: &str,
   monthly_rent: &str,
   reason: &str,
-) -> Result<String, String> {
-  let month = required_month(effective_month, "effective month")?;
-  let rent = required_money(monthly_rent, "New monthly rent")?;
-  let reason = optional_text(reason, REASON_MAX, "Reason")?;
+) -> Result<Msg, Msg> {
+  let month = required_month(effective_month, "effective_month")?;
+  let rent = required_money(monthly_rent, "new_rent")?;
+  let reason = optional_text(reason, REASON_MAX, "reason")?;
   let w = Write::begin(db, actor).await?;
   let stay = find_stay(&w.txn, tenancy_id).await?;
   if month.as_str() < stay.billing_start_month.trim() {
-    return Err("Effective month cannot be before the stay's billing start month".to_owned());
+    return Err(msg!(rooms_err_effective_before));
   }
   let name = renter_name(&w.txn, stay.renter_id).await?;
   let existing = rent_changes_of(&w.txn, std::slice::from_ref(&stay))
@@ -1519,9 +1552,9 @@ pub async fn delete_rent_change(
   db: &DatabaseConnection,
   actor: Actor<'_>,
   id: i32,
-) -> Result<String, String> {
+) -> Result<Msg, Msg> {
   let w = Write::begin(db, actor).await?;
-  let missing = "This rent change no longer exists";
+  let missing = msg!(rooms_err_no_rent_change);
   let change = by_id::<tenancy_rent_changes::Entity>(&w.txn, id, missing).await?;
   let stay = find_stay(&w.txn, change.tenancy_id).await?;
   let name = renter_name(&w.txn, stay.renter_id).await?;
@@ -1579,17 +1612,16 @@ pub async fn add_adjustment(
   kind: &str,
   amount: &str,
   reason: &str,
-) -> Result<String, String> {
+) -> Result<Msg, Msg> {
   let month = required_month(month, "month")?;
-  let kind =
-    AdjustmentKind::parse(kind.trim()).ok_or_else(|| "Pick override or adjustment".to_owned())?;
+  let kind = AdjustmentKind::parse(kind.trim()).ok_or_else(|| msg!(rooms_err_adjustment_kind))?;
   let amount = match kind {
-    AdjustmentKind::Override => required_money(amount, "Override rent")?,
-    AdjustmentKind::Adjustment => required_signed_nonzero_money(amount, "Adjustment amount")?,
+    AdjustmentKind::Override => required_money(amount, "override_rent")?,
+    AdjustmentKind::Adjustment => required_signed_nonzero_money(amount, "adjustment_amount")?,
   };
-  let reason = optional_text(reason, REASON_MAX, "Reason")?;
+  let reason = optional_text(reason, REASON_MAX, "reason")?;
   let w = Write::begin(db, actor).await?;
-  let name = by_id::<renters::Entity>(&w.txn, renter_id, NO_RENTER)
+  let name = by_id::<renters::Entity>(&w.txn, renter_id, no_renter())
     .await?
     .name;
   if kind == AdjustmentKind::Override
@@ -1598,10 +1630,8 @@ pub async fn add_adjustment(
       .iter()
       .any(|a| a.kind == kind && a.month.trim() == month)
   {
-    return Err(format!(
-      "There is already a rent override for {}. Delete it first to replace it.",
-      month_label(&month)
-    ));
+    let (month, year) = month_args(&month);
+    return Err(msg!(rooms_err_override_exists, month, year));
   }
   let adjustment = renter_adjustments::ActiveModel {
     renter_id: Set(renter_id),
@@ -1633,9 +1663,9 @@ pub async fn delete_adjustment(
   db: &DatabaseConnection,
   actor: Actor<'_>,
   id: i32,
-) -> Result<String, String> {
+) -> Result<Msg, Msg> {
   let w = Write::begin(db, actor).await?;
-  let missing = "This adjustment no longer exists";
+  let missing = msg!(rooms_err_no_adjustment);
   let adjustment = by_id::<renter_adjustments::Entity>(&w.txn, id, missing).await?;
   let name = renter_name(&w.txn, adjustment.renter_id).await?;
   renter_adjustments::Entity::delete_by_id(id)
@@ -1689,20 +1719,18 @@ struct ValidRenter {
 }
 
 impl RenterInput {
-  fn validate(&self) -> Result<ValidRenter, String> {
-    let dob = optional_date(&self.dob, "date of birth")?;
+  fn validate(&self) -> Result<ValidRenter, Msg> {
+    let dob = optional_date(&self.dob, "dob")?;
     if dob.is_some_and(|d| d > today()) {
-      return Err("The date of birth is in the future".to_owned());
+      return Err(msg!(rooms_err_dob_future));
     }
     let age = self.age.trim();
     let age = if age.is_empty() {
       None
     } else {
-      let value: i16 = age
-        .parse()
-        .map_err(|_| "Age must be a whole number".to_owned())?;
+      let value: i16 = age.parse().map_err(|_| msg!(rooms_err_age_whole))?;
       if !(0..=130).contains(&value) {
-        return Err("Age must be between 0 and 130".to_owned());
+        return Err(msg!(rooms_err_age_range));
       }
       Some(value)
     };
@@ -1715,9 +1743,9 @@ impl RenterInput {
       dob,
       // The date of birth gives the age; a typed age is only kept without it.
       age: if dob.is_some() { None } else { age },
-      address: optional_text(&self.address, ADDRESS_MAX, "Address")?,
-      notes: optional_text(&self.notes, NOTES_MAX, "Notes")?,
-      opening_balance: optional_signed_money(&self.opening_balance, "Opening balance")?,
+      address: optional_text(&self.address, ADDRESS_MAX, "address")?,
+      notes: optional_text(&self.notes, NOTES_MAX, "notes")?,
+      opening_balance: optional_signed_money(&self.opening_balance, "opening_balance")?,
     })
   }
 }
@@ -1727,7 +1755,7 @@ pub async fn create_renter(
   db: &DatabaseConnection,
   actor: Actor<'_>,
   input: &RenterInput,
-) -> Result<(i32, String), String> {
+) -> Result<(i32, Msg), Msg> {
   let valid = input.validate()?;
   let w = Write::begin(db, actor).await?;
   let renter = renters::ActiveModel {
@@ -1763,7 +1791,7 @@ pub async fn update_renter(
   actor: Actor<'_>,
   id: i32,
   input: &RenterInput,
-) -> Result<String, String> {
+) -> Result<Msg, Msg> {
   let valid = input.validate()?;
   let w = Write::begin(db, actor).await?;
   let renter = lock_renter(&w.txn, id).await?;
@@ -1802,7 +1830,7 @@ pub async fn update_renter(
     ));
   }
   if changes.is_empty() {
-    return Ok("Nothing changed.".to_owned());
+    return Ok(msg!(rooms_nothing_changed));
   }
   // Keep when the age was entered unless the age itself changed.
   let age_on = match valid.age {
@@ -1836,7 +1864,7 @@ pub async fn update_renter(
 async fn files_where(
   db: &impl ConnectionTrait,
   filter: impl IntoCondition,
-) -> Result<Vec<renter_files::Model>, String> {
+) -> Result<Vec<renter_files::Model>, Msg> {
   let files = renter_files::Entity::find().filter(filter).all(db).await;
   files.map_err(db_error("load files"))
 }
@@ -1847,11 +1875,7 @@ fn object_keys(files: Vec<renter_files::Model>) -> Vec<String> {
 
 /// Delete a renter nothing is linked to: no stays (past ones included),
 /// payments, adjustments, documents or files.
-pub async fn delete_renter(
-  db: &DatabaseConnection,
-  actor: Actor<'_>,
-  id: i32,
-) -> Result<String, String> {
+pub async fn delete_renter(db: &DatabaseConnection, actor: Actor<'_>, id: i32) -> Result<Msg, Msg> {
   let w = Write::begin(db, actor).await?;
   // Locked, so that nothing can be linked between the checks and the delete
   // (documents and files would be deleted along).
@@ -1882,11 +1906,16 @@ pub async fn delete_renter(
   }
   .blockers();
   if !blockers.is_empty() {
-    return Err(format!(
-      "Cannot delete {}: they have {}. Renters with stays, payments, adjustments, documents, photos or a non-zero opening balance cannot be deleted.",
-      renter.name,
-      blockers.join(", ")
-    ));
+    let name = renter.name.clone();
+    let list = Msg::join(blockers);
+    return Err(Msg::new(move |locale| {
+      tr_in!(
+        locale,
+        rooms_err_cannot_delete,
+        name: name.as_str(),
+        list: list.in_locale(locale),
+      )
+    }));
   }
   // Phone numbers are part of the profile: they don't block it and go along.
   let phones = phones_of(&w.txn, id).await?;
@@ -1917,17 +1946,17 @@ pub struct PhoneInput {
 }
 
 impl PhoneInput {
-  fn validate(&self) -> Result<(String, Option<String>), String> {
+  fn validate(&self) -> Result<(String, Option<String>), Msg> {
     let (phone, label) = labelled_phone(&self.phone, &self.label)?;
-    let phone = phone.ok_or_else(|| "Enter a phone number".to_owned())?;
+    let phone = phone.ok_or_else(|| msg!(rooms_err_phone_required))?;
     Ok((phone, label))
   }
 }
 
 /// An optional phone number with its optional label, which is dropped without one.
-fn labelled_phone(phone: &str, label: &str) -> Result<(Option<String>, Option<String>), String> {
+fn labelled_phone(phone: &str, label: &str) -> Result<(Option<String>, Option<String>), Msg> {
   let phone = optional_phone(phone)?;
-  let label = optional_text(label, LABEL_MAX, "Phone label")?;
+  let label = optional_text(label, LABEL_MAX, "phone_label")?;
   let label = label.filter(|_| phone.is_some());
   Ok((phone, label))
 }
@@ -1944,7 +1973,7 @@ pub fn phone_text(phone: &str, label: Option<&str>) -> String {
 async fn phones_where(
   db: &impl ConnectionTrait,
   filter: impl IntoCondition,
-) -> Result<Vec<renter_phones::Model>, String> {
+) -> Result<Vec<renter_phones::Model>, Msg> {
   renter_phones::Entity::find()
     .filter(filter)
     .order_by_desc(renter_phones::Column::IsPrimary)
@@ -1958,19 +1987,19 @@ async fn phones_where(
 async fn phones_of(
   db: &impl ConnectionTrait,
   renter_id: i32,
-) -> Result<Vec<renter_phones::Model>, String> {
+) -> Result<Vec<renter_phones::Model>, Msg> {
   phones_where(db, renter_phones::Column::RenterId.eq(renter_id)).await
 }
 
 /// The renter, locked until the transaction ends. Everything that changes phone
 /// numbers takes this lock first, so two changes can't both set a primary one.
-async fn lock_renter(txn: &DatabaseTransaction, id: i32) -> Result<renters::Model, String> {
+async fn lock_renter(txn: &DatabaseTransaction, id: i32) -> Result<renters::Model, Msg> {
   renters::Entity::find_by_id(id)
     .lock_exclusive()
     .one(txn)
     .await
     .map_err(db_error("load renter"))?
-    .ok_or_else(|| NO_RENTER.to_owned())
+    .ok_or_else(no_renter)
 }
 
 /// A phone number and its renter (locked). The number is read again after waiting
@@ -1978,10 +2007,10 @@ async fn lock_renter(txn: &DatabaseTransaction, id: i32) -> Result<renters::Mode
 async fn lock_phone(
   txn: &DatabaseTransaction,
   id: i32,
-) -> Result<(renters::Model, renter_phones::Model), String> {
-  let found = by_id::<renter_phones::Entity>(txn, id, NO_PHONE).await?;
+) -> Result<(renters::Model, renter_phones::Model), Msg> {
+  let found = by_id::<renter_phones::Entity>(txn, id, no_phone()).await?;
   let renter = lock_renter(txn, found.renter_id).await?;
-  let phone = by_id::<renter_phones::Entity>(txn, id, NO_PHONE).await?;
+  let phone = by_id::<renter_phones::Entity>(txn, id, no_phone()).await?;
   Ok((renter, phone))
 }
 
@@ -1999,7 +2028,7 @@ fn primary_choice(phones: &[renter_phones::Model]) -> Option<&renter_phones::Mod
 async fn sync_primary_phone(
   txn: &DatabaseTransaction,
   renter_id: i32,
-) -> Result<(renters::Model, Vec<renter_phones::Model>), String> {
+) -> Result<(renters::Model, Vec<renter_phones::Model>), Msg> {
   let renter = lock_renter(txn, renter_id).await?;
   let mut phones = phones_of(txn, renter_id).await?;
   if let Some(next) = primary_choice(&phones).filter(|p| !p.is_primary) {
@@ -2018,7 +2047,7 @@ async fn sync_primary_phone(
 
 /// Leave the renter without a primary number, to make room for another one:
 /// there can never be two, not even within a transaction.
-async fn demote_primary(txn: &DatabaseTransaction, renter_id: i32) -> Result<(), String> {
+async fn demote_primary(txn: &DatabaseTransaction, renter_id: i32) -> Result<(), Msg> {
   renter_phones::Entity::update_many()
     .set(renter_phones::ActiveModel {
       is_primary: Set(false),
@@ -2037,7 +2066,7 @@ async fn demote_primary(txn: &DatabaseTransaction, renter_id: i32) -> Result<(),
 async fn promote(
   txn: &DatabaseTransaction,
   phone: renter_phones::Model,
-) -> Result<renter_phones::Model, String> {
+) -> Result<renter_phones::Model, Msg> {
   let mut active: renter_phones::ActiveModel = phone.into();
   active.is_primary = Set(true);
   active.updated_at = Set(now());
@@ -2053,7 +2082,7 @@ async fn insert_phone(
   phone: String,
   label: Option<String>,
   is_primary: bool,
-) -> Result<renter_phones::Model, String> {
+) -> Result<renter_phones::Model, Msg> {
   renter_phones::ActiveModel {
     renter_id: Set(renter_id),
     phone: Set(phone),
@@ -2075,7 +2104,7 @@ async fn first_phone(
   renter_id: i32,
   phone: Option<String>,
   label: Option<String>,
-) -> Result<Vec<renter_phones::Model>, String> {
+) -> Result<Vec<renter_phones::Model>, Msg> {
   Ok(match phone {
     Some(phone) => vec![insert_phone(w, renter_id, phone, label, true).await?],
     None => Vec::new(),
@@ -2090,7 +2119,7 @@ async fn set_primary_details(
   primary: Option<renter_phones::Model>,
   phone: Option<String>,
   label: Option<String>,
-) -> Result<(), String> {
+) -> Result<(), Msg> {
   match (primary, phone) {
     (Some(primary), Some(phone)) => {
       if primary.phone != phone || primary.label != label {
@@ -2124,14 +2153,15 @@ pub async fn add_phone(
   actor: Actor<'_>,
   renter_id: i32,
   input: &PhoneInput,
-) -> Result<String, String> {
+) -> Result<Msg, Msg> {
   let (phone, label) = input.validate()?;
   let w = Write::begin(db, actor).await?;
   let name = lock_renter(&w.txn, renter_id).await?.name;
   let phones = phones_of(&w.txn, renter_id).await?;
   if phones.len() >= PHONES_PER_RENTER {
-    return Err(format!(
-      "A renter can have at most {PHONES_PER_RENTER} phone numbers"
+    return Err(msg!(
+      rooms_err_phones_max,
+      max: PHONES_PER_RENTER
     ));
   }
   let is_primary = input.is_primary || phones.is_empty();
@@ -2155,13 +2185,13 @@ pub async fn update_phone(
   actor: Actor<'_>,
   id: i32,
   input: &PhoneInput,
-) -> Result<String, String> {
+) -> Result<Msg, Msg> {
   let (phone, label) = input.validate()?;
   let w = Write::begin(db, actor).await?;
   let (renter, row) = lock_phone(&w.txn, id).await?;
   let promoted = input.is_primary && !row.is_primary;
   if row.phone == phone && row.label == label && !promoted {
-    return Ok("Nothing changed.".to_owned());
+    return Ok(msg!(rooms_nothing_changed));
   }
   if promoted {
     demote_primary(&w.txn, renter.id).await?;
@@ -2198,11 +2228,11 @@ pub async fn set_primary_phone(
   db: &DatabaseConnection,
   actor: Actor<'_>,
   id: i32,
-) -> Result<String, String> {
+) -> Result<Msg, Msg> {
   let w = Write::begin(db, actor).await?;
   let (renter, row) = lock_phone(&w.txn, id).await?;
   if row.is_primary {
-    return Ok("Already the primary number.".to_owned());
+    return Ok(msg!(rooms_already_primary));
   }
   let phones = phones_of(&w.txn, renter.id).await?;
   let previous = phones.iter().find(|p| p.is_primary).map(phone_json);
@@ -2224,11 +2254,7 @@ pub async fn set_primary_phone(
 }
 
 /// Delete a number. If it was the primary one, the earliest left takes over.
-pub async fn delete_phone(
-  db: &DatabaseConnection,
-  actor: Actor<'_>,
-  id: i32,
-) -> Result<String, String> {
+pub async fn delete_phone(db: &DatabaseConnection, actor: Actor<'_>, id: i32) -> Result<Msg, Msg> {
   let w = Write::begin(db, actor).await?;
   let (renter, row) = lock_phone(&w.txn, id).await?;
   renter_phones::Entity::delete_by_id(id)
@@ -2271,16 +2297,16 @@ pub async fn add_document(
   actor: Actor<'_>,
   renter_id: i32,
   input: &DocumentInput,
-) -> Result<String, String> {
-  let doc_type = DocumentType::parse(input.doc_type.trim())
-    .ok_or_else(|| "Pick the document type".to_owned())?;
-  let label = optional_text(&input.label, LABEL_MAX, "Name")?;
+) -> Result<Msg, Msg> {
+  let doc_type =
+    DocumentType::parse(input.doc_type.trim()).ok_or_else(|| msg!(rooms_err_document_type))?;
+  let label = optional_text(&input.label, LABEL_MAX, "name")?;
   if doc_type == DocumentType::Other && label.is_none() {
-    return Err("Name the document (e.g. Driving licence)".to_owned());
+    return Err(msg!(rooms_err_document_name));
   }
-  let number = optional_text(&input.number, LABEL_MAX, "Number")?;
+  let number = optional_text(&input.number, LABEL_MAX, "number")?;
   let w = Write::begin(db, actor).await?;
-  let name = by_id::<renters::Entity>(&w.txn, renter_id, NO_RENTER)
+  let name = by_id::<renters::Entity>(&w.txn, renter_id, no_renter())
     .await?
     .name;
   let doc = renter_documents::ActiveModel {
@@ -2304,6 +2330,18 @@ pub async fn add_document(
 }
 
 /// `Aadhaar`, or the label for "other" documents.
+/// [`document_title`] in the request's language, for pages.
+pub fn document_name(cx: &Cx, doc_type: DocumentType, label: Option<&str>) -> String {
+  let kind = tr!(cx, document_type, kind: doc_type.slug());
+  match (doc_type, label) {
+    (DocumentType::Other, Some(label)) => label.to_owned(),
+    (_, Some(label)) => format!("{kind} ({label})"),
+    (_, None) => kind,
+  }
+}
+
+/// `Aadhaar (front)`, or the name of an `Other` document, in English for the
+/// activity log.
 pub fn document_title(doc_type: DocumentType, label: Option<&str>) -> String {
   match (doc_type, label) {
     (DocumentType::Other, Some(label)) => label.to_owned(),
@@ -2317,9 +2355,9 @@ pub async fn delete_document(
   db: &DatabaseConnection,
   actor: Actor<'_>,
   id: i32,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<(Msg, Vec<String>), Msg> {
   let w = Write::begin(db, actor).await?;
-  let doc = by_id::<renter_documents::Entity>(&w.txn, id, NO_DOCUMENT).await?;
+  let doc = by_id::<renter_documents::Entity>(&w.txn, id, no_document()).await?;
   let files = files_where(&w.txn, renter_files::Column::DocumentId.eq(id)).await?;
   renter_documents::Entity::delete_by_id(id)
     .exec(&w.txn)
@@ -2350,13 +2388,13 @@ pub struct UploadTarget {
 }
 
 /// Check that the renter (and document, if any) exist and belong together.
-pub async fn check_target(db: &DatabaseConnection, target: &UploadTarget) -> Result<(), String> {
+pub async fn check_target(db: &DatabaseConnection, target: &UploadTarget) -> Result<(), Msg> {
   let renter = renters::Entity::find_by_id(target.renter_id)
     .one(db)
     .await
     .map_err(db_error("load renter"))?;
   if renter.is_none() {
-    return Err(NO_RENTER.to_owned());
+    return Err(no_renter());
   }
   if let Some(doc_id) = target.document_id {
     let doc = renter_documents::Entity::find_by_id(doc_id)
@@ -2364,7 +2402,7 @@ pub async fn check_target(db: &DatabaseConnection, target: &UploadTarget) -> Res
       .await
       .map_err(db_error("load document"))?;
     if doc.is_none_or(|d| d.renter_id != target.renter_id) {
-      return Err(NO_DOCUMENT.to_owned());
+      return Err(no_document());
     }
   }
   Ok(())
@@ -2382,7 +2420,7 @@ pub async fn add_file(
   key: &str,
   content_type: &str,
   size: usize,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<(Msg, Vec<String>), Msg> {
   let w = Write::begin(db, actor).await?;
   let name = renter_name(&w.txn, target.renter_id).await?;
   let mut replaced: Vec<renter_files::Model> = Vec::new();
@@ -2401,15 +2439,16 @@ pub async fn add_file(
       format!("Set {name}'s photo")
     }
     Some(doc_id) => {
-      let doc = by_id::<renter_documents::Entity>(&w.txn, doc_id, NO_DOCUMENT).await?;
+      let doc = by_id::<renter_documents::Entity>(&w.txn, doc_id, no_document()).await?;
       let count = renter_files::Entity::find()
         .filter(renter_files::Column::DocumentId.eq(doc_id))
         .count(&w.txn)
         .await
         .map_err(db_error("count files"))?;
       if count >= FILES_PER_DOCUMENT {
-        return Err(format!(
-          "A document can have at most {FILES_PER_DOCUMENT} files"
+        return Err(msg!(
+          rooms_err_files_max,
+          max: FILES_PER_DOCUMENT
         ));
       }
       format!(
@@ -2454,9 +2493,9 @@ pub async fn delete_file(
   db: &DatabaseConnection,
   actor: Actor<'_>,
   id: i32,
-) -> Result<(String, Vec<String>), String> {
+) -> Result<(Msg, Vec<String>), Msg> {
   let w = Write::begin(db, actor).await?;
-  let file = by_id::<renter_files::Entity>(&w.txn, id, "This file no longer exists").await?;
+  let file = by_id::<renter_files::Entity>(&w.txn, id, msg!(rooms_err_no_file)).await?;
   renter_files::Entity::delete_by_id(id)
     .exec(&w.txn)
     .await
@@ -2531,9 +2570,9 @@ mod tests {
     assert!(optional_phone("12ab").is_err());
     assert!(optional_phone("123").is_err());
     assert_eq!(optional_phone("").unwrap(), None);
-    assert_eq!(optional_money("₹5,000", "Rent").unwrap(), Some(5000));
-    assert!(optional_money("-5", "Rent").is_err());
-    assert_eq!(optional_money(" ", "Rent").unwrap(), None);
+    assert_eq!(optional_money("₹5,000", "rent").unwrap(), Some(5000));
+    assert!(optional_money("-5", "rent").is_err());
+    assert_eq!(optional_money(" ", "rent").unwrap(), None);
     assert_eq!(optional_occupants("3").unwrap(), Some(3));
     assert!(optional_occupants("0").is_err());
     assert_eq!(valid_code("03").as_deref(), Some("03"));
@@ -2546,7 +2585,7 @@ mod tests {
 
   #[test]
   fn money() {
-    let rent = |raw: &str| required_money(raw, "Monthly rent");
+    let rent = |raw: &str| required_money(raw, "monthly_rent").map_err(|e| e.english());
     assert_eq!(rent(" ₹5,000 "), Ok(5000));
     assert_eq!(rent("₹ 1,00,000"), Ok(100_000));
     assert_eq!(rent("0"), Ok(0));
@@ -2565,7 +2604,7 @@ mod tests {
 
   #[test]
   fn signed_money() {
-    let opening = |raw: &str| optional_signed_money(raw, "Opening balance");
+    let opening = |raw: &str| optional_signed_money(raw, "opening_balance");
     for (raw, value) in [
       ("", 0),
       ("₹", 0),
@@ -2594,7 +2633,7 @@ mod tests {
       assert!(opening(bad).is_err(), "{bad}");
     }
 
-    let adjustment = |raw: &str| required_signed_nonzero_money(raw, "Adjustment amount");
+    let adjustment = |raw: &str| required_signed_nonzero_money(raw, "adjustment_amount");
     assert_eq!(adjustment("-₹2,000"), Ok(-2000));
     assert_eq!(adjustment("300"), Ok(300));
     for bad in ["", "0", "-0", "-", "-10000001", "10000001"] {
@@ -2608,7 +2647,7 @@ mod tests {
 
   #[test]
   fn months() {
-    let month = |raw: &str| required_month(raw, "billing start month");
+    let month = |raw: &str| required_month(raw, "billing_start").map_err(|e| e.english());
     assert_eq!(month(" 2026-12 "), Ok("2026-12".to_owned()));
     assert_eq!(month("2000-01"), Ok("2000-01".to_owned()));
     assert_eq!(month("2100-12"), Ok("2100-12".to_owned()));
@@ -2675,7 +2714,7 @@ mod tests {
     );
     assert_eq!(
       months("2027-03-15", "2027-03", "2027-02", ""),
-      Err(BILLING_ORDER.to_owned())
+      Err(billing_order())
     );
     assert!(months("1950-03-15", "2026-12", "", "").is_err());
   }
@@ -2690,10 +2729,7 @@ mod tests {
       "phone.set_primary",
     ] {
       let kind = entity_type(action);
-      assert!(
-        audit::ENTITY_TYPES.iter().any(|(slug, _)| *slug == kind),
-        "{action}"
-      );
+      assert!(audit::ENTITY_TYPES.contains(&kind), "{action}");
     }
     let details = diff(
       json!({ "rent": 2000, "notes": null }),
@@ -2834,6 +2870,7 @@ mod tests {
         is_primary: false,
       }
       .validate()
+      .map_err(|e| e.english())
     };
     assert_eq!(
       input(" 98765  43210 ", " Wife "),
@@ -2855,6 +2892,26 @@ mod tests {
       input("9876543210", &format!("{longest}प")),
       Err("Phone label is too long (at most 60 characters)".to_owned())
     );
+  }
+
+  /// One message built from others, in both languages.
+  #[test]
+  fn delete_blockers_are_listed() {
+    let linked = LinkedRecords {
+      stays: 2,
+      payments: 1,
+      adjustments: 0,
+      documents: 0,
+      files: 1,
+      opening_balance: 5_000,
+    };
+    let list = Msg::join(linked.blockers());
+    assert_eq!(
+      list,
+      "2 stays, 1 payment, 1 uploaded file, ₹5,000 opening balance"
+    );
+    let hindi = list.in_locale(&lang::Lang::Hi.locale());
+    assert!(hindi.starts_with("2 निवास, 1 भुगतान"), "{hindi}");
   }
 
   #[test]

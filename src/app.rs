@@ -23,7 +23,7 @@ use topcoat::{
   context::Cx,
   cookie::CookieLayer,
   router::{
-    Router, RouterBuilderDiscoverExt, Slot, error::redirect, layout, module_router, page,
+    LayerFn, Router, RouterBuilderDiscoverExt, Slot, error::redirect, layout, module_router, page,
     query_params,
   },
   runtime::RuntimeLayer,
@@ -32,6 +32,7 @@ use topcoat::{
 };
 
 use crate::features::auth::{Gate, gate};
+use crate::features::lang::lang;
 use crate::features::theme::theme;
 use crate::state::AppState;
 use crate::utils::config::EnvConfig;
@@ -90,6 +91,9 @@ pub fn router(state: AppState, assets: AssetSource) -> Router {
     .discover()
     .with(state)
     .assets(assets.load())
+    // Same path as the cookie layer and registered before it, so it runs inside
+    // it: it reads (and may reset) the `lang` cookie.
+    .layer(LayerFn::new(Some("/"), crate::features::lang::layer))
     .layer(CookieLayer::new())
     // Register the runtime after the application layers so reruns use them too.
     .layer(RuntimeLayer::new())
@@ -154,10 +158,11 @@ fn ios_splash_links() -> Vec<(String, String)> {
 #[layout]
 async fn root(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
   let theme = theme(cx);
+  let lang = lang(cx);
   let splash_links = ios_splash_links();
   Ok(view! {
     <!DOCTYPE html>
-    <html lang="en" class=(theme.html_class()) style=(theme.color_scheme())>
+    <html lang=(lang.slug()) class=(theme.html_class()) style=(theme.color_scheme())>
         <head>
             <meta charset="utf-8">
             <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -195,12 +200,14 @@ async fn root(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
             for (href, media) in &splash_links {
                 <link rel="apple-touch-startup-image" href=(href) media=(media)>
             }
-            // Solar Dusk theme fonts (styles.css `--font-sans` / `--font-mono`).
+            // Solar Dusk theme fonts (styles.css `--font-sans` / `--font-mono`),
+            // plus Devanagari for Hindi: only the Devanagari subset is fetched,
+            // and only on pages that show it.
             <link rel="preconnect" href="https://fonts.googleapis.com">
             <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
             <link
                 rel="stylesheet"
-                href="https://fonts.googleapis.com/css2?family=Oxanium:wght@400;500;600;700&family=Fira+Code:wght@400;500&display=swap"
+                href="https://fonts.googleapis.com/css2?family=Oxanium:wght@400;500;600;700&family=Fira+Code:wght@400;500&family=Noto+Serif+Devanagari:wght@400..700&family=Noto+Sans+Devanagari:wght@400..600&display=swap"
             >
             <link rel="stylesheet" href=(tailwind::stylesheet!())>
             // PWA install prompt (Chromium `beforeinstallprompt`, iOS steps).
@@ -230,7 +237,7 @@ pub async fn home(cx: &Cx) -> Result<impl View> {
     Ok(q) => q.tab.as_deref().unwrap_or("monthly"),
     Err(_) => return Err(redirect("/?tab=monthly").into()),
   };
-  if !TABS.iter().any(|(value, _, _)| *value == tab) {
+  if !TABS.iter().any(|(value, _)| *value == tab) {
     return Err(redirect("/?tab=monthly").into());
   }
   Ok(view! { home_view(viewer: viewer, initial_tab: tab) })

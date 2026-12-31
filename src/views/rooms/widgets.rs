@@ -14,8 +14,10 @@ use crate::components::button::{ButtonSize, ButtonVariant, button, button_varian
 use crate::components::input::input;
 use crate::components::label::label;
 use crate::entities::{renter_phones, tenancies, tenancy_rent_changes};
-use crate::features::records::{MONTH_NAMES, inr, parse_month};
+use crate::features::lang::short_month_label;
+use crate::features::records::inr;
 use crate::features::rooms::{MONEY_MAX, OCCUPANTS_MAX, RoomState, phone_text};
+use crate::{t, tr};
 
 /// What the page's procedures return: a toast text, or the message to show.
 pub type Answer = std::result::Result<String, String>;
@@ -75,7 +77,10 @@ pub async fn text_field(
             attrs: attributes! { for=(id) },
             (title)
             if !required {
-                <span class="font-normal text-muted-foreground">" (optional)"</span>
+                " "
+                <span class="font-normal text-muted-foreground">
+                    (t!(common_optional))
+                </span>
             }
         )
         input(
@@ -116,7 +121,10 @@ pub async fn money_field(
             attrs: attributes! { for=(id) },
             (title)
             if !required {
-                <span class="font-normal text-muted-foreground">" (optional)"</span>
+                " "
+                <span class="font-normal text-muted-foreground">
+                    (t!(common_optional))
+                </span>
             }
         )
         <div class="relative">
@@ -163,8 +171,9 @@ pub async fn notes_field(
     <div class="flex flex-col gap-1.5">
         label(
             attrs: attributes! { for=(id) },
-            "Notes"
-            <span class="font-normal text-muted-foreground">" (optional)"</span>
+            (t!(record_field, field: "notes"))
+            " "
+            <span class="font-normal text-muted-foreground">(t!(common_optional))</span>
         )
         <textarea
             id=(id)
@@ -213,7 +222,9 @@ pub async fn terms_fields(
   deposit: &Signal<String>,
   occupants: &Signal<String>,
   notes: &Signal<String>,
-  #[default("Monthly rent")] rent_title: &str,
+  /// "Monthly rent" when not given.
+  #[default]
+  rent_title: Option<&str>,
   #[default] rent_hint: Option<&str>,
 ) -> Result<impl View> {
   let rent_id = format!("{prefix}-rent");
@@ -221,21 +232,29 @@ pub async fn terms_fields(
   let occupants_id = format!("{prefix}-occupants");
   let notes_id = format!("{prefix}-notes");
   let occupants_max = OCCUPANTS_MAX.to_string();
+  let rent_title = match rent_title {
+    Some(title) => title.to_owned(),
+    None => tr!(cx, rooms_field, what: "monthly_rent"),
+  };
+  let deposit_title = tr!(cx, rooms_field, what: "deposit");
   Ok(view! {
     <div class="grid grid-cols-2 gap-3">
         money_field(
             id: &rent_id,
-            title: rent_title,
+            title: &rent_title,
             value: rent,
             hint: rent_hint,
             required: true
         )
-        money_field(id: &deposit_id, title: "Deposit", value: deposit)
+        money_field(id: &deposit_id, title: &deposit_title, value: deposit)
         <div class="col-span-2 flex min-w-0 flex-col gap-1.5 sm:col-span-1">
             label(
                 attrs: attributes! { for=(&occupants_id) },
-                "People living there"
-                <span class="font-normal text-muted-foreground">" (optional)"</span>
+                (t!(field_occupants))
+                " "
+                <span class="font-normal text-muted-foreground">
+                    (t!(common_optional))
+                </span>
             )
             input(
                 attrs: attributes! {
@@ -262,14 +281,15 @@ pub async fn address_field(cx: &Cx, id: &str, value: &Signal<String>) -> Result<
     <div class="flex flex-col gap-1.5">
         label(
             attrs: attributes! { for=(id) },
-            "Address"
-            <span class="font-normal text-muted-foreground">" (optional)"</span>
+            (t!(rooms_field, what: "address"))
+            " "
+            <span class="font-normal text-muted-foreground">(t!(common_optional))</span>
         )
         <textarea
             id=(id)
             rows="2"
             maxlength="500"
-            placeholder="Permanent / home address"
+            placeholder=(t!(field_address_hint))
             class=(TEXTAREA)
             :value=$(value.get())
             @input=$(|e: Event| value.set(e.target.value))
@@ -302,43 +322,46 @@ pub async fn renter_fields(
   let phone_label_id = id("phone-label");
   let (age_id, address_id, notes_id) = (id("age"), id("address"), id("notes"));
   let opening_id = id("opening");
+  let name_title = tr!(cx, rooms_field, what: "name");
+  let name_hint = tr!(cx, field_name_hint);
+  let phone_title = tr!(cx, field_phone);
+  let phone_label_title = tr!(cx, rooms_field, what: "phone_label");
+  let phone_label_hint = tr!(cx, field_phone_label_hint);
+  let dob_title = tr!(cx, field_dob);
+  let age_title = tr!(cx, field_age);
+  let age_hint = tr!(cx, field_age_hint);
   Ok(view! {
     <div class="flex flex-col gap-4">
         <div class="grid gap-3 sm:grid-cols-2">
             <div class="sm:col-span-2">
                 text_field(
                     id: &name_id,
-                    title: "Name",
+                    title: &name_title,
                     value: name,
                     required: true,
-                    placeholder: examples.then_some("Full name")
+                    placeholder: examples.then_some(name_hint.as_str())
                 )
             </div>
             text_field(
                 id: &phone_id,
-                title: "Phone",
+                title: &phone_title,
                 value: phone,
                 kind: Some("tel"),
                 placeholder: examples.then_some("98765 43210")
             )
             text_field(
                 id: &phone_label_id,
-                title: "Phone label",
+                title: &phone_label_title,
                 value: phone_label,
-                placeholder: Some("e.g. Self, Wife, WhatsApp")
+                placeholder: Some(phone_label_hint.as_str())
             )
-            text_field(
-                id: &dob_id,
-                title: "Date of birth",
-                value: dob,
-                kind: Some("date")
-            )
+            text_field(id: &dob_id, title: &dob_title, value: dob, kind: Some("date"))
             text_field(
                 id: &age_id,
-                title: "Age",
+                title: &age_title,
                 value: age,
                 kind: Some("number"),
-                hint: Some("If the date of birth isn't known")
+                hint: Some(age_hint.as_str())
             )
         </div>
         address_field(id: &address_id, value: address)
@@ -361,11 +384,14 @@ pub async fn phone_fields(
 ) -> Result<impl View> {
   let phone_id = format!("{prefix}-number");
   let label_id = format!("{prefix}-label");
+  let number_title = tr!(cx, field_phone_number);
+  let label_title = tr!(cx, field_phone_note);
+  let label_hint = tr!(cx, field_phone_note_hint);
   Ok(view! {
     <div class="flex flex-col gap-4">
         text_field(
             id: &phone_id,
-            title: "Phone number",
+            title: &number_title,
             value: phone,
             kind: Some("tel"),
             placeholder: Some("98765 43210"),
@@ -373,9 +399,9 @@ pub async fn phone_fields(
         )
         text_field(
             id: &label_id,
-            title: "Label / note",
+            title: &label_title,
             value: label_text,
-            placeholder: Some("e.g. Wife, Son, WhatsApp, Work")
+            placeholder: Some(label_hint.as_str())
         )
         <label
             class="flex w-fit cursor-pointer items-center gap-2 text-sm font-medium"
@@ -387,10 +413,10 @@ pub async fn phone_fields(
                 :checked=$(primary.get())
                 @change=$(|e: Event| primary.set(e.target.checked))
             >
-            "Set as primary"
+            (t!(field_set_primary))
         </label>
         <p class="text-xs text-muted-foreground" :hidden=$(!always_primary.get())>
-            "This is their primary number."
+            (t!(field_is_primary))
         </p>
     </div>
 })
@@ -402,8 +428,8 @@ pub async fn primary_star(cx: &Cx) -> Result<impl View> {
   Ok(view! {
     <span
         role="img"
-        aria-label="Primary number"
-        title="Primary number"
+        aria-label=(t!(field_primary))
+        title=(t!(field_primary))
         class="inline-flex shrink-0 text-amber-500 [&_*]:fill-current"
     >
         icon(
@@ -429,15 +455,15 @@ pub async fn phone_label_tag(cx: &Cx, text: &str) -> Result<impl View> {
 /// What a renter owed (or had paid ahead) before billing started here.
 #[component]
 pub async fn opening_balance_field(cx: &Cx, id: &str, value: &Signal<String>) -> Result<impl View> {
+  let title = tr!(cx, field_opening);
+  let hint = tr!(cx, field_opening_hint);
   Ok(view! {
     money_field(
         id: id,
-        title: "Opening balance (बकाया)",
+        title: &title,
         value: value,
         signed: true,
-        hint: Some(
-            "Old dues owed before tracking (+), or advance credit (−). Leave empty for ₹0.",
-        )
+        hint: Some(hint.as_str())
     )
 })
 }
@@ -455,7 +481,7 @@ pub async fn rent_history(
   changes: &[tenancy_rent_changes::Model],
   #[default] delete: Option<DeleteChange<'_>>,
 ) -> Result<impl View> {
-  let started = format!("Started at {}/mo", inr(start_rent.into()));
+  let started = tr!(cx, rent_started, amount: inr(start_rent.into()));
   Ok(view! {
     if !changes.is_empty() {
         <ul class="flex flex-col gap-0.5 text-xs text-muted-foreground tabular-nums">
@@ -463,11 +489,12 @@ pub async fn rent_history(
             #[key(change.id)]
             for change in changes {
                 let id = change.id;
-                let line = format!(
-                    "From {}: {}/mo",
-                    month_short(&change.effective_month),
-                    inr(change.monthly_rent.into()),
-                );
+                let line = tr!(
+                          cx,
+                          rent_from,
+                          month: short_month_label(cx, &change.effective_month),
+                          amount: inr(change.monthly_rent.into()),
+                      );
                 let title = line.clone();
                 <li class="flex items-center gap-1">
                     <span class="min-w-0">
@@ -480,8 +507,8 @@ pub async fn rent_history(
                     if let Some((delete_id, delete_title, delete_open)) = delete {
                         <button
                             type="button"
-                            aria-label="Remove rent change"
-                            title="Remove rent change"
+                            aria-label=(t!(rent_remove_change))
+                            title=(t!(rent_remove_change))
                             class="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md outline-none hover:text-destructive focus-visible:ring-[3px] focus-visible:ring-ring/50"
                             @click=$(|_e: Event| {
                                 delete_id.set(id);
@@ -560,7 +587,7 @@ pub async fn upload_button(
             attrs: attributes! {
                 type="button"
                 class="gap-1.5"
-                title="Take a photo with camera"
+                title=(t!(upload_camera.title))
                 data-camera-upload=(url)
                 data-mode=(mode)
                 data-title=(title)
@@ -569,7 +596,7 @@ pub async fn upload_button(
                 data: iconify_icon!("lucide:camera"),
                 attrs: attributes! { class="size-4" }
             )
-            "Camera"
+            (t!(upload_camera))
         )
         // Clicked by cropper.js where the page can't open the camera itself: phones
         // then open their own camera app.
@@ -589,6 +616,33 @@ pub async fn upload_button(
 })
 }
 
+/// What `assets/cropper.js` shows itself, as a JSON object in the request's
+/// language (`data-texts` of the dialog). `%s` is filled in by the script.
+fn cropper_texts(cx: &Cx) -> String {
+  serde_json::json!({
+    "upload": tr!(cx, upload_action),
+    "camera": tr!(cx, upload_camera),
+    "heic": tr!(cx, cropper_err_heic),
+    "tiff": tr!(cx, cropper_err_tiff),
+    "decode": tr!(cx, cropper_err_decode),
+    "convert": tr!(cx, cropper_err_convert),
+    "too_large": tr!(cx, cropper_err_too_large),
+    "denied": tr!(cx, cropper_err_denied),
+    "file_too_large": tr!(cx, upload_err_too_large),
+    "failed": tr!(cx, cropper_err_failed),
+    "photo_not_pdf": tr!(cx, cropper_err_photo_not_pdf),
+    "pdf_too_large": tr!(cx, cropper_err_pdf_too_large),
+    "pick_photo": tr!(cx, cropper_err_pick_photo),
+    "pick_photo_or_pdf": tr!(cx, cropper_err_pick_photo_or_pdf),
+    "camera_denied": tr!(cx, cropper_err_camera_denied),
+    "camera_none": tr!(cx, cropper_err_camera_none),
+    "camera_failed": tr!(cx, cropper_err_camera_failed, detail: "%s"),
+    "snap_failed": tr!(cx, cropper_err_snap),
+    "camera_paused": tr!(cx, cropper_err_paused),
+  })
+  .to_string()
+}
+
 /// The crop / upload dialog, opened by `assets/cropper.js` when a file is
 /// picked or the camera is used. A native modal `<dialog>` (top layer), so it is safe anywhere.
 #[component]
@@ -600,6 +654,8 @@ pub async fn cropper_dialog(
   let tool = "inline-flex cursor-pointer items-center gap-1.5 rounded-md border bg-background px-2.5 py-1.5 \
     text-xs font-medium shadow-xs transition-colors hover:bg-muted aria-pressed:border-primary \
     aria-pressed:bg-primary/10 aria-pressed:text-primary";
+  let uploaded = tr!(cx, upload_done);
+  let texts = cropper_texts(cx);
   Ok(view! {
     // Clicked by cropper.js after an upload; its value is the server's message.
     <button
@@ -611,7 +667,7 @@ pub async fn cropper_dialog(
                 crate::components::toast::Toast {
                     seq: toast.get().seq + 1,
                     kind: "success".to_owned(),
-                    title: "Uploaded".to_owned(),
+                    title: uploaded.clone(),
                     description: e.target.value,
                 },
             );
@@ -621,8 +677,10 @@ pub async fn cropper_dialog(
     <dialog
         id="cropper"
         aria-labelledby="cropper-title"
+        data-texts=(&texts)
         class="m-auto w-[calc(100%-1.5rem)] max-w-2xl rounded-xl border border-border bg-card p-0 text-card-foreground shadow-lg backdrop:bg-black/60"
     >
+        // The script's own messages (`text()` in cropper.js).
         <div class="flex flex-col gap-4 p-4 sm:p-5">
             <div class="flex items-center gap-3">
                 <span
@@ -635,7 +693,7 @@ pub async fn cropper_dialog(
                 </span>
                 <div class="flex min-w-0 flex-col">
                     <h2 id="cropper-title" class="truncate text-base font-semibold">
-                        "Upload"
+                        (t!(upload_action))
                     </h2>
                     <p
                         id="cropper-info"
@@ -663,7 +721,7 @@ pub async fn cropper_dialog(
                             data: iconify_icon!("lucide:switch-camera"),
                             attrs: attributes! { class="size-4" }
                         )
-                        "Flip camera"
+                        (t!(cropper_flip))
                     )
                     button(
                         attrs: attributes! { id="cropper-snap" type="button" class="gap-2" },
@@ -671,11 +729,11 @@ pub async fn cropper_dialog(
                             data: iconify_icon!("lucide:camera"),
                             attrs: attributes! { class="size-4" }
                         )
-                        "Capture photo"
+                        (t!(cropper_snap))
                     )
                 </div>
                 <p class="text-center text-xs text-muted-foreground">
-                    "Position the subject and tap Capture, then crop and upload."
+                    (t!(cropper_camera_hint))
                 </p>
             </div>
             <div id="cropper-image" class="flex flex-col gap-3">
@@ -685,37 +743,37 @@ pub async fn cropper_dialog(
                         type="button"
                         hidden=""
                         class=(tool)
-                        title="Take the photo again"
+                        title=(t!(cropper_retake.title))
                     >
                         icon(
                             data: iconify_icon!("lucide:camera"),
                             attrs: attributes! { class="size-3.5" }
                         )
-                        "Retake"
+                        (t!(cropper_retake))
                     </button>
                     <button
                         type="button"
                         class=(tool)
                         data-crop-rotate="-1"
-                        title="Rotate left"
+                        title=(t!(cropper_left.title))
                     >
                         icon(
                             data: iconify_icon!("lucide:rotate-ccw"),
                             attrs: attributes! { class="size-3.5" }
                         )
-                        "Left"
+                        (t!(cropper_left))
                     </button>
                     <button
                         type="button"
                         class=(tool)
                         data-crop-rotate="1"
-                        title="Rotate right"
+                        title=(t!(cropper_right.title))
                     >
                         icon(
                             data: iconify_icon!("lucide:rotate-cw"),
                             attrs: attributes! { class="size-3.5" }
                         )
-                        "Right"
+                        (t!(cropper_right))
                     </button>
                     <span class="mx-1 h-5 w-px bg-border"></span>
                     <button
@@ -724,7 +782,7 @@ pub async fn cropper_dialog(
                         data-crop-aspect="free"
                         aria-pressed="false"
                     >
-                        "Free"
+                        (t!(cropper_aspect, aspect: "free"))
                     </button>
                     <button
                         type="button"
@@ -732,7 +790,7 @@ pub async fn cropper_dialog(
                         data-crop-aspect="1"
                         aria-pressed="false"
                     >
-                        "Square"
+                        (t!(cropper_aspect, aspect: "square"))
                     </button>
                     <button
                         type="button"
@@ -740,7 +798,7 @@ pub async fn cropper_dialog(
                         data-crop-aspect="1.586"
                         aria-pressed="false"
                     >
-                        "ID card"
+                        (t!(cropper_aspect, aspect: "card"))
                     </button>
                     <button
                         type="button"
@@ -748,10 +806,10 @@ pub async fn cropper_dialog(
                         data-crop-aspect="0.707"
                         aria-pressed="false"
                     >
-                        "Page"
+                        (t!(cropper_aspect, aspect: "page"))
                     </button>
                     <button type="button" class=(tool) data-crop-reset="">
-                        "Whole image"
+                        (t!(cropper_whole))
                     </button>
                 </div>
                 <div
@@ -793,9 +851,7 @@ pub async fn cropper_dialog(
                         </div>
                     </div>
                 </div>
-                <p class="text-xs text-muted-foreground">
-                    "Drag the box to move it, the corners to resize. Saved as a compressed WebP image."
-                </p>
+                <p class="text-xs text-muted-foreground">(t!(cropper_crop_hint))</p>
             </div>
             <div
                 id="cropper-pdf"
@@ -809,7 +865,7 @@ pub async fn cropper_dialog(
                 <div class="flex min-w-0 flex-col">
                     <span id="cropper-pdf-name" class="truncate text-sm font-medium"></span>
                     <span class="text-xs text-muted-foreground">
-                        "PDFs are uploaded as they are (4 MB at most)."
+                        (t!(cropper_pdf_hint))
                     </span>
                 </div>
             </div>
@@ -823,7 +879,7 @@ pub async fn cropper_dialog(
                 button(
                     variant: ButtonVariant::Outline,
                     attrs: attributes! { id="cropper-cancel" type="button" },
-                    "Cancel"
+                    (t!(common_cancel))
                 )
                 button(
                     variant: ButtonVariant::Outline,
@@ -832,7 +888,7 @@ pub async fn cropper_dialog(
                         data: iconify_icon!("lucide:camera"),
                         attrs: attributes! { class="size-4" }
                     )
-                    "Resume camera"
+                    (t!(cropper_resume))
                 )
                 button(
                     variant: ButtonVariant::Outline,
@@ -846,7 +902,7 @@ pub async fn cropper_dialog(
                         data: iconify_icon!("lucide:file-up"),
                         attrs: attributes! { class="size-4" }
                     )
-                    "Choose file instead"
+                    (t!(cropper_choose_file))
                 )
                 button(
                     attrs: attributes! { id="cropper-save" type="button" class="gap-2" },
@@ -860,7 +916,7 @@ pub async fn cropper_dialog(
                         data: iconify_icon!("lucide:upload"),
                         attrs: attributes! { class="size-4" }
                     )
-                    "Upload"
+                    (t!(upload_action))
                 )
             </div>
         </div>
@@ -869,8 +925,8 @@ pub async fn cropper_dialog(
 }
 
 /// `₹5,000/mo` style rent text.
-pub fn rent_text(rent: Option<i64>) -> Option<String> {
-  rent.map(|r| format!("{}/mo", inr(r)))
+pub fn rent_text(cx: &Cx, rent: Option<i64>) -> Option<String> {
+  rent.map(|r| tr!(cx, rent_per_month, amount: inr(r)))
 }
 
 /// The `tel:` link of a phone number.
@@ -907,33 +963,25 @@ pub fn phone_search_fields(phones: &[renter_phones::Model]) -> impl Iterator<Ite
     .flat_map(|p| std::iter::once(p.phone.as_str()).chain(p.label.as_deref()))
 }
 
-/// `2028-01` → `Jan 2028` (the input unchanged if it is not a month).
-pub fn month_short(raw: &str) -> String {
-  match parse_month(raw) {
-    Some((year, month)) => format!("{} {year}", &MONTH_NAMES[month as usize - 1][..3]),
-    None => raw.to_owned(),
-  }
-}
-
 /// `Billed from Dec 2026`, `Billed Dec 2026 – Mar 2027`.
-pub fn billing_label(stay: &tenancies::Model) -> String {
-  let start = month_short(&stay.billing_start_month);
+pub fn billing_label(cx: &Cx, stay: &tenancies::Model) -> String {
+  let start = short_month_label(cx, &stay.billing_start_month);
   match &stay.billing_end_month {
-    None => format!("Billed from {start}"),
-    Some(end) => format!("Billed {start} – {}", month_short(end)),
+    None => tr!(cx, billed_from, start),
+    Some(end) => tr!(cx, billed_between, start, end: short_month_label(cx, end)),
   }
 }
 
 /// Badge text and colours for a renter's balance; `None` when it is settled.
-pub fn balance_badge(balance: i64) -> Option<(String, &'static str)> {
+pub fn balance_badge(cx: &Cx, balance: i64) -> Option<(String, &'static str)> {
   match balance {
     0 => None,
     due if due > 0 => Some((
-      format!("{} due", inr(due)),
+      tr!(cx, balance_due, amount: inr(due)),
       "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300",
     )),
     credit => Some((
-      format!("{} credit", inr(-credit)),
+      tr!(cx, balance_credit, amount: inr(-credit)),
       "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
     )),
   }
@@ -954,6 +1002,7 @@ pub fn num_value<T: ToString>(value: Option<T>) -> String {
 #[cfg(test)]
 pub mod tests {
   use super::*;
+  use crate::features::lang::{Lang, plain, test_cx};
   use crate::utils::db::now;
 
   /// A renter's numbers from `(phone, label)`; the first one is primary.
@@ -989,10 +1038,12 @@ pub mod tests {
 
   #[test]
   fn month_and_balance_text() {
-    assert_eq!(month_short("2028-01 "), "Jan 2028");
-    assert_eq!(month_short("junk"), "junk");
-    assert_eq!(balance_badge(0), None);
-    assert_eq!(balance_badge(1500).unwrap().0, "₹1,500 due");
-    assert_eq!(balance_badge(-500).unwrap().0, "₹500 credit");
+    let cx = &test_cx(Lang::En);
+    let badge = |balance| balance_badge(cx, balance).map(|(text, _)| plain(text));
+    assert_eq!(plain(short_month_label(cx, "2028-01 ")), "Jan 2028");
+    assert_eq!(short_month_label(cx, "junk"), "junk");
+    assert_eq!(badge(0), None);
+    assert_eq!(badge(1500).unwrap(), "₹1,500 due");
+    assert_eq!(badge(-500).unwrap(), "₹500 credit");
   }
 }

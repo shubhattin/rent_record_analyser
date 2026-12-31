@@ -39,14 +39,15 @@ use crate::features::auth::{Viewer, require_access};
 use crate::features::records::inr;
 use crate::features::rooms::{self, RoomState};
 use crate::state::AppState;
+use crate::{t, tr};
 use widgets::cropper_dialog;
 
-/// The modes: `view` query value, label, icon.
-pub const MODES: [(&str, &str, IconData); 4] = [
-  ("plan", "Plan", iconify_icon!("lucide:map")),
-  ("rooms", "Rooms", iconify_icon!("lucide:door-closed")),
-  ("renters", "Renters", iconify_icon!("lucide:users")),
-  ("activity", "Activity", iconify_icon!("lucide:history")),
+/// The modes: `view` query value (also the `rooms_mode` variant), icon.
+pub const MODES: [(&str, IconData); 4] = [
+  ("plan", iconify_icon!("lucide:map")),
+  ("rooms", iconify_icon!("lucide:door-closed")),
+  ("renters", iconify_icon!("lucide:users")),
+  ("activity", iconify_icon!("lucide:history")),
 ];
 
 #[component]
@@ -81,9 +82,11 @@ pub async fn rooms_view(
                         data: iconify_icon!("lucide:arrow-left"),
                         attrs: attributes! { class="size-4" }
                     )
-                    "Ledger"
+                    (t!(header_ledger))
                 </a>
-                <h1 class="text-2xl font-semibold tracking-tight">"Rooms"</h1>
+                <h1 class="text-2xl font-semibold tracking-tight">
+                    (t!(header_rooms))
+                </h1>
             </div>
             rooms_summary(version: version.clone())
             tabs(
@@ -91,7 +94,7 @@ pub async fn rooms_view(
                 <div class="overflow-x-auto">
                     tabs_list(
                         attrs: attributes! { class="bg-card/70 shadow-xs backdrop-blur" },
-                        for (value, text, glyph) in MODES {
+                        for (value, glyph) in MODES {
                             let target = value.to_owned();
                             let href = format!("?view={value}");
                             tabs_trigger(
@@ -109,7 +112,7 @@ pub async fn rooms_view(
                                     })
                                 },
                                 icon(data: glyph, attrs: attributes! { class="size-4" })
-                                (text)
+                                (t!(rooms_mode, mode: value))
                             )
                         }
                     )
@@ -237,7 +240,7 @@ pub async fn rooms_summary(cx: &Cx, version: Signal<usize>) -> Result<impl View>
       .map(|r| r.room.code.as_str())
       .collect();
     if list.is_empty() {
-      "None".to_owned()
+      tr!(cx, rooms_none)
     } else {
       list.join(", ")
     }
@@ -256,35 +259,40 @@ pub async fn rooms_summary(cx: &Cx, version: Signal<usize>) -> Result<impl View>
   let off_value = count(RoomState::NotRentable).to_string();
   let renters_value = renters.len().to_string();
   let rent_value = inr(rent);
-  let rent_detail = format!("{rent_value}/mo agreed");
+  let rent_detail = tr!(cx, rooms_rent_agreed, amount: rent_value);
+  let occupied_title = tr!(cx, room_state, state: "occupied");
+  let occupied_detail = tr!(cx, rooms_of_rentable);
+  let vacant_title = tr!(cx, room_state, state: "vacant");
+  let renters_title = tr!(cx, rooms_renters_now);
+  let off_title = tr!(cx, room_state, state: "not_rentable");
   let vacant_codes = codes(RoomState::Vacant);
   let off_codes = codes(RoomState::NotRentable);
   Ok(view! {
     <div class="fade-in grid grid-cols-2 gap-2 sm:grid-cols-4">
         tile(
             glyph: iconify_icon!("lucide:user-round-check"),
-            title: "Occupied",
+            title: &occupied_title,
             value: &occupied_value,
-            detail: "of rentable rooms",
+            detail: &occupied_detail,
             tone: "bg-primary/10 text-primary"
         )
         tile(
             glyph: iconify_icon!("lucide:door-open"),
-            title: "Vacant",
+            title: &vacant_title,
             value: &vacant_value,
             detail: &vacant_codes,
             tone: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
         )
         tile(
             glyph: iconify_icon!("lucide:users"),
-            title: "Renters now",
+            title: &renters_title,
             value: &renters_value,
             detail: &rent_detail,
             tone: "bg-sky-500/10 text-sky-700 dark:text-sky-300"
         )
         tile(
             glyph: iconify_icon!("lucide:ban"),
-            title: "Not for rent",
+            title: &off_title,
             value: &off_value,
             detail: &off_codes,
             tone: "bg-muted text-muted-foreground"

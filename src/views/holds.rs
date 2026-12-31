@@ -28,17 +28,20 @@ use crate::features::auth::{
   Access, User, Viewer, require_access, require_admin, require_withholder, user_names,
 };
 use crate::features::holds::{self, HoldInput, HolderBalance};
+use crate::features::lang::{date_label, short_month_label, shown};
 use crate::features::permissions;
-use crate::features::records::{date_label, default_month, inr, today};
+use crate::features::records::{default_month, inr, parse_month, today};
 use crate::state::AppState;
-use crate::views::rooms::widgets::{Answer, money_field, month_short, select_field, text_field};
+use crate::views::rooms::widgets::{Answer, money_field, select_field, text_field};
+use crate::{t, tr};
 
 /// Entries shown at first, and added by each "Load more".
 const PAGE: usize = 8;
 /// Upper bound for the client-controlled limit.
 const LIMIT_MAX: usize = 500;
 
-const KINDS: [(&str, &str); 2] = [("held", "Withheld"), ("settled", "Handed over")];
+/// [`HoldKind`] slugs, also the `hold_kind` variants.
+const KINDS: [&str; 2] = ["held", "settled"];
 
 /// Whose entries a viewer may see.
 #[derive(Debug, PartialEq, Eq)]
@@ -89,20 +92,20 @@ fn collector_ids<'a>(
 }
 
 /// Display name, or a short id that still tells two unknown users apart.
-fn name_of(names: &HashMap<String, String>, user_id: &str) -> String {
+fn name_of(cx: &Cx, names: &HashMap<String, String>, user_id: &str) -> String {
   names.get(user_id).cloned().unwrap_or_else(|| {
     let short: String = user_id.chars().take(6).collect();
-    format!("Unknown ({short})")
+    format!("{} ({short})", tr!(cx, common_unknown))
   })
 }
 
 /// `₹3,000 held`, or for someone who handed over more than was recorded as withheld,
 /// `₹500 extra handed over`.
-fn balance_text(current_held: i64) -> String {
+fn balance_text(cx: &Cx, current_held: i64) -> String {
   if current_held < 0 {
-    format!("{} extra handed over", inr(-current_held))
+    tr!(cx, holds_extra, amount: inr(-current_held))
   } else {
-    format!("{} held", inr(current_held))
+    tr!(cx, holds_held, amount: inr(current_held))
   }
 }
 
@@ -120,7 +123,7 @@ async fn add_hold_proc(
 ) -> Result<Answer> {
   let viewer = require_withholder(cx).await?;
   if !viewer.access.is_admin() && kind.trim() != HoldKind::Held.slug() {
-    return Ok(Err("Only admins can record handovers.".to_owned()));
+    return Ok(Err(tr!(cx, holds_err_admin_handover)));
   }
   let db = &context::<AppState>(cx).db;
   let holder = effective_holder(viewer, &holder_id);
@@ -130,12 +133,12 @@ async fn add_hold_proc(
     let known = match permissions::list(db).await {
       Ok(listed) => match holds::summary(db, Some(holder), "").await {
         Ok(own) => collector_ids(&viewer.user, &listed, &own.holders).contains(&holder),
-        Err(e) => return Ok(Err(e)),
+        Err(e) => return Ok(Err(e.text(cx))),
       },
-      Err(e) => return Ok(Err(e)),
+      Err(e) => return Ok(Err(e.text(cx))),
     };
     if !known {
-      return Ok(Err("Choose a collector from the list".to_owned()));
+      return Ok(Err(tr!(cx, holds_err_collector)));
     }
     user_names(cx, &[holder]).await.remove(holder)
   };
@@ -147,22 +150,24 @@ async fn add_hold_proc(
     amount,
     notes,
   };
-  Ok(
-    holds::create(
-      db,
-      Actor::from_viewer(viewer),
-      &input,
-      holder_name.as_deref(),
-    )
-    .await,
+  let created = holds::create(
+    db,
+    Actor::from_viewer(viewer),
+    &input,
+    holder_name.as_deref(),
   )
+  .await;
+  Ok(shown(cx, created))
 }
 
 #[procedure]
 async fn delete_hold_proc(cx: &Cx, id: i32) -> Result<Answer> {
   let viewer = require_admin(cx).await?;
   let db = &context::<AppState>(cx).db;
-  Ok(holds::delete(db, Actor::from_viewer(viewer), id).await)
+  Ok(shown(
+    cx,
+    holds::delete(db, Actor::from_viewer(viewer), id).await,
+  ))
 }
 
 #[shard]
@@ -199,7 +204,7 @@ pub async fn holds_panel(
   let d_id = signal(cx, || 0i32);
   let d_title = signal(cx, String::new);
 
-  let shown = limit.get().clamp(1, LIMIT_MAX);
+  let window = limit.get().clamp(1, LIMIT_MAX);
   let db = &context::<AppState>(cx).db;
   let month_now = default_month(today());
   let date_now = today().to_string();
@@ -210,7 +215,7 @@ pub async fn holds_panel(
       error = Some(e);
       Default::default()
     });
-  let (rows, total) = holds::list(db, holder_filter, shown as u64)
+  let (rows, total) = holds::list(db, holder_filter, window as u64)
     .await
     .unwrap_or_else(|e| {
       error = Some(e);
@@ -226,7 +231,7 @@ pub async fn holds_panel(
   };
   let remaining = total.saturating_sub(rows.len() as u64);
   // At the cap a larger limit changes nothing.
-  let more = remaining > 0 && shown < LIMIT_MAX;
+  let more = remaining > 0 && window < LIMIT_MAX;
 
   // Adders see only their own entries, so they need no names.
   let collectors = if is_admin {
@@ -246,9 +251,9 @@ pub async fn holds_panel(
   let collector_options: Vec<(String, String)> = collectors
     .iter()
     .map(|id| {
-      let name = name_of(&names, id);
+      let name = name_of(cx, &names, id);
       let text = if *id == viewer.user.id {
-        format!("Me ({name})")
+        tr!(cx, holds_me, name: name.as_str())
       } else {
         name
       };
@@ -261,8 +266,8 @@ pub async fn holds_panel(
     .filter(|h| h.current_held != 0)
     .map(|h| {
       (
-        name_of(&names, &h.holder_id),
-        balance_text(h.current_held),
+        name_of(cx, &names, &h.holder_id),
+        balance_text(cx, h.current_held),
         h.current_held > 0,
       )
     })
@@ -270,15 +275,28 @@ pub async fn holds_panel(
   let all_settled = summary.current_held == 0 && total > 0;
   let my_held = summary.holders.first().map_or(0, |h| h.current_held);
   let my_held_text = if my_held < 0 {
-    balance_text(my_held)
+    balance_text(cx, my_held)
   } else {
     inr(my_held)
   };
   let subtitle = if sees_all {
-    "Rent collected from renters that a collector is still holding or has handed over."
+    tr!(cx, holds_intro_all)
   } else {
-    "Rent you held back from collections or handed over."
+    tr!(cx, holds_intro_own)
   };
+  let kinds = KINDS.map(|kind| (kind, tr!(cx, hold_kind, kind)));
+  let kind_label = tr!(cx, holds_kind);
+  let collector_label = tr!(cx, holds_collector);
+  let amount_label = tr!(cx, record_field, field: "amount");
+  let month_label = tr!(cx, record_field, field: "month");
+  let date_field = tr!(cx, common_date);
+  let notes_label = tr!(cx, record_field, field: "notes");
+  let notes_hint = tr!(cx, holds_notes_hint);
+  let record_text = tr!(cx, holds_record);
+  let recorded = tr!(cx, holds_recorded);
+  let delete_text = tr!(cx, common_delete);
+  let deleted = tr!(cx, holds_deleted);
+  let delete_failed = tr!(cx, common_delete_failed);
   let me = viewer.user.id.clone();
   let loaded = error.is_none();
 
@@ -298,7 +316,7 @@ pub async fn holds_panel(
                         )
                     </span>
                     <div class="flex min-w-0 flex-col gap-0.5">
-                        <h3 class="text-sm font-semibold">"Withheld rent"</h3>
+                        <h3 class="text-sm font-semibold">(t!(holds_title))</h3>
                         <p class="text-xs text-muted-foreground">(subtitle)</p>
                     </div>
                 </div>
@@ -325,9 +343,9 @@ pub async fn holds_panel(
                             attrs: attributes! { class="size-3.5" }
                         )
                         if is_admin {
-                            "Record withheld / handover"
+                            (t!(holds_record_admin))
                         } else {
-                            "Record withheld"
+                            (t!(holds_record_own))
                         }
                     )
                 }
@@ -346,12 +364,11 @@ pub async fn holds_panel(
                                 <span
                                     class="font-medium text-emerald-700 dark:text-emerald-400"
                                 >
-                                    "All handed over (₹0 held)"
+                                    (t!(holds_all_settled))
                                 </span>
                             } else {
                                 <span class="font-medium tabular-nums">
-                                    "Currently held: "
-                                    (inr(summary.current_held))
+                                    (t!(holds_current, amount: inr(summary.current_held)))
                                 </span>
                             }
                             for (name, text, holding) in &balances {
@@ -371,8 +388,7 @@ pub async fn holds_panel(
                     }
                 } else {
                     <p class="text-sm font-medium tabular-nums">
-                        "Currently held by you: "
-                        (&my_held_text)
+                        (t!(holds_current_own, amount: my_held_text.as_str()))
                     </p>
                 }
             }
@@ -384,18 +400,23 @@ pub async fn holds_panel(
                     for row in &rows {
                         let row_id = row.id;
                         let held = row.kind == HoldKind::Held;
-                        let kind = row.kind.label();
-                        let name = name_of(&names, &row.holder_id);
+                        let kind = row.kind.slug();
+                        let name = name_of(cx, &names, &row.holder_id);
                         let amount = inr(row.amount.into());
                         let signed = if held {
                             format!("+{amount}")
                         } else {
                             format!("−{amount}")
                         };
-                        let month = month_short(&row.month);
-                        let when = format!("{} · for {month}", date_label(row.date));
+                        let when = format!(
+                            "{} · {}",
+                            date_label(cx, row.date),
+                            tr!(cx, records_for_month, month: short_month_label(cx, &row.month)),
+                        );
+                        let (year, month) = parse_month(&row.month).unwrap_or((0, 1));
                         let delete_title = format!(
-                            "{kind} {amount} for {month} ({name})",
+                            "{} ({name})",
+                            tr!(cx, hold_done, kind, amount, month, year: year.to_string()),
                         );
                         <li class="flex items-center gap-2 px-3 py-2">
                             <div class="flex min-w-0 flex-1 flex-col gap-0.5">
@@ -407,7 +428,7 @@ pub async fn holds_panel(
                                             "rounded-md border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-300"
                                         })
                                     >
-                                        (kind)
+                                        (t!(hold_kind, kind))
                                     </span>
                                     if sees_all {
                                         <span class="min-w-0 truncate text-sm font-medium">
@@ -441,8 +462,8 @@ pub async fn holds_panel(
                                     size: ButtonSize::Icon,
                                     attrs: attributes! {
                                         type="button"
-                                        aria-label="Delete entry"
-                                        title="Delete entry"
+                                        aria-label=(t!(holds_delete))
+                                        title=(t!(holds_delete))
                                         class="[&]:size-8 text-muted-foreground hover:text-destructive"
                                         @click=$(|_e: Event| {
                                             d_id.set(row_id);
@@ -463,7 +484,7 @@ pub async fn holds_panel(
                 <p
                     class="rounded-lg border border-dashed px-3 py-4 text-center text-sm text-muted-foreground"
                 >
-                    "No withheld rent recorded yet."
+                    (t!(holds_empty))
                 </p>
             }
             if more {
@@ -475,7 +496,7 @@ pub async fn holds_panel(
                             type="button"
                             @click=$(|_e: Event| limit.set(limit.get() + PAGE))
                         },
-                        "Load more"
+                        (t!(common_load_more))
                     )
                 </div>
             }
@@ -494,19 +515,19 @@ pub async fn holds_panel(
                 badge: Some(iconify_icon!("lucide:hand-coins")),
                 title: view! {
                     if is_admin {
-                        "Record withheld / handover"
+                        (t!(holds_record_admin))
                     } else {
-                        "Record withheld rent"
+                        (t!(holds_record_title))
                     }
                 },
                 description: view! {
                     if is_admin {
-                        "Rent already collected from renters that was kept back, or handed over to the owner later."
+                        (t!(holds_record_intro_admin))
                     } else {
-                        "Rent already collected from renters that you kept back. An admin records when you hand it over."
+                        (t!(holds_record_intro_own))
                     }
                 },
-                submit_text: "Record",
+                submit_text: &record_text,
                 glyph: Some(iconify_icon!("lucide:check")),
                 submit: attributes! {
                     @click=(submit!(
@@ -519,30 +540,30 @@ pub async fn holds_panel(
                         a_date.get(),
                         a_notes.get()
                     );
-                    ok "Entry recorded";
+                    ok recorded;
                     error a_error
                 ))
                 },
                 <div class="flex flex-col gap-4">
                     if is_admin {
-                        segments(label: "Kind", options: &KINDS, value: &a_kind)
+                        segments(label: &kind_label, options: &kinds, value: &a_kind)
                         select_field(
                             id: "hold-holder",
-                            title: "Collector",
+                            title: &collector_label,
                             value: &a_holder,
                             options: &collector_options
                         )
                     }
                     money_field(
                         id: "hold-amount",
-                        title: "Amount",
+                        title: &amount_label,
                         value: &a_amount,
                         required: true
                     )
                     <div class="grid grid-cols-2 gap-3">
                         text_field(
                             id: "hold-month",
-                            title: "For month",
+                            title: &month_label,
                             value: &a_month,
                             kind: Some("month"),
                             placeholder: Some("YYYY-MM"),
@@ -550,7 +571,7 @@ pub async fn holds_panel(
                         )
                         text_field(
                             id: "hold-date",
-                            title: "Date",
+                            title: &date_field,
                             value: &a_date,
                             kind: Some("date"),
                             required: true
@@ -558,11 +579,9 @@ pub async fn holds_panel(
                     </div>
                     text_field(
                         id: "hold-notes",
-                        title: "Notes",
+                        title: &notes_label,
                         value: &a_notes,
-                        placeholder: Some(
-                            "e.g. Cash kept for expenses / Handed over via UPI",
-                        )
+                        placeholder: Some(notes_hint.as_str())
                     )
                 </div>
             )
@@ -576,19 +595,19 @@ pub async fn holds_panel(
                 saving: &d_saving,
                 alert: true,
                 tone: Tone::Danger,
-                title: view! { "Delete this entry?" },
+                title: view! { (t!(holds_delete_title)) },
                 description: view! {
                     <span class="font-medium text-foreground">$(d_title.get())</span>
-                    " is deleted for good, and the amount held changes accordingly."
+                    (t!(holds_delete_warning))
                 },
-                submit_text: "Delete",
+                submit_text: &delete_text,
                 glyph: Some(iconify_icon!("lucide:trash-2")),
                 submit: attributes! {
                     @click=(submit!(
                     (d_open, d_saving, toast, version)
                     delete_hold_proc(d_id.get());
-                    ok "Entry deleted";
-                    failed "Could not delete"
+                    ok deleted;
+                    failed delete_failed
                 ))
                 }
             )
@@ -658,14 +677,16 @@ mod tests {
 
   #[test]
   fn kinds_match_the_entity() {
-    for (slug, text) in KINDS {
-      assert_eq!(HoldKind::parse(slug).map(HoldKind::label), Some(text));
+    for slug in KINDS {
+      assert_eq!(HoldKind::parse(slug).map(HoldKind::slug), Some(slug));
     }
   }
 
   #[test]
   fn balances_read_as_text() {
-    assert_eq!(balance_text(3_000), "₹3,000 held");
-    assert_eq!(balance_text(-500), "₹500 extra handed over");
+    use crate::features::lang::{Lang, plain, test_cx};
+    let cx = &test_cx(Lang::En);
+    assert_eq!(plain(balance_text(cx, 3_000)), "₹3,000 held");
+    assert_eq!(plain(balance_text(cx, -500)), "₹500 extra handed over");
   }
 }

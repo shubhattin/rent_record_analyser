@@ -29,11 +29,11 @@ use crate::components::empty::empty;
 use crate::features::auth::{Access, require_access};
 use crate::features::billing::{self, RenterLedger};
 use crate::features::holds::{self, HoldsSummary};
-use crate::features::records::{
-  self, DayGroup, MONTH_NAMES, MonthTotal, inr, month_label, ordinal, today,
-};
+use crate::features::lang::{day_label, month_abbr, month_label, month_name, short_month_label};
+use crate::features::records::{self, DayGroup, MonthTotal, inr, today};
 use crate::features::rooms::{self, RoomInfo, RoomState};
 use crate::state::AppState;
+use crate::{t, tr};
 
 /// Months shown at first, and added by each "Show more".
 const MONTH_STEP: usize = 4;
@@ -44,9 +44,9 @@ const MONTHS_MAX: usize = 600;
 pub const PENDING_MARK: &str =
   "underline decoration-amber-500 decoration-dashed decoration-2 underline-offset-4";
 
-fn load_error(e: impl std::fmt::Display) -> String {
+fn load_error(cx: &Cx, e: impl std::fmt::Display) -> String {
   eprintln!("loading records failed: {e}");
-  "Database error, try again.".to_owned()
+  t!(common_db_error).resolve(cx).into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -66,7 +66,9 @@ struct Summary {
 
 async fn summary(cx: &Cx, is_admin: bool) -> std::result::Result<Summary, String> {
   let db = &context::<AppState>(cx).db;
-  let totals = records::monthly_totals(db).await.map_err(load_error)?;
+  let totals = records::monthly_totals(db)
+    .await
+    .map_err(|e| load_error(cx, e))?;
   let pending = if is_admin {
     records::pending_count(db).await.unwrap_or(0)
   } else {
@@ -91,11 +93,6 @@ async fn summary(cx: &Cx, is_admin: bool) -> std::result::Result<Summary, String
     avg_rent,
     pending,
   })
-}
-
-/// `"1 renter"`, `"3 renters"`.
-fn count_of(n: usize, noun: &str) -> String {
-  format!("{n} {noun}{}", if n == 1 { "" } else { "s" })
 }
 
 /// `part` as a percentage of `whole`: `4.2%`. `None` when `whole` is not positive.
@@ -161,7 +158,7 @@ impl CollectionSummary {
 }
 
 struct Tile {
-  label: &'static str,
+  label: String,
   value: String,
   hint: String,
   glyph: topcoat::icon::IconData,
@@ -171,7 +168,8 @@ struct Tile {
 }
 
 /// Occupancy and the rent agreed with the current renters.
-fn room_tiles(rooms: &[RoomInfo]) -> [Tile; 2] {
+fn room_tiles(cx: &Cx, rooms: &[RoomInfo]) -> [Tile; 2] {
+  let tr = |text: topcoat::l10n::Translation<'_>| text.resolve(cx).into_owned();
   let count = |state: RoomState| rooms.iter().filter(|r| r.state() == state).count();
   let occupied = count(RoomState::Occupied);
   let vacant = count(RoomState::Vacant);
@@ -184,24 +182,24 @@ fn room_tiles(rooms: &[RoomInfo]) -> [Tile; 2] {
     .len();
   [
     Tile {
-      label: "Occupancy",
+      label: tr(t!(tile_occupancy)),
       value: format!("{occupied} / {rentable}"),
       hint: if vacant == 0 {
-        "All occupied".to_owned()
+        tr(t!(tile_all_occupied))
       } else {
-        format!("{vacant} vacant")
+        tr(t!(tile_vacant, count: vacant))
       },
       glyph: iconify_icon!("lucide:door-open"),
       tone: "bg-primary/10 text-primary",
       href: Some("/rooms?view=plan"),
     },
     Tile {
-      label: "Agreed monthly rent",
+      label: tr(t!(tile_agreed_rent)),
       value: inr(agreed_rent),
       hint: if active_renters == 0 {
-        "No active stays yet".to_owned()
+        tr(t!(tile_no_stays))
       } else {
-        count_of(active_renters, "active renter")
+        tr(t!(tile_active_renters, count: active_renters))
       },
       glyph: iconify_icon!("lucide:handshake"),
       tone: "bg-sky-500/10 text-sky-700 dark:text-sky-400",
@@ -211,29 +209,28 @@ fn room_tiles(rooms: &[RoomInfo]) -> [Tile; 2] {
 }
 
 /// Net over every month, and recent electricity. `totals` is oldest first.
-fn total_tiles(totals: &[MonthTotal]) -> [Tile; 2] {
+fn total_tiles(cx: &Cx, totals: &[MonthTotal]) -> [Tile; 2] {
+  let tr = |text: topcoat::l10n::Translation<'_>| text.resolve(cx).into_owned();
   let recent = &totals[totals.len().saturating_sub(12)..];
   let rent: i64 = recent.iter().map(|t| t.rent).sum();
   let electricity: i64 = recent.iter().map(|t| t.electricity).sum();
   [
     Tile {
-      label: "Lifetime net",
+      label: tr(t!(tile_lifetime_net)),
       value: inr(totals.iter().map(MonthTotal::net).sum()),
-      hint: format!("{} recorded", count_of(totals.len(), "month")),
+      hint: tr(t!(tile_months_recorded, count: totals.len())),
       glyph: iconify_icon!("lucide:piggy-bank"),
       tone: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
       href: None,
     },
     Tile {
-      label: "Electricity (last 12m)",
+      label: tr(t!(tile_electricity)),
       value: inr(electricity),
       hint: if electricity == 0 {
-        "No bills in last 12m".to_owned()
+        tr(t!(tile_no_bills))
       } else {
-        percent_of(electricity, rent).map_or_else(
-          || "No rent in last 12m".to_owned(),
-          |pct| format!("{pct} of rent"),
-        )
+        percent_of(electricity, rent)
+          .map_or_else(|| tr(t!(tile_no_rent)), |pct| tr(t!(tile_of_rent, pct)))
       },
       glyph: iconify_icon!("lucide:zap"),
       tone: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
@@ -250,12 +247,15 @@ pub async fn summary_tiles(cx: &Cx, version: Signal<usize>) -> Result<impl View>
   let mut tiles = Vec::new();
   let mut error = None;
   match rooms::rooms_overview(db).await {
-    Ok(rooms) => tiles.extend(room_tiles(&rooms)),
+    Ok(rooms) => tiles.extend(room_tiles(cx, &rooms)),
     Err(e) => error = Some(e),
   }
   match records::monthly_totals(db).await {
-    Ok(totals) => tiles.extend(total_tiles(&totals)),
-    Err(e) => error = Some(load_error(e)),
+    Ok(totals) => tiles.extend(total_tiles(cx, &totals)),
+    Err(e) => {
+      eprintln!("loading records failed: {e}");
+      error = Some(crate::msg!(common_db_error));
+    }
   }
 
   // Adders must not see dues or what others hold: for them neither is even loaded.
@@ -311,7 +311,7 @@ async fn tile_card(cx: &Cx, tile: &Tile) -> Result<impl View> {
         class="flex h-full flex-col gap-3 rounded-xl border border-border/80 bg-card p-4 shadow-xs"
     >
         <div class="flex items-center justify-between gap-2">
-            <span class="text-xs font-medium text-muted-foreground">(tile.label)</span>
+            <span class="text-xs font-medium text-muted-foreground">(&tile.label)</span>
             <span
                 class=(topcoat::view::class!(
                     "inline-flex size-7 shrink-0 items-center justify-center rounded-lg",
@@ -333,7 +333,7 @@ async fn tile_card(cx: &Cx, tile: &Tile) -> Result<impl View> {
 
 /// A labelled figure with a line of context, in a `<dl>`.
 pub struct Figure {
-  pub label: &'static str,
+  pub label: String,
   pub value: String,
   pub hint: String,
   /// Colour of the value.
@@ -344,7 +344,7 @@ pub struct Figure {
 pub async fn figure(cx: &Cx, figure: &Figure) -> Result<impl View> {
   Ok(view! {
     <div class="flex min-w-0 flex-col gap-0.5">
-        <dt class="truncate text-xs text-muted-foreground">(figure.label)</dt>
+        <dt class="truncate text-xs text-muted-foreground">(&figure.label)</dt>
         <dd
             class=(topcoat::view::class!(
                 "text-base font-semibold tabular-nums sm:text-lg",
@@ -358,25 +358,26 @@ pub async fn figure(cx: &Cx, figure: &Figure) -> Result<impl View> {
 })
 }
 
-fn collection_figures(s: &CollectionSummary) -> Vec<Figure> {
+fn collection_figures(cx: &Cx, s: &CollectionSummary) -> Vec<Figure> {
+  let tr = |text: topcoat::l10n::Translation<'_>| text.resolve(cx).into_owned();
   let mut figures = vec![
     Figure {
-      label: "This cycle remaining",
+      label: tr(t!(fig_cycle_remaining)),
       value: inr(s.cycle_shortfall),
       hint: if s.cycle_unpaid_renters == 0 {
-        "All settled".to_owned()
+        tr(t!(fig_all_settled))
       } else {
-        format!("{} pending", count_of(s.cycle_unpaid_renters, "renter"))
+        tr(t!(fig_renters_pending, count: s.cycle_unpaid_renters))
       },
       tone: "text-foreground",
     },
     Figure {
-      label: "Total backlog (बकाया)",
+      label: tr(t!(fig_backlog)),
       value: inr(s.total_backlog),
       hint: if s.renters_with_backlog == 0 {
-        "No dues".to_owned()
+        tr(t!(fig_no_dues))
       } else {
-        format!("Across {}", count_of(s.renters_with_backlog, "renter"))
+        tr(t!(fig_across_renters, count: s.renters_with_backlog))
       },
       tone: if s.total_backlog > 0 {
         "text-amber-700 dark:text-amber-400"
@@ -385,10 +386,10 @@ fn collection_figures(s: &CollectionSummary) -> Vec<Figure> {
       },
     },
     Figure {
-      label: "Collected this cycle",
+      label: tr(t!(fig_collected)),
       value: inr(s.cycle_collected),
       hint: if s.cycle_pending > 0 {
-        format!("{} awaiting approval", inr(s.cycle_pending))
+        tr(t!(fig_awaiting, amount: inr(s.cycle_pending)))
       } else {
         String::new()
       },
@@ -397,9 +398,9 @@ fn collection_figures(s: &CollectionSummary) -> Vec<Figure> {
   ];
   if s.total_advance > 0 {
     figures.push(Figure {
-      label: "Advance credit",
+      label: tr(t!(fig_advance)),
       value: inr(s.total_advance),
-      hint: "Paid ahead".to_owned(),
+      hint: tr(t!(fig_paid_ahead)),
       tone: "text-emerald-700 dark:text-emerald-400",
     });
   }
@@ -408,7 +409,13 @@ fn collection_figures(s: &CollectionSummary) -> Vec<Figure> {
 
 /// What collectors hold back and what reached the owner this cycle. Empty when
 /// nothing is held.
-fn hold_figures(s: &CollectionSummary, holds: &HoldsSummary, cycle_month: &str) -> Vec<Figure> {
+fn hold_figures(
+  cx: &Cx,
+  s: &CollectionSummary,
+  holds: &HoldsSummary,
+  cycle_month: &str,
+) -> Vec<Figure> {
+  let tr = |text: topcoat::l10n::Translation<'_>| text.resolve(cx).into_owned();
   if holds.current_held <= 0 && holds.cycle_net_held <= 0 {
     return Vec::new();
   }
@@ -416,23 +423,23 @@ fn hold_figures(s: &CollectionSummary, holds: &HoldsSummary, cycle_month: &str) 
   let net = (s.cycle_collected - holds.cycle_net_held).max(0);
   vec![
     Figure {
-      label: "Held by collectors",
+      label: tr(t!(fig_held)),
       value: inr(holds.current_held),
       hint: if holds.cycle_net_held > 0 {
-        format!(
-          "{} from {}",
-          inr(holds.cycle_net_held),
-          short_month_label(cycle_month)
-        )
+        tr(t!(
+          fig_held_from,
+          amount: inr(holds.cycle_net_held),
+          month: short_month_label(cx, cycle_month),
+        ))
       } else {
-        format!("Across {}", count_of(holding, "collector"))
+        tr(t!(fig_across_collectors, count: holding))
       },
       tone: "text-amber-700 dark:text-amber-400",
     },
     Figure {
-      label: "Net with owner",
+      label: tr(t!(fig_net_owner)),
       value: inr(net),
-      hint: format!("Of {} expected", inr(s.cycle_expected)),
+      hint: tr(t!(fig_of_expected, amount: inr(s.cycle_expected))),
       tone: "text-emerald-700 dark:text-emerald-400",
     },
   ]
@@ -446,16 +453,17 @@ async fn collection_card(
   holds: &HoldsSummary,
   cycle_month: &str,
 ) -> Result<impl View> {
-  let month = month_label(cycle_month);
-  let progress = format!(
-    "{} of {} collected ({}%)",
-    inr(summary.cycle_collected),
-    inr(summary.cycle_expected),
-    summary.cycle_pct
+  let month = month_label(cx, cycle_month);
+  let progress = tr!(
+    cx,
+    collection_progress,
+    collected: inr(summary.cycle_collected),
+    expected: inr(summary.cycle_expected),
+    pct: summary.cycle_pct,
   );
-  let progress_label = format!("Rent collected for {month}");
-  let mut figures = collection_figures(summary);
-  figures.extend(hold_figures(summary, holds, cycle_month));
+  let progress_label = tr!(cx, collection_progress_label, month: month.as_str());
+  let mut figures = collection_figures(cx, summary);
+  figures.extend(hold_figures(cx, summary, holds, cycle_month));
   let grid = if figures.len() == 4 {
     "grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4"
   } else {
@@ -467,14 +475,14 @@ async fn collection_card(
     >
         <div class="flex items-start justify-between gap-3">
             <div class="flex flex-col gap-0.5">
-                <h3 class="text-sm font-semibold">"Collection & backlog"</h3>
+                <h3 class="text-sm font-semibold">(t!(collection_title))</h3>
                 <p class="text-xs text-muted-foreground">(&month)</p>
             </div>
             <a
                 href="/rooms?view=renters"
                 class="inline-flex shrink-0 items-center gap-1 rounded-md text-xs font-medium text-primary outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50"
             >
-                "View renters"
+                (t!(collection_view_renters))
                 icon(
                     data: iconify_icon!("lucide:arrow-right"),
                     attrs: attributes! { class="size-3.5" }
@@ -483,14 +491,16 @@ async fn collection_card(
         </div>
         if summary.total_renters == 0 {
             <p class="text-sm text-muted-foreground">
-                "Register renters on "
+                (t!(collection_empty.before))
+                " "
                 <a
                     href="/rooms?view=renters"
                     class="font-medium text-primary underline underline-offset-4"
                 >
-                    "Rooms"
+                    (t!(collection_empty.link))
                 </a>
-                " to track monthly collection and dues."
+                " "
+                (t!(collection_empty.after))
             </p>
         } else {
             <div class="flex flex-col gap-1.5">
@@ -540,7 +550,7 @@ pub async fn summary_strip(cx: &Cx, version: Signal<usize>) -> Result<impl View>
   let mut stats = Vec::new();
   if let Some(s) = &loaded {
     stats.push(Stat {
-      label: "Avg / month".to_owned(),
+      label: t!(strip_avg).resolve(cx).into_owned(),
       value: inr(s.avg_rent),
       tone: "text-sky-700 dark:text-sky-300",
     });
@@ -551,14 +561,14 @@ pub async fn summary_strip(cx: &Cx, version: Signal<usize>) -> Result<impl View>
     });
     if let Some((month, net)) = &s.latest {
       stats.push(Stat {
-        label: short_month_label(month),
+        label: short_month_label(cx, month),
         value: inr(*net),
         tone: "text-primary",
       });
     }
     if s.pending > 0 {
       stats.push(Stat {
-        label: "Pending".to_owned(),
+        label: t!(common_pending).resolve(cx).into_owned(),
         value: s.pending.to_string(),
         tone: "text-amber-700 dark:text-amber-300",
       });
@@ -588,37 +598,18 @@ pub async fn summary_strip(cx: &Cx, version: Signal<usize>) -> Result<impl View>
 })
 }
 
-/// `2026-11` → `Nov 2026`.
-fn short_month_label(month: &str) -> String {
-  match records::parse_month(month) {
-    Some((year, m)) => format!("{} {year}", &MONTH_NAMES[m as usize - 1][..3]),
-    None => month.to_owned(),
-  }
-}
-
 // ---------------------------------------------------------------------------
 // Monthly tab
 // ---------------------------------------------------------------------------
 
-/// `5th Mar`.
-fn day_label(day: &DayGroup) -> String {
-  use chrono::Datelike;
-  format!(
-    "{} {}",
-    ordinal(day.date.day()),
-    &MONTH_NAMES[day.date.month0() as usize][..3]
-  )
-}
-
-/// Payments in a month: `"3"`.
-fn payments(month: &records::MonthGroup) -> String {
-  let count: usize = month
+/// Payments in a month.
+fn payments(month: &records::MonthGroup) -> usize {
+  month
     .rent
     .iter()
     .chain(&month.electricity)
     .map(|d| d.amounts.len())
-    .sum();
-  count.to_string()
+    .sum()
 }
 
 #[shard]
@@ -634,7 +625,11 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
     Ok((records, total)) => (records::group_by_year(records), *total),
     Err(_) => (Vec::new(), 0),
   };
-  let error = loaded.err().map(load_error);
+  let error = loaded.err().map(|e| load_error(cx, e));
+  let load_failed = tr!(cx, overview_load_failed);
+  let no_records = tr!(cx, overview_empty);
+  let rent_title = tr!(cx, common_rent);
+  let electricity_title = tr!(cx, common_electricity);
   let shown_months = shown.min(total_months);
   let remaining = total_months - shown_months;
   let more = MONTH_STEP.min(remaining);
@@ -644,14 +639,14 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
         if let Some(error) = &error {
             empty(
                 icon_data: iconify_icon!("lucide:triangle-alert"),
-                title: "Couldn't load records",
+                title: &load_failed,
                 description: Some(error.as_str()),
                 attrs: attributes! { class="rounded-xl border bg-card" }
             )
         } else if years.is_empty() {
             empty(
                 icon_data: iconify_icon!("lucide:inbox"),
-                title: "No records yet",
+                title: &no_records,
                 attrs: attributes! { class="rounded-xl border border-dashed bg-card/60" }
             )
         }
@@ -673,6 +668,10 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                     attrs: attributes! { class="px-4" },
                     for (mi, month) in year.months.iter().enumerate() {
                         let open = year_open && mi == 0;
+                        let number = records::parse_month(&month.key).map_or(
+                            1,
+                            |(_, m)| m,
+                        );
                         let has_electricity = month.electricity_total > 0;
                         accordion_item(
                             attrs: attributes! {
@@ -692,7 +691,7 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                                             },
                                         ))
                                     >
-                                        (&month.name[..3])
+                                        (month_abbr(cx, number))
                                     </span>
                                     <div
                                         class="flex min-w-0 flex-1 items-center justify-between gap-3"
@@ -705,11 +704,10 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                                                     "font-medium text-foreground"
                                                 })
                                             >
-                                                (month.name)
+                                                (month_name(cx, number))
                                             </span>
                                             <span class="text-xs text-muted-foreground">
-                                                (payments(month))
-                                                " paid"
+                                                (t!(overview_paid, count: payments(month)))
                                             </span>
                                             if has_electricity {
                                                 icon(
@@ -733,14 +731,14 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                                 if has_electricity {
                                     <div class="grid gap-3 sm:grid-cols-2">
                                         month_column(
-                                            title: Some("Rent"),
+                                            title: Some(&rent_title),
                                             total: month.rent_total,
                                             days: &month.rent,
                                             electricity: false,
                                             mark_pending: mark_pending
                                         )
                                         month_column(
-                                            title: Some("Electricity"),
+                                            title: Some(&electricity_title),
                                             total: month.electricity_total,
                                             days: &month.electricity,
                                             electricity: true,
@@ -763,7 +761,7 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                 <div
                     class="flex items-center justify-between gap-3 border-t bg-muted/30 px-4 py-2.5 text-sm"
                 >
-                    <span class="text-muted-foreground">"Total"</span>
+                    <span class="text-muted-foreground">(t!(common_total))</span>
                     <span class="font-semibold tabular-nums">(inr(year.net))</span>
                 </div>
             </section>
@@ -773,10 +771,11 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                 class="flex flex-col items-center gap-3 sm:flex-row sm:justify-between"
             >
                 <p class="text-xs text-muted-foreground">
-                    (shown_months)
-                    " of "
-                    (total_months)
-                    " months"
+                    (t!(
+                        overview_months_shown,
+                        shown: shown_months,
+                        total: total_months,
+                    ))
                 </p>
                 <div class="flex items-center gap-2">
                     button(
@@ -790,9 +789,7 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                             data: iconify_icon!("lucide:chevrons-down"),
                             attrs: attributes! { class="size-4" }
                         )
-                        "Show "
-                        (more)
-                        " more"
+                        (t!(common_show_more, count: more))
                     )
                     button(
                         variant: ButtonVariant::Ghost,
@@ -800,7 +797,7 @@ pub async fn overview_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                             type="button"
                             @click=$(|_e: Event| months.set(MONTHS_MAX))
                         },
-                        "Show all"
+                        (t!(common_show_all))
                     )
                 </div>
             </div>
@@ -862,7 +859,7 @@ async fn month_column(
         <ul class="flex flex-col divide-y divide-border/60">
             for day in days {
                 <li class="flex items-center justify-between gap-3 py-1.5 text-sm">
-                    <span class="text-muted-foreground">(day_label(day))</span>
+                    <span class="text-muted-foreground">(day_label(cx, day.date))</span>
                     <span
                         class="flex flex-wrap justify-end gap-x-1.5 text-foreground tabular-nums"
                     >
@@ -871,7 +868,10 @@ async fn month_column(
                                 <span class="text-muted-foreground">"+"</span>
                             }
                             if *pending && mark_pending {
-                                <span class=(PENDING_MARK) title="Awaiting approval">
+                                <span
+                                    class=(PENDING_MARK)
+                                    title=(t!(common_awaiting_approval))
+                                >
                                     (inr((*amount).into()))
                                 </span>
                             } else {
@@ -890,6 +890,7 @@ async fn month_column(
 mod tests {
   use super::*;
   use crate::features::billing::{MonthLedger, MonthStatus};
+  use crate::features::lang::{Lang, plain, test_cx};
 
   const CYCLE: &str = "2026-12";
 
@@ -1011,9 +1012,9 @@ mod tests {
       }],
     };
     let texts = |h: &HoldsSummary| {
-      hold_figures(&s, h, CYCLE)
+      hold_figures(&test_cx(Lang::En), &s, h, CYCLE)
         .into_iter()
-        .map(|f| (f.value, f.hint))
+        .map(|f| (f.value, plain(f.hint)))
         .collect::<Vec<_>>()
     };
     let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());

@@ -6,6 +6,10 @@
 //! Drafted in the floor-plan editor artifact and copied here; to change the
 //! drawing, edit these numbers.
 
+use topcoat::context::Cx;
+
+use crate::tr;
+
 /// What a box on the plan is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpaceKind {
@@ -21,6 +25,20 @@ pub enum SpaceKind {
 }
 
 impl SpaceKind {
+  /// The `plan_fixture` variant.
+  pub fn slug(self) -> &'static str {
+    match self {
+      Self::Room => "room",
+      Self::Bath => "bath",
+      Self::Wc => "wc",
+      Self::Kitchen => "kitchen",
+      Self::Puja => "puja",
+      Self::Stairs => "stairs",
+      Self::Entrance => "entrance",
+      Self::Open => "open",
+    }
+  }
+
   pub fn is_room(self) -> bool {
     self == Self::Room
   }
@@ -31,7 +49,8 @@ pub struct Space {
   pub kind: SpaceKind,
   /// Room code for [`SpaceKind::Room`], else empty.
   pub code: &'static str,
-  /// Text shown for fixtures (rooms show their code).
+  /// English text shown for fixtures (rooms show their code); Hindi names them by
+  /// `kind`, see `plan_fixture`.
   pub label: &'static str,
   pub x: f32,
   pub y: f32,
@@ -43,7 +62,6 @@ pub struct Space {
 pub struct Floor {
   /// First digit of the room codes on this floor.
   pub digit: char,
-  pub name: &'static str,
   /// Outline in feet.
   pub width: f32,
   pub depth: f32,
@@ -77,7 +95,6 @@ const fn fixture(kind: SpaceKind, label: &'static str, x: f32, y: f32, w: f32, h
 pub const FLOORS: [Floor; 2] = [
   Floor {
     digit: '0',
-    name: "Ground floor",
     width: 30.0,
     depth: 40.0,
     spaces: &[
@@ -96,7 +113,6 @@ pub const FLOORS: [Floor; 2] = [
   },
   Floor {
     digit: '1',
-    name: "First floor",
     width: 30.0,
     depth: 40.0,
     spaces: &[
@@ -116,13 +132,9 @@ pub const FLOORS: [Floor; 2] = [
 ];
 
 /// `"Ground floor"` for a code starting with `0`, `"Floor 2"` for `2…`.
-pub fn floor_name(code: &str) -> String {
-  let digit = code.chars().next().unwrap_or('0');
-  FLOORS
-    .iter()
-    .find(|f| f.digit == digit)
-    .map(|f| f.name.to_owned())
-    .unwrap_or_else(|| format!("Floor {digit}"))
+pub fn floor_name(cx: &Cx, code: &str) -> String {
+  let floor = code.chars().next().and_then(|c| c.to_digit(10));
+  tr!(cx, plan_floor, floor: floor.unwrap_or(0))
 }
 
 #[cfg(test)]
@@ -152,8 +164,10 @@ mod tests {
 
   #[test]
   fn floor_names() {
-    assert_eq!(floor_name("03"), "Ground floor");
-    assert_eq!(floor_name("14"), "First floor");
-    assert_eq!(floor_name("21"), "Floor 2");
+    use crate::features::lang::{Lang, plain, test_cx};
+    let cx = &test_cx(Lang::En);
+    assert_eq!(floor_name(cx, "03"), "Ground floor");
+    assert_eq!(floor_name(cx, "14"), "First floor");
+    assert_eq!(plain(floor_name(cx, "21")), "Floor 2");
   }
 }

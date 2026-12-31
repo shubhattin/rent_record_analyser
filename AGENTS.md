@@ -34,8 +34,9 @@ sibling project `links_tool` uses the same stack and layout.
   `audit` (admin-only `/audit` page), `rooms` (the `/rooms` page: `plan`,
   `room_panel`, `renters`, `renter_panel`, `activity`, `widgets`)).
 - `src/features/`: server logic with no markup (`auth`, `permissions`, `records`,
-  `rooms`, `billing`, `audit`, `floor_plan`, `theme`), the form `#[route]`s and
-  the upload routes (`uploads`).
+  `rooms`, `billing`, `audit`, `floor_plan`, `theme`, `lang`), the form
+  `#[route]`s and the upload routes (`uploads`).
+- `l10n/{en,hi}/`: all interface text, see "Languages".
 - `src/entities/`: SeaORM models. `src/utils/`: env config, DB pool and
   query helpers (`db`: `by_id`, `db_error`, `now`), R2 storage (`storage`).
 - `src/components/`: Topcoat UI components (`topcoat ui add`, tracked in
@@ -131,6 +132,36 @@ sibling project `links_tool` uses the same stack and layout.
 - After an upload, `cropper.js` clicks the hidden `#rooms-refresh` button (its
   `value` = the server message), which shows a toast and bumps `version`.
 
+## Languages (English, Hindi)
+
+- Topcoat's built-in Fluent support (`l10n-fluent`). `messages!` in `src/lib.rs`
+  compiles `l10n/{en,hi}/**/*.ftl` into the binary; the browser only gets finished
+  text. Both languages have the same files and keys (a test compares them). Keys
+  are snake_case and unique per language; reuse a message with `{ other_id }`.
+- **No interface text in Rust or JS.** `t!(key, arg)` in `view!` (text and
+  attributes); `tr!(cx, key, …)` gives a `String` for `&str` props, captured
+  values and dialogs' `ok` / `failed` toasts (hoist it into a `let`); `msg!(key, …)`
+  makes a `Msg` in `features/`, translated where it is shown (`shown(cx, result)` in
+  procedures, `.text(cx)`). `assets/cropper.js` reads its texts from
+  `data-texts` on the dialog.
+- Fluent wraps variables in invisible isolation marks. `tr!` and `Msg` strip them
+  (searches would fail on them); a bare `t!` in a view keeps them. Pass years and
+  amounts as text (`inr()`), or they are grouped like numbers.
+- A sentence around markup or a signal is split into attributes (`.before`,
+  `.after`); significant spaces at its ends are written `{ " " }`.
+- The language is the browser-readable, host-only `lang` cookie (`en` / `hi`;
+  anything else is reset to `en`), read by `features::lang::layer`. That layer is
+  registered at `/` **before** `CookieLayer`, so it runs inside it.
+- `lang_menu` writes the cookie, then sets a signal the server reads: a page
+  rerun, which re-renders in place and keeps signals and typed text.
+- Stored text stays English: `room_activity` and `audit_logs` summaries use the
+  English helpers in `features::records` (`month_label`, `date_label`, …); pages use
+  the ones in `features::lang`.
+- Hindi: tatsam words, one word where it reads naturally; no Urdu-register words
+  (अथवा not या, पश्चात not बाद); everyday loanwords only without a natural
+  equivalent (बकाया, किराया). Latin digits, anusvara spelling, "Rent Record" as is.
+- New `.ftl` files need `topcoat dev` or a touched source file to be picked up.
+
 ## Data flow
 
 - Sections that show records are shards (`summary_tiles`, `overview_panel`,
@@ -175,6 +206,7 @@ sibling project `links_tool` uses the same stack and layout.
 PORT=5780 topcoat dev --bin main     # dev server with reload
 cargo test --workspace
 cargo clippy --workspace --all-targets
+topcoat l10n check --bin main        # every t! message exists in en and hi
 topcoat fmt --rustfmt                # the formatter (see below)
 ./build.sh                           # reproduce the Vercel artifacts
 cargo run -p migration -- up         # apply migrations (PG_DATABASE_URL or -u)

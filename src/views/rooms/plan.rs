@@ -19,10 +19,11 @@ use crate::components::table::{
 };
 use crate::features::auth::require_access;
 use crate::features::floor_plan::{FLOORS, SpaceKind, floor_name};
-use crate::features::records::date_label;
+use crate::features::lang::date_label;
 use crate::features::rooms::{self, RoomInfo, RoomState};
 use crate::state::AppState;
 use crate::views::rooms::widgets::{rent_text, state_badge, state_icon};
+use crate::{t, tr};
 
 /// Room box colours per state (selected rooms get a ring).
 fn room_classes(state: RoomState) -> &'static str {
@@ -78,7 +79,7 @@ fn place(x: f32, y: f32, w: f32, h: f32, fw: f32, fh: f32) -> String {
 }
 
 /// First names of the current renters, or what the room is.
-fn room_caption(info: &RoomInfo) -> String {
+fn room_caption(cx: &Cx, info: &RoomInfo) -> String {
   match info.state() {
     RoomState::Occupied => info
       .current
@@ -92,12 +93,12 @@ fn room_caption(info: &RoomInfo) -> String {
       })
       .collect::<Vec<_>>()
       .join(", "),
-    RoomState::Vacant => "Vacant".to_owned(),
+    RoomState::Vacant => tr!(cx, room_state, state: "vacant"),
     RoomState::NotRentable => info
       .room
       .usage
       .clone()
-      .unwrap_or_else(|| "Not for rent".to_owned()),
+      .unwrap_or_else(|| tr!(cx, room_state, state: "not_rentable")),
   }
 }
 
@@ -114,7 +115,8 @@ pub async fn rooms_plan(
   let _ = version.get();
   let db = &context::<AppState>(cx).db;
   let loaded = rooms::rooms_overview(db).await;
-  let error = loaded.as_ref().err().cloned();
+  let error = loaded.as_ref().err().map(|e| e.text(cx));
+  let load_failed = tr!(cx, plan_load_failed);
   let infos = loaded.unwrap_or_default();
   let by_code: HashMap<String, RoomInfo> = infos
     .iter()
@@ -136,7 +138,7 @@ pub async fn rooms_plan(
             <div class="rounded-xl border bg-card">
                 empty(
                     icon_data: iconify_icon!("lucide:triangle-alert"),
-                    title: "Couldn't load rooms",
+                    title: &load_failed,
                     description: Some(error.as_str())
                 )
             </div>
@@ -146,19 +148,19 @@ pub async fn rooms_plan(
         >
             <span class="inline-flex items-center gap-1.5">
                 <span class="size-3 rounded-sm border border-primary/50 bg-primary/20"></span>
-                "Occupied"
+                (t!(room_state, state: "occupied"))
             </span>
             <span class="inline-flex items-center gap-1.5">
                 <span
                     class="size-3 rounded-sm border border-dashed border-emerald-600/60 bg-emerald-500/15"
                 ></span>
-                "Vacant"
+                (t!(room_state, state: "vacant"))
             </span>
             <span class="inline-flex items-center gap-1.5">
                 <span class="size-3 rounded-sm border bg-muted"></span>
-                "Not for rent"
+                (t!(room_state, state: "not_rentable"))
             </span>
-            <span class="ml-auto">"Tap a room to open it"</span>
+            <span class="ml-auto">(t!(plan_hint))</span>
         </div>
         <div class="grid gap-4 sm:grid-cols-2">
             for floor in FLOORS {
@@ -181,12 +183,11 @@ pub async fn rooms_plan(
                     class="flex min-w-0 flex-col gap-2 rounded-xl border bg-card/80 p-3 shadow-xs"
                 >
                     <div class="flex items-baseline justify-between gap-2">
-                        <h2 class="text-sm font-semibold">(floor.name)</h2>
+                        <h2 class="text-sm font-semibold">
+                            (floor_name(cx, &floor.digit.to_string()))
+                        </h2>
                         <span class="text-xs text-muted-foreground tabular-nums">
-                            (on_floor.len())
-                            " rooms · "
-                            (vacant)
-                            " vacant"
+                            (t!(plan_floor_count, rooms: on_floor.len(), vacant))
                         </span>
                     </div>
                     <div
@@ -207,8 +208,11 @@ pub async fn rooms_plan(
                                     let state = info.state();
                                     let code = space.code.to_owned();
                                     let space_code = space.code;
-                                    let caption = room_caption(info);
-                                    let label = format!("Room {} · {}", space.code, caption);
+                                    let caption = room_caption(cx, info);
+                                    let label = format!(
+                                        "{} · {caption}",
+                                        tr!(cx, room_name, code: space.code),
+                                    );
                                     <button
                                         type="button"
                                         title=(&label)
@@ -264,7 +268,7 @@ pub async fn rooms_plan(
                                         attrs: attributes! { class="size-[clamp(10px,4cqw,16px)] opacity-70" }
                                     )
                                     <span class="text-[clamp(8px,3.2cqw,12px)] leading-tight">
-                                        (space.label)
+                                        (t!(plan_fixture, kind: space.kind.slug(), label: space.label))
                                     </span>
                                 </div>
                             }
@@ -277,7 +281,7 @@ pub async fn rooms_plan(
             <div
                 class="flex flex-wrap items-center gap-2 rounded-xl border bg-card/80 p-3 text-sm shadow-xs"
             >
-                <span class="text-muted-foreground">"Not on the plan:"</span>
+                <span class="text-muted-foreground">(t!(plan_undrawn))</span>
                 for info in &undrawn {
                     let code = info.room.code.clone();
                     <button
@@ -300,12 +304,8 @@ pub async fn rooms_plan(
 })
 }
 
-const FILTERS: [(&str, &str); 4] = [
-  ("all", "All"),
-  ("vacant", "Vacant"),
-  ("occupied", "Occupied"),
-  ("not_rentable", "Not for rent"),
-];
+/// `all`, or a [`RoomState`] slug (`rooms_filter` variants).
+const FILTERS: [&str; 4] = ["all", "vacant", "occupied", "not_rentable"];
 
 #[shard]
 pub async fn rooms_table(
@@ -319,28 +319,33 @@ pub async fn rooms_table(
   let wanted = filter.get();
   let db = &context::<AppState>(cx).db;
   let loaded = rooms::rooms_overview(db).await;
-  let error = loaded.as_ref().err().cloned();
+  let error = loaded.as_ref().err().map(|e| e.text(cx));
+  let load_failed = tr!(cx, plan_load_failed);
   let infos: Vec<RoomInfo> = loaded
     .unwrap_or_default()
     .into_iter()
     .filter(|i| wanted == "all" || i.state().slug() == wanted)
     .collect();
+  let filters = FILTERS.map(|filter| (filter, tr!(cx, rooms_filter, filter)));
+  let filter_label = tr!(cx, rooms_filter_label);
+  let none_title = tr!(cx, rooms_table_empty);
+  let none_hint = tr!(cx, rooms_table_empty_hint);
 
   Ok(view! {
     <div class="flex flex-col gap-3">
-        segments(label: "Show rooms", options: &FILTERS, value: &filter)
+        segments(label: &filter_label, options: &filters, value: &filter)
         <div class="overflow-hidden rounded-xl border bg-card shadow-xs">
             if let Some(error) = &error {
                 empty(
                     icon_data: iconify_icon!("lucide:triangle-alert"),
-                    title: "Couldn't load rooms",
+                    title: &load_failed,
                     description: Some(error.as_str())
                 )
             } else if infos.is_empty() {
                 empty(
                     icon_data: iconify_icon!("lucide:door-closed"),
-                    title: "No rooms here",
-                    description: Some("No room matches this filter.")
+                    title: &none_title,
+                    description: Some(none_hint.as_str())
                 )
             } else {
                 <div class="overflow-x-auto">
@@ -348,16 +353,16 @@ pub async fn rooms_table(
                         table_header(
                             attrs: attributes! { class="bg-muted/40" },
                             table_row(
-                                table_head("Room")
-                                table_head("Status")
-                                table_head("Renters")
+                                table_head((t!(rooms_col_room)))
+                                table_head((t!(rooms_col_status)))
+                                table_head((t!(home_link, link: "renters")))
                                 table_head(
                                     attrs: attributes! { class="max-sm:hidden" },
-                                    "Since"
+                                    (t!(users_since))
                                 )
                                 table_head(
                                     attrs: attributes! { class="text-right" },
-                                    "Rent"
+                                    (t!(common_rent))
                                 )
                             )
                         )
@@ -380,12 +385,13 @@ pub async fn rooms_table(
                                     .min()
                                     .map(
                                         |d| d.map_or_else(
-                                                || "Before records".to_owned(),
-                                                date_label,
+                                                || tr!(cx, rooms_before_records),
+                                                |d| date_label(cx, d),
                                             ),
                                     );
-                                let rent = rent_text(info.rent());
+                                let rent = rent_text(cx, info.rent());
                                 let default_rent = rent_text(
+                                    cx,
                                     info.room.default_rent.map(i64::from),
                                 );
                                 table_row(
@@ -410,7 +416,7 @@ pub async fn rooms_table(
                                                 (&info.room.code)
                                             </span>
                                             <span class="text-xs text-muted-foreground">
-                                                (floor_name(&info.room.code))
+                                                (floor_name(cx, &info.room.code))
                                             </span>
                                         </div>
                                     )
@@ -452,7 +458,10 @@ pub async fn rooms_table(
                                         if let Some(rent) = &rent {
                                             (rent)
                                         } else if let Some(rent) = &default_rent {
-                                            <span class="text-muted-foreground" title="Default rent">
+                                            <span
+                                                class="text-muted-foreground"
+                                                title=(t!(rooms_field, what: "default_rent"))
+                                            >
                                                 (rent)
                                             </span>
                                         } else {

@@ -24,7 +24,7 @@ pub async fn login(cx: &Cx) -> Result<impl View> {
     return Err(redirect("/").into());
   }
   let error = match query_params::<LoginQuery>(cx) {
-    Ok(q) => q.error.as_deref().map(error_message),
+    Ok(q) => q.error.as_deref().map(|code| error_message(cx, code)),
     Err(_) => None,
   };
   let email = email_prefill(cx);

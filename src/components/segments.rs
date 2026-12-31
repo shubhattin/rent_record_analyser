@@ -23,7 +23,7 @@ pub async fn segments(
   cx: &Cx,
   /// Accessible name of the group.
   label: &str,
-  options: &[(&str, &str)],
+  options: &[(&str, String)],
   value: &Signal<String>,
 ) -> Result<impl View> {
   Ok(view! {
@@ -36,7 +36,7 @@ pub async fn segments(
                 :aria-pressed=$(if value.get() == option { "true" } else { "false" })
                 @click=$(|_e: Event| value.set(option.clone()))
             >
-                (*text)
+                (text)
             </button>
         }
     </div>

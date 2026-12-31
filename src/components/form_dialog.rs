@@ -13,6 +13,7 @@ use super::button::{ButtonVariant, button};
 use super::dialog::{
   dialog, dialog_content, dialog_description, dialog_footer, dialog_header, dialog_title,
 };
+use crate::t;
 
 /// Click handler that runs a procedure returning `Result<Result<String, String>>`.
 ///
@@ -171,7 +172,9 @@ pub async fn form_dialog(
   #[default] tone: Tone,
   #[default] alert: bool,
   #[default] wide: bool,
-  #[default("Cancel")] cancel_text: &str,
+  /// The closing button's text; "Cancel" when not given.
+  #[default]
+  cancel_text: Option<&str>,
   submit_text: &str,
   /// The button's icon (the spinner replaces it while saving).
   #[default]
@@ -181,6 +184,10 @@ pub async fn form_dialog(
 ) -> Result<impl View> {
   let title_id = format!("{id}-title");
   let description_id = format!("{id}-description");
+  let cancel_text = match cancel_text {
+    Some(text) => text.to_owned(),
+    None => t!(common_cancel).resolve(cx).into_owned(),
+  };
   let badge_class = topcoat::view::class!(
     "inline-flex size-9 shrink-0 items-center justify-center rounded-xl",
     match tone {
@@ -224,7 +231,7 @@ pub async fn form_dialog(
                     :disabled=$(saving.get())
                     @click=$(|_e: Event| open.set(false))
                 },
-                (cancel_text)
+                (&cancel_text)
             )
             button(
                 variant: if tone == Tone::Danger {

@@ -9,8 +9,11 @@ use topcoat::{
   Result,
   context::Cx,
   cookie::{Cookie, Cookies, SameSite, cookies, time::Duration},
+  l10n::Translation,
   router::{content::Form, error::SeeOther, error::see_other, route},
 };
+
+use crate::t;
 
 const COOKIE: &str = "theme";
 
@@ -33,12 +36,8 @@ impl Theme {
     }
   }
 
-  pub fn label(self) -> &'static str {
-    match self {
-      Self::System => "System",
-      Self::Light => "Light",
-      Self::Dark => "Dark",
-    }
+  pub fn label(self) -> Translation<'static> {
+    t!(theme_option, theme: self.slug())
   }
 
   fn parse(raw: &str) -> Option<Self> {

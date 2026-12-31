@@ -31,30 +31,28 @@ use crate::entities::tenancy_rent_changes;
 use crate::features::audit::Actor;
 use crate::features::auth::{require_access, require_adder, require_admin, user_names};
 use crate::features::billing::{MonthLedger, MonthStatus, RenterLedger, effective_stay_rent};
-use crate::features::records::{date_label, default_month, inr, month_label, today};
+use crate::features::lang::{Msg, date_label, month_label, short_month_label, shown};
+use crate::features::records::{default_month, inr, today};
 use crate::features::rooms::{
   self, ActivityScope, DocumentInput, PHONES_PER_RENTER, PhoneInput, RenterInput, current_age,
-  document_title, period_label, phone_text, signed_inr,
+  document_name, period_text, phone_text, signed_inr,
 };
 use crate::state::AppState;
 use crate::views::rooms::activity::activity_list;
 use crate::views::rooms::widgets::{
-  Answer, billing_label, date_value, money_field, month_short, num_value, phone_fields,
-  phone_label_tag, primary_star, rent_history, renter_fields, select_field, tel_href, text_field,
-  upload_button,
+  Answer, billing_label, date_value, money_field, num_value, phone_fields, phone_label_tag,
+  primary_star, rent_history, renter_fields, select_field, tel_href, text_field, upload_button,
 };
+use crate::{t, tr};
 
 /// After a delete: remove the files it left behind from storage.
-async fn delete_files(
-  cx: &Cx,
-  deleted: std::result::Result<(String, Vec<String>), String>,
-) -> Answer {
-  let (summary, keys) = deleted?;
+async fn delete_files(cx: &Cx, deleted: std::result::Result<(Msg, Vec<String>), Msg>) -> Answer {
+  let (summary, keys) = deleted.map_err(|e| e.text(cx))?;
   let state = context::<AppState>(cx);
   if let Some(storage) = &state.config.storage {
     storage.delete_all(&state.http, &keys).await;
   }
-  Ok(summary)
+  Ok(summary.text(cx))
 }
 
 #[procedure]
@@ -83,14 +81,16 @@ async fn update_renter_proc(
     notes,
     opening_balance,
   };
-  Ok(rooms::update_renter(db, Actor::from_viewer(viewer), id, &input).await)
+  let done = rooms::update_renter(db, Actor::from_viewer(viewer), id, &input).await;
+  Ok(shown(cx, done))
 }
 
 #[procedure]
 async fn delete_renter_proc(cx: &Cx, id: i32) -> Result<Answer> {
   let viewer = require_admin(cx).await?;
   let db = &context::<AppState>(cx).db;
-  Ok(rooms::delete_renter(db, Actor::from_viewer(viewer), id).await)
+  let done = rooms::delete_renter(db, Actor::from_viewer(viewer), id).await;
+  Ok(shown(cx, done))
 }
 
 #[procedure]
@@ -108,7 +108,8 @@ async fn add_phone_proc(
     label,
     is_primary,
   };
-  Ok(rooms::add_phone(db, Actor::from_viewer(viewer), renter_id, &input).await)
+  let done = rooms::add_phone(db, Actor::from_viewer(viewer), renter_id, &input).await;
+  Ok(shown(cx, done))
 }
 
 #[procedure]
@@ -126,14 +127,16 @@ async fn update_phone_proc(
     label,
     is_primary,
   };
-  Ok(rooms::update_phone(db, Actor::from_viewer(viewer), id, &input).await)
+  let done = rooms::update_phone(db, Actor::from_viewer(viewer), id, &input).await;
+  Ok(shown(cx, done))
 }
 
 #[procedure]
 async fn set_primary_phone_proc(cx: &Cx, id: i32) -> Result<Answer> {
   let viewer = require_adder(cx).await?;
   let db = &context::<AppState>(cx).db;
-  Ok(rooms::set_primary_phone(db, Actor::from_viewer(viewer), id).await)
+  let done = rooms::set_primary_phone(db, Actor::from_viewer(viewer), id).await;
+  Ok(shown(cx, done))
 }
 
 /// Adders too: a number is part of the profile, which they can also clear with
@@ -142,7 +145,8 @@ async fn set_primary_phone_proc(cx: &Cx, id: i32) -> Result<Answer> {
 async fn delete_phone_proc(cx: &Cx, id: i32) -> Result<Answer> {
   let viewer = require_adder(cx).await?;
   let db = &context::<AppState>(cx).db;
-  Ok(rooms::delete_phone(db, Actor::from_viewer(viewer), id).await)
+  let done = rooms::delete_phone(db, Actor::from_viewer(viewer), id).await;
+  Ok(shown(cx, done))
 }
 
 #[procedure]
@@ -160,11 +164,8 @@ async fn add_document_proc(
     label,
     number,
   };
-  Ok(
-    rooms::add_document(db, Actor::from_viewer(viewer), renter_id, &input)
-      .await
-      .map(|summary| format!("{summary}. Now add its photos or PDF.")),
-  )
+  let done = rooms::add_document(db, Actor::from_viewer(viewer), renter_id, &input).await;
+  Ok(shown(cx, done).map(|done| tr!(cx, document_added_next, done)))
 }
 
 #[procedure]
@@ -194,25 +195,25 @@ async fn add_adjustment_proc(
 ) -> Result<Answer> {
   let viewer = require_adder(cx).await?;
   let db = &context::<AppState>(cx).db;
-  Ok(
-    rooms::add_adjustment(
-      db,
-      Actor::from_viewer(viewer),
-      renter_id,
-      &month,
-      &kind,
-      &amount,
-      &reason,
-    )
-    .await,
+  let done = rooms::add_adjustment(
+    db,
+    Actor::from_viewer(viewer),
+    renter_id,
+    &month,
+    &kind,
+    &amount,
+    &reason,
   )
+  .await;
+  Ok(shown(cx, done))
 }
 
 #[procedure]
 async fn delete_adjustment_proc(cx: &Cx, id: i32) -> Result<Answer> {
   let viewer = require_admin(cx).await?;
   let db = &context::<AppState>(cx).db;
-  Ok(rooms::delete_adjustment(db, Actor::from_viewer(viewer), id).await)
+  let done = rooms::delete_adjustment(db, Actor::from_viewer(viewer), id).await;
+  Ok(shown(cx, done))
 }
 
 /// Most months listed under "Months not fully paid".
@@ -233,23 +234,24 @@ fn due_months(ledger: &RenterLedger) -> Vec<&MonthLedger> {
 }
 
 /// `₹2,000 unpaid`, `₹500 left of ₹2,000`.
-fn due_text(month: &MonthLedger) -> String {
+fn due_text(cx: &Cx, month: &MonthLedger) -> String {
   if month.paid > 0 {
-    format!(
-      "{} left of {}",
-      inr(month.expected - month.paid),
-      inr(month.expected)
+    tr!(
+      cx,
+      renter_due_left,
+      left: inr(month.expected - month.paid),
+      total: inr(month.expected),
     )
   } else {
-    format!("{} unpaid", inr(month.expected))
+    tr!(cx, renter_due_unpaid, amount: inr(month.expected))
   }
 }
 
-fn name_of(names: &HashMap<String, String>, user_id: &str) -> String {
+fn name_of(cx: &Cx, names: &HashMap<String, String>, user_id: &str) -> String {
   names
     .get(user_id)
     .cloned()
-    .unwrap_or_else(|| "someone".to_owned())
+    .unwrap_or_else(|| tr!(cx, renter_added_someone))
 }
 
 fn file_url(id: i32) -> String {
@@ -290,7 +292,7 @@ pub async fn renter_panel(
   };
   let (error, detail) = match loaded {
     Ok(d) => (None, d),
-    Err(e) => (Some(e), None),
+    Err(e) => (Some(e.text(cx)), None),
   };
   let log = if detail.is_some() {
     rooms::activity(db, ActivityScope::Renter(id), 10)
@@ -372,28 +374,31 @@ pub async fn renter_panel(
   let df_title = signal(cx, String::new);
 
   let Some(detail) = detail else {
+    let load_failed = tr!(cx, renter_load_failed);
+    let pick_title = tr!(cx, renter_pick);
+    let pick_hint = tr!(cx, renter_pick.hint);
+    let none_title = tr!(cx, renter_none);
+    let none_hint = tr!(cx, renter_none.hint);
     return Ok(
       view! {
         <div class="rounded-xl border bg-card shadow-xs">
             if let Some(error) = &error {
                 empty(
                     icon_data: iconify_icon!("lucide:triangle-alert"),
-                    title: "Couldn't load the renter",
+                    title: &load_failed,
                     description: Some(error.as_str())
                 )
             } else if id == 0 {
                 empty(
                     icon_data: iconify_icon!("lucide:id-card"),
-                    title: "Pick a renter",
-                    description: Some(
-                        "Their details, documents and where they have lived show here.",
-                    )
+                    title: &pick_title,
+                    description: Some(pick_hint.as_str())
                 )
             } else {
                 empty(
                     icon_data: iconify_icon!("lucide:search-x"),
-                    title: "Renter not found",
-                    description: Some("They may have been deleted.")
+                    title: &none_title,
+                    description: Some(none_hint.as_str())
                 )
             }
         </div>
@@ -404,17 +409,17 @@ pub async fn renter_panel(
 
   let renter = detail.renter.clone();
   let age = current_age(&renter, today());
-  let mut facts: Vec<(&str, String)> = Vec::new();
+  let mut facts: Vec<(String, String)> = Vec::new();
   if let Some(dob) = renter.dob {
-    facts.push(("Born", date_label(dob)));
+    facts.push((tr!(cx, renter_born), date_label(cx, dob)));
   }
   if let Some(age) = age {
     facts.push((
-      "Age",
+      tr!(cx, field_age),
       if renter.dob.is_some() {
         format!("{age}")
       } else {
-        format!("about {age}")
+        tr!(cx, renter_about_age, age)
       },
     ));
   }
@@ -425,19 +430,20 @@ pub async fn renter_panel(
     .map(|s| s.room_code.clone())
     .collect();
   let subtitle = if current_rooms.is_empty() {
-    "Not living here now".to_owned()
+    tr!(cx, renter_not_here)
   } else {
-    format!("Room {}", current_rooms.join(", "))
+    tr!(cx, room_name, code: current_rooms.join(", "))
   };
-  let added = format!(
-    "Added by {} on {}",
-    name_of(&names, &renter.created_by),
-    date_label(renter.created_at.date_naive())
+  let added = tr!(
+    cx,
+    renter_added_by,
+    name: name_of(cx, &names, &renter.created_by),
+    date: date_label(cx, renter.created_at.date_naive()),
   );
   let photo_src = detail.photo.as_ref().map(|p| file_url(p.id));
   let photo_id = detail.photo.as_ref().map(|p| p.id).unwrap_or(0);
   let upload_photo = format!("/api/rooms/upload?renter={id}");
-  let photo_title = format!("Photo of {}", renter.name);
+  let photo_title = tr!(cx, renter_photo_of, name: renter.name.as_str());
   let primary_phone = detail.phones.iter().find(|p| p.is_primary).cloned();
   let no_phones = detail.phones.is_empty();
   let can_add_phone = can_manage && detail.phones.len() < PHONES_PER_RENTER;
@@ -464,54 +470,88 @@ pub async fn renter_panel(
   let month_j = month_now.clone();
   let ledger = &detail.ledger;
   let (balance_title, balance_tone) = match ledger.balance {
-    0 => ("Settled", "text-foreground"),
-    b if b > 0 => ("Due (बकाया)", "text-amber-700 dark:text-amber-300"),
-    _ => ("Advance credit", "text-emerald-700 dark:text-emerald-300"),
+    0 => (tr!(cx, renter_settled), "text-foreground"),
+    b if b > 0 => (tr!(cx, renter_due), "text-amber-700 dark:text-amber-300"),
+    _ => (
+      tr!(cx, fig_advance),
+      "text-emerald-700 dark:text-emerald-300",
+    ),
   };
   let balance_text = inr(ledger.balance.abs());
-  let balance_until = format!("Up to {}", month_label(&month_now));
-  let mut totals: Vec<(&str, String)> = Vec::new();
+  let balance_until = tr!(cx, renter_up_to, month: month_label(cx, &month_now));
+  let mut totals: Vec<(String, String)> = Vec::new();
   if ledger.opening_balance != 0 {
-    totals.push(("Opening balance", inr(ledger.opening_balance)));
+    totals.push((
+      tr!(cx, rooms_field, what: "opening_balance"),
+      inr(ledger.opening_balance),
+    ));
   }
-  totals.push(("Charged", inr(ledger.total_charged)));
-  totals.push(("Paid", inr(ledger.total_paid)));
+  totals.push((tr!(cx, renter_charged), inr(ledger.total_charged)));
+  totals.push((tr!(cx, renter_paid), inr(ledger.total_paid)));
   if ledger.pending_paid > 0 {
-    totals.push(("Paid, awaiting approval", inr(ledger.pending_paid)));
+    totals.push((tr!(cx, renter_paid_pending), inr(ledger.pending_paid)));
   }
   let mut due: Vec<(String, String)> = due_months(ledger)
     .into_iter()
-    .map(|m| (month_short(&m.month), due_text(m)))
+    .map(|m| (short_month_label(cx, &m.month), due_text(cx, m)))
     .collect();
   let more_due = due.len().saturating_sub(DUE_MONTHS);
   due.truncate(DUE_MONTHS);
-  let adjustment_kinds: Vec<(String, String)> = [
-    (
-      AdjustmentKind::Override,
-      "Rent override: replaces one month's rent",
-    ),
-    (
-      AdjustmentKind::Adjustment,
-      "Signed adjustment: extra charge or waiver",
-    ),
-  ]
-  .map(|(kind, text)| (kind.slug().to_owned(), text.to_owned()))
-  .to_vec();
+  let adjustment_kinds: Vec<(String, String)> =
+    [AdjustmentKind::Override, AdjustmentKind::Adjustment]
+      .map(|kind| {
+        let kind = kind.slug();
+        (kind.to_owned(), tr!(cx, adjustment_choice, kind))
+      })
+      .to_vec();
   let can_delete = is_admin && detail.can_delete();
-  let delete_blocked = format!(
-    "Cannot delete {}: they have {}. Renters who have been allotted a room or have payments, adjustments, documents, photos or a non-zero opening balance cannot be deleted to prevent data loss.",
-    renter.name,
-    detail.delete_blockers.join(", ")
+  let delete_blocked = tr!(
+    cx,
+    renter_delete_blocked,
+    name: renter.name.as_str(),
+    list: Msg::join(detail.delete_blockers.clone()).text(cx),
   );
   let photo_text = if photo_id > 0 {
-    "Change photo"
+    tr!(cx, renter_photo_change)
   } else {
-    "Add photo"
+    tr!(cx, renter_photo_add)
   };
+  // Texts passed as `&str` props or captured by the buttons.
+  let l_their_photo = tr!(cx, renter_their_photo);
+  let l_primary = tr!(cx, field_primary);
+  let l_primary_failed = tr!(cx, phone_primary_failed);
+  let l_add_file = tr!(cx, file_add);
+  let l_add_page = tr!(cx, file_add_page);
+  let l_save = tr!(cx, common_save);
+  let l_renter_updated = tr!(cx, renter_updated);
+  let l_add = tr!(cx, common_add);
+  let l_phone_added = tr!(cx, phone_added);
+  let l_phone_updated = tr!(cx, phone_updated);
+  let l_remove = tr!(cx, common_remove);
+  let l_phone_removed = tr!(cx, phone_removed);
+  let l_remove_failed = tr!(cx, users_remove_failed);
+  let l_adjustment_added = tr!(cx, adjustment_added);
+  let l_kind = tr!(cx, holds_kind);
+  let l_month = tr!(cx, adjustment_month);
+  let l_amount = tr!(cx, record_field, field: "amount");
+  let l_reason = tr!(cx, rooms_field, what: "reason");
+  let l_reason_example = tr!(cx, adjustment_reason_hint);
+  let l_delete = tr!(cx, common_delete);
+  let l_adjustment_deleted = tr!(cx, adjustment_deleted);
+  let l_delete_failed = tr!(cx, common_delete_failed);
+  let l_document_added = tr!(cx, document_added);
+  let l_type = tr!(cx, record_field, field: "type");
+  let l_document_name = tr!(cx, document_name);
+  let l_document_example = tr!(cx, document_name.placeholder);
+  let l_number = tr!(cx, rooms_field, what: "number");
+  let l_number_hint = tr!(cx, document_number_hint);
+  let l_document_deleted = tr!(cx, document_deleted);
+  let l_file_removed = tr!(cx, file_removed);
+  let l_renter_deleted = tr!(cx, renter_deleted);
   let menu = element_id(cx);
   let doc_types: Vec<(String, String)> = DocumentType::ALL
     .iter()
-    .map(|t| (t.slug().to_owned(), t.label().to_owned()))
+    .map(|t| (t.slug().to_owned(), tr!(cx, document_type, kind: t.slug())))
     .collect();
 
   Ok(view! {
@@ -524,11 +564,11 @@ pub async fn renter_panel(
                     target="_blank"
                     rel="noopener"
                     class="shrink-0"
-                    title="Open photo"
+                    title=(t!(renter_photo_open))
                 >
                     <img
                         src=(src)
-                        alt=(format!("Photo of {}", renter.name))
+                        alt=(&photo_title)
                         class="size-16 rounded-xl border bg-muted object-cover"
                     >
                 </a>
@@ -568,7 +608,7 @@ pub async fn renter_panel(
                     dropdown_menu_trigger(
                         target: &menu,
                         attrs: attributes! {
-                            aria-label="Renter actions"
+                            aria-label=(t!(renter_actions))
                             class=(topcoat::view::class!(
                                 button_variants(ButtonVariant::Ghost, ButtonSize::Icon),
                                 "[&]:size-8 shrink-0",
@@ -600,7 +640,7 @@ pub async fn renter_panel(
                                 })
                             },
                             icon(data: iconify_icon!("lucide:pencil"))
-                            "Edit details"
+                            (t!(renter_edit))
                         )
                         if is_admin && photo_id > 0 {
                             dropdown_menu_item(
@@ -608,12 +648,12 @@ pub async fn renter_panel(
                                 attrs: attributes! {
                                     @click=$(|_e: Event| {
                                         df_id.set(photo_id);
-                                        df_title.set("their photo".to_owned());
+                                        df_title.set(l_their_photo.clone());
                                         df_open.set(true);
                                     })
                                 },
                                 icon(data: iconify_icon!("lucide:image-off"))
-                                "Remove photo"
+                                (t!(renter_photo_remove))
                             )
                         }
                         if can_delete {
@@ -625,7 +665,7 @@ pub async fn renter_panel(
                                     @click=$(|_e: Event| x_open.set(true))
                                 },
                                 icon(data: iconify_icon!("lucide:trash-2"))
-                                "Delete renter"
+                                (t!(renter_delete))
                             )
                         }
                     )
@@ -636,7 +676,7 @@ pub async fn renter_panel(
             <dl class="grid grid-cols-2 gap-3">
                 for (title, value) in &facts {
                     <div class="flex flex-col">
-                        <dt class="text-xs text-muted-foreground">(*title)</dt>
+                        <dt class="text-xs text-muted-foreground">(title)</dt>
                         <dd class="text-sm font-medium tabular-nums">(value)</dd>
                     </div>
                 }
@@ -665,7 +705,7 @@ pub async fn renter_panel(
                         url: &upload_photo,
                         mode: "photo",
                         title: &photo_title,
-                        text: photo_text,
+                        text: &photo_text,
                         small: true
                     )
                 }
@@ -687,13 +727,11 @@ pub async fn renter_panel(
                         data: iconify_icon!("lucide:id-card"),
                         attrs: attributes! { class="size-4" }
                     )
-                    "Add document"
+                    (t!(document_add))
                 )
             </div>
             if !storage_ready {
-                <p class="text-xs text-muted-foreground">
-                    "File storage isn't set up on this server, so photos and files can't be uploaded."
-                </p>
+                <p class="text-xs text-muted-foreground">(t!(renter_no_storage))</p>
             }
         }
         <p class="text-xs text-muted-foreground">(&added)</p>
@@ -701,7 +739,7 @@ pub async fn renter_panel(
         // ---- Phone numbers ----
         <section class="flex flex-col gap-2">
             <div class="flex items-center justify-between gap-2">
-                <h3 class="text-sm font-semibold">"Phone numbers"</h3>
+                <h3 class="text-sm font-semibold">(t!(renter_phones))</h3>
                 if can_add_phone {
                     button(
                         variant: ButtonVariant::Outline,
@@ -722,7 +760,7 @@ pub async fn renter_panel(
                             data: iconify_icon!("lucide:plus"),
                             attrs: attributes! { class="size-3.5" }
                         )
-                        "Add phone"
+                        (t!(phone_add))
                     )
                 }
             </div>
@@ -730,7 +768,7 @@ pub async fn renter_panel(
                 <p
                     class="rounded-lg border border-dashed px-3 py-4 text-center text-sm text-muted-foreground"
                 >
-                    "No phone numbers yet."
+                    (t!(renter_no_phones))
                 </p>
             } else {
                 <ul class="flex flex-col divide-y rounded-lg border">
@@ -766,7 +804,7 @@ pub async fn renter_panel(
                                     <span
                                         class="rounded-md border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-xs text-amber-800 dark:text-amber-300"
                                     >
-                                        "Primary"
+                                        (t!(phone_primary))
                                     </span>
                                 }
                                 if let Some(text) = &phone.label {
@@ -781,15 +819,15 @@ pub async fn renter_panel(
                                             size: ButtonSize::Icon,
                                             attrs: attributes! {
                                                 type="button"
-                                                aria-label="Set as primary"
-                                                title="Set as primary"
+                                                aria-label=(t!(field_set_primary))
+                                                title=(t!(field_set_primary))
                                                 class="[&]:size-8 text-muted-foreground hover:text-amber-500"
                                                 :disabled=$(ps_busy.get())
                                                 @click=(submit!(
                                                     (ps_busy, ps_busy, toast, version)
                                                     set_primary_phone_proc(phone_id);
-                                                    ok "Primary number";
-                                                    failed "Could not set as primary"
+                                                    ok l_primary;
+                                                    failed l_primary_failed
                                                 ))
                                             },
                                             icon(
@@ -803,8 +841,8 @@ pub async fn renter_panel(
                                         size: ButtonSize::Icon,
                                         attrs: attributes! {
                                             type="button"
-                                            aria-label="Edit phone"
-                                            title="Edit"
+                                            aria-label=(t!(phone_edit))
+                                            title=(t!(common_edit))
                                             class="[&]:size-8 text-muted-foreground"
                                             @click=$(|_e: Event| {
                                                 p_id.set(phone_id);
@@ -826,8 +864,8 @@ pub async fn renter_panel(
                                         size: ButtonSize::Icon,
                                         attrs: attributes! {
                                             type="button"
-                                            aria-label="Remove phone"
-                                            title="Remove"
+                                            aria-label=(t!(phone_remove))
+                                            title=(t!(common_remove))
                                             class="[&]:size-8 text-muted-foreground hover:text-destructive"
                                             @click=$(|_e: Event| {
                                                 pd_id.set(phone_id);
@@ -850,12 +888,12 @@ pub async fn renter_panel(
 
         // ---- Billing ----
         <section class="flex flex-col gap-2">
-            <h3 class="text-sm font-semibold">"Billing & dues"</h3>
+            <h3 class="text-sm font-semibold">(t!(renter_billing))</h3>
             <div class="flex flex-col gap-3 rounded-lg border bg-background/60 p-3">
                 <div class="flex items-end justify-between gap-3">
                     <div class="flex flex-col">
                         <span class="text-xs text-muted-foreground">
-                            (balance_title)
+                            (&balance_title)
                         </span>
                         <span
                             class=(format!(
@@ -870,7 +908,7 @@ pub async fn renter_panel(
                 <dl class="grid grid-cols-2 gap-3">
                     for (title, value) in &totals {
                         <div class="flex flex-col">
-                            <dt class="text-xs text-muted-foreground">(*title)</dt>
+                            <dt class="text-xs text-muted-foreground">(title)</dt>
                             <dd class="text-sm font-medium tabular-nums">(value)</dd>
                         </div>
                     }
@@ -878,7 +916,7 @@ pub async fn renter_panel(
                 if !due.is_empty() {
                     <div class="flex flex-col gap-1 border-t pt-3">
                         <span class="text-xs text-muted-foreground">
-                            "Months not fully paid"
+                            (t!(renter_due_months))
                         </span>
                         <ul class="flex flex-col gap-0.5 text-sm tabular-nums">
                             for (month, left) in &due {
@@ -892,9 +930,7 @@ pub async fn renter_panel(
                         </ul>
                         if more_due > 0 {
                             <span class="text-xs text-muted-foreground">
-                                "and "
-                                (more_due)
-                                " earlier"
+                                (t!(renter_due_more, count: more_due))
                             </span>
                         }
                     </div>
@@ -905,7 +941,7 @@ pub async fn renter_panel(
         // ---- Overrides and adjustments ----
         <section class="flex flex-col gap-2">
             <div class="flex items-center justify-between gap-2">
-                <h3 class="text-sm font-semibold">"Overrides & adjustments"</h3>
+                <h3 class="text-sm font-semibold">(t!(renter_adjustments))</h3>
                 if can_manage {
                     button(
                         variant: ButtonVariant::Outline,
@@ -926,7 +962,7 @@ pub async fn renter_panel(
                             data: iconify_icon!("lucide:plus"),
                             attrs: attributes! { class="size-3.5" }
                         )
-                        "Add adjustment"
+                        (t!(adjustment_add))
                     )
                 }
             </div>
@@ -934,15 +970,15 @@ pub async fn renter_panel(
                 <p
                     class="rounded-lg border border-dashed px-3 py-4 text-center text-sm text-muted-foreground"
                 >
-                    "None. Rent is charged as agreed."
+                    (t!(renter_no_adjustments))
                 </p>
             } else {
                 <ul class="flex flex-col divide-y rounded-lg border">
                     #[key(adjustment.id)]
                     for adjustment in &detail.adjustments {
                         let adjustment_id = adjustment.id;
-                        let month = month_short(&adjustment.month);
-                        let kind = adjustment.kind.label();
+                        let month = short_month_label(cx, &adjustment.month);
+                        let kind = tr!(cx, adjustment_kind, kind: adjustment.kind.slug());
                         let (amount, tone) = match adjustment.kind {
                             AdjustmentKind::Override => {
                                 (inr(adjustment.amount.into()), "text-foreground")
@@ -960,7 +996,13 @@ pub async fn renter_panel(
                                 )
                             }
                         };
-                        let delete_title = format!("{kind} {amount} for {month}");
+                        let delete_title = tr!(
+                            cx,
+                            adjustment_summary,
+                            kind: adjustment.kind.slug(),
+                            amount: amount.as_str(),
+                            month: month.as_str(),
+                        );
                         <li class="flex items-center gap-2 px-3 py-2">
                             <div class="flex min-w-0 flex-1 flex-col gap-0.5">
                                 <div class="flex flex-wrap items-center gap-2">
@@ -970,7 +1012,7 @@ pub async fn renter_panel(
                                     <span
                                         class="rounded-md border px-1.5 py-0.5 text-xs text-muted-foreground"
                                     >
-                                        (kind)
+                                        (&kind)
                                     </span>
                                 </div>
                                 if let Some(reason) = &adjustment.reason {
@@ -994,8 +1036,8 @@ pub async fn renter_panel(
                                     size: ButtonSize::Icon,
                                     attrs: attributes! {
                                         type="button"
-                                        aria-label="Delete adjustment"
-                                        title="Delete adjustment"
+                                        aria-label=(t!(adjustment_delete))
+                                        title=(t!(adjustment_delete))
                                         class="[&]:size-8 text-muted-foreground hover:text-destructive"
                                         @click=$(|_e: Event| {
                                             jd_id.set(adjustment_id);
@@ -1017,18 +1059,21 @@ pub async fn renter_panel(
 
         // ---- Documents ----
         <section class="flex flex-col gap-2">
-            <h3 class="text-sm font-semibold">"Documents"</h3>
+            <h3 class="text-sm font-semibold">
+                (t!(audit_entity, entity: "document"))
+            </h3>
             if detail.documents.is_empty() {
                 <p
                     class="rounded-lg border border-dashed px-3 py-4 text-center text-sm text-muted-foreground"
                 >
-                    "No documents yet."
+                    (t!(renter_no_documents))
                 </p>
             } else {
                 <ul class="flex flex-col gap-3">
                     #[key(doc.doc.id)]
                     for doc in &detail.documents {
-                        let title = document_title(
+                        let title = document_name(
+                            cx,
                             doc.doc.doc_type,
                             doc.doc.label.as_deref(),
                         );
@@ -1037,11 +1082,17 @@ pub async fn renter_panel(
                         let upload_url = format!(
                             "/api/rooms/upload?renter={id}&document={doc_id}",
                         );
-                        let upload_title = format!("{title} of {}", renter.name);
-                        let by = format!(
-                            "Added by {} on {}",
-                            name_of(&names, &doc.doc.created_by),
-                            date_label(doc.doc.created_at.date_naive()),
+                        let upload_title = tr!(
+                            cx,
+                            document_of,
+                            title: title.as_str(),
+                            name: renter.name.as_str(),
+                        );
+                        let by = tr!(
+                            cx,
+                            renter_added_by,
+                            name: name_of(cx, &names, &doc.doc.created_by),
+                            date: date_label(cx, doc.doc.created_at.date_naive()),
                         );
                         let full = doc.files.len() as u64 >= rooms::FILES_PER_DOCUMENT;
                         <li
@@ -1071,8 +1122,8 @@ pub async fn renter_panel(
                                         size: ButtonSize::Icon,
                                         attrs: attributes! {
                                             type="button"
-                                            aria-label="Delete document"
-                                            title="Delete document"
+                                            aria-label=(t!(document_delete))
+                                            title=(t!(document_delete))
                                             class="[&]:size-8 text-muted-foreground hover:text-destructive"
                                             @click=$(|_e: Event| {
                                                 dd_id.set(doc_id);
@@ -1093,7 +1144,7 @@ pub async fn renter_panel(
                                     for f in &doc.files {
                                         let url = file_url(f.id);
                                         let fid = f.id;
-                                        let file_title = format!("a file of {title}");
+                                        let file_title = tr!(cx, file_of, title: title.as_str());
                                         let is_pdf = f.content_type == "application/pdf";
                                         let size = size_label(f.size_bytes);
                                         <div class="group relative">
@@ -1102,7 +1153,7 @@ pub async fn renter_panel(
                                                 target="_blank"
                                                 rel="noopener"
                                                 class="block overflow-hidden rounded-md border bg-muted"
-                                                title=(format!("Open ({size})"))
+                                                title=(t!(file_open, size: size.as_str()))
                                             >
                                                 if is_pdf {
                                                     <span
@@ -1129,8 +1180,8 @@ pub async fn renter_panel(
                                             if is_admin {
                                                 <button
                                                     type="button"
-                                                    aria-label="Remove file"
-                                                    title="Remove file"
+                                                    aria-label=(t!(file_remove))
+                                                    title=(t!(file_remove))
                                                     class="absolute top-1 right-1 inline-flex size-6 cursor-pointer items-center justify-center rounded-full bg-background/90 text-muted-foreground shadow-sm hover:text-destructive"
                                                     @click=$(|_e: Event| {
                                                         df_id.set(fid);
@@ -1157,9 +1208,9 @@ pub async fn renter_panel(
                                                 mode: "doc",
                                                 title: &upload_title,
                                                 text: if doc.files.is_empty() {
-                                                    "Add photo or PDF"
+                                                    &l_add_file
                                                 } else {
-                                                    "Add another page"
+                                                    &l_add_page
                                                 },
                                                 small: true
                                             )
@@ -1175,28 +1226,26 @@ pub async fn renter_panel(
 
         // ---- Stays ----
         <section class="flex flex-col gap-2">
-            <h3 class="text-sm font-semibold">"Stays"</h3>
+            <h3 class="text-sm font-semibold">(t!(audit_entity, entity: "stay"))</h3>
             if detail.stays.is_empty() {
                 <p
                     class="rounded-lg border border-dashed px-3 py-4 text-center text-sm text-muted-foreground"
                 >
-                    "Not assigned to a room yet. Pick a vacant room on the Plan and add them there."
+                    (t!(renter_no_stays))
                 </p>
             } else {
                 <ul class="flex flex-col divide-y rounded-lg border">
                     #[key(stay.id)]
                     for stay in &detail.stays {
                         let code = stay.room_code.clone();
-                        let period = period_label(stay.start_date, stay.end_date);
-                        let rent = format!(
-                            "{}/mo",
-                            inr(
-                                effective_stay_rent(stay, &detail.rent_changes, &month_now).into(
-
-                                ),
-                            ),
+                        let period = period_text(cx, stay.start_date, stay.end_date);
+                        let rent_now = effective_stay_rent(
+                            stay,
+                            &detail.rent_changes,
+                            &month_now,
                         );
-                        let billing = billing_label(stay);
+                        let rent = tr!(cx, rent_per_month, amount: inr(rent_now.into()));
+                        let billing = billing_label(cx, stay);
                         let changes: Vec<tenancy_rent_changes::Model> = detail
                             .rent_changes
                             .iter()
@@ -1212,7 +1261,7 @@ pub async fn renter_panel(
                                 } else {
                                     "inline-flex min-w-11 cursor-pointer justify-center rounded-md border px-2 py-1 text-sm font-semibold tabular-nums hover:bg-muted"
                                 })
-                                title="Open room"
+                                title=(t!(renter_open_room))
                                 @click=$(|_e: Event| {
                                     room_sel.set(code.clone());
                                     mode.set("plan".to_owned());
@@ -1245,7 +1294,7 @@ pub async fn renter_panel(
         </section>
 
         <section class="flex flex-col gap-2">
-            <h3 class="text-sm font-semibold">"Recent changes"</h3>
+            <h3 class="text-sm font-semibold">(t!(activity_recent))</h3>
             activity_list(entries: &log, names: &names, compact: true)
         </section>
 
@@ -1261,11 +1310,11 @@ pub async fn renter_panel(
                         data: iconify_icon!("lucide:triangle-alert"),
                         attrs: attributes! { class="size-4" }
                     )
-                    "Danger zone"
+                    (t!(renter_danger))
                 </h3>
                 if can_delete {
                     <p class="text-sm text-muted-foreground">
-                        "No stays, payments, adjustments or documents are linked to this renter. Deleting permanently removes their profile."
+                        (t!(renter_danger.text))
                     </p>
                     button(
                         variant: ButtonVariant::Destructive,
@@ -1279,7 +1328,7 @@ pub async fn renter_panel(
                             data: iconify_icon!("lucide:trash-2"),
                             attrs: attributes! { class="size-4" }
                         )
-                        "Delete renter"
+                        (t!(renter_delete))
                     )
                 } else {
                     <p
@@ -1301,7 +1350,7 @@ pub async fn renter_panel(
                             data: iconify_icon!("lucide:trash-2"),
                             attrs: attributes! { class="size-4" }
                         )
-                        "Delete renter"
+                        (t!(renter_delete))
                     )
                 }
             </section>
@@ -1320,11 +1369,9 @@ pub async fn renter_panel(
         saving: &e_saving,
         error: Some(&e_error),
         wide: true,
-        title: view! { "Edit details" },
-        description: view! {
-            "Only the name is needed. With a date of birth the age is worked out from it."
-        },
-        submit_text: "Save",
+        title: view! { (t!(renter_edit)) },
+        description: view! { (t!(renter_edit.text)) },
+        submit_text: &l_save,
         glyph: Some(iconify_icon!("lucide:check")),
         submit: attributes! {
             @click=(submit!(
@@ -1340,7 +1387,7 @@ pub async fn renter_panel(
                     e_opening.get(),
                     e_notes.get()
                 );
-                ok "Renter updated";
+                ok l_renter_updated;
                 error e_error
             ))
         },
@@ -1361,12 +1408,12 @@ pub async fn renter_panel(
                         </span>
                     }
                     <div class="flex flex-col gap-1.5">
-                        <span class="text-sm font-medium">"Photo"</span>
+                        <span class="text-sm font-medium">(t!(renter_photo))</span>
                         upload_button(
                             url: &upload_photo,
                             mode: "photo",
                             title: &photo_title,
-                            text: photo_text,
+                            text: &photo_text,
                             small: true
                         )
                     </div>
@@ -1393,17 +1440,15 @@ pub async fn renter_panel(
             open: &pa_open,
             saving: &p_saving,
             error: Some(&p_error),
-            title: view! { "Add a phone number" },
-            description: view! {
-                "Theirs or a family member's. The primary number is the one shown in lists."
-            },
-            submit_text: "Add",
+            title: view! { (t!(phone_add.title)) },
+            description: view! { (t!(phone_add.text)) },
+            submit_text: &l_add,
             glyph: Some(iconify_icon!("lucide:check")),
             submit: attributes! {
                 @click=(submit!(
                     (pa_open, p_saving, toast, version)
                     add_phone_proc(id, p_phone.get(), p_label.get(), p_primary.get());
-                    ok "Phone added";
+                    ok l_phone_added;
                     error p_error
                 ))
             },
@@ -1422,9 +1467,9 @@ pub async fn renter_panel(
             open: &pe_open,
             saving: &p_saving,
             error: Some(&p_error),
-            title: view! { "Edit phone number" },
-            description: view! { "The primary number is the one shown in lists." },
-            submit_text: "Save",
+            title: view! { (t!(phone_edit.title)) },
+            description: view! { (t!(phone_edit.text)) },
+            submit_text: &l_save,
             glyph: Some(iconify_icon!("lucide:check")),
             submit: attributes! {
                 @click=(submit!(
@@ -1435,7 +1480,7 @@ pub async fn renter_panel(
                         p_label.get(),
                         p_primary.get()
                     );
-                    ok "Phone updated";
+                    ok l_phone_updated;
                     error p_error
                 ))
             },
@@ -1455,19 +1500,19 @@ pub async fn renter_panel(
             saving: &pd_saving,
             alert: true,
             tone: Tone::Danger,
-            title: view! { "Remove this phone number?" },
+            title: view! { (t!(phone_remove.title)) },
             description: view! {
                 <span class="font-medium text-foreground">$(pd_title.get())</span>
-                ". If it is the primary number, the next one takes its place."
+                (t!(phone_remove.text))
             },
-            submit_text: "Remove",
+            submit_text: &l_remove,
             glyph: Some(iconify_icon!("lucide:trash-2")),
             submit: attributes! {
                 @click=(submit!(
                     (pd_open, pd_saving, toast, version)
                     delete_phone_proc(pd_id.get());
-                    ok "Phone removed";
-                    failed "Could not remove"
+                    ok l_phone_removed;
+                    failed l_remove_failed
                 ))
             }
         )
@@ -1479,11 +1524,9 @@ pub async fn renter_panel(
         open: &j_open,
         saving: &j_saving,
         error: Some(&j_error),
-        title: view! { "Add adjustment" },
-        description: view! {
-            "A one-off change to what they owe for a month. For a lasting change, use Change rent on their room."
-        },
-        submit_text: "Add",
+        title: view! { (t!(adjustment_add)) },
+        description: view! { (t!(adjustment_add.text)) },
+        submit_text: &l_add,
         glyph: Some(iconify_icon!("lucide:check")),
         submit: attributes! {
             @click=(submit!(
@@ -1495,21 +1538,21 @@ pub async fn renter_panel(
                     j_amount.get(),
                     j_reason.get()
                 );
-                ok "Adjustment added";
+                ok l_adjustment_added;
                 error j_error
             ))
         },
         <div class="flex flex-col gap-4">
             select_field(
                 id: "adjustment-kind",
-                title: "Kind",
+                title: &l_kind,
                 value: &j_kind,
                 options: &adjustment_kinds
             )
             <div class="grid grid-cols-2 gap-3">
                 text_field(
                     id: "adjustment-month",
-                    title: "Month",
+                    title: &l_month,
                     value: &j_month,
                     kind: Some("month"),
                     placeholder: Some("YYYY-MM"),
@@ -1517,7 +1560,7 @@ pub async fn renter_panel(
                 )
                 money_field(
                     id: "adjustment-amount",
-                    title: "Amount",
+                    title: &l_amount,
                     value: &j_amount,
                     required: true,
                     signed: true
@@ -1525,17 +1568,17 @@ pub async fn renter_panel(
             </div>
             <p class="text-xs text-muted-foreground">
                 <span :hidden=$(j_kind.get() != "override")>
-                    "The whole rent for that month, for all their rooms together. ₹0 waives it."
+                    (t!(adjustment_hint, kind: "override"))
                 </span>
                 <span :hidden=$(j_kind.get() == "override")>
-                    "On top of the rent: 500 for an extra charge, -500 for a waiver or write-off."
+                    (t!(adjustment_hint, kind: "adjustment"))
                 </span>
             </p>
             text_field(
                 id: "adjustment-reason",
-                title: "Reason",
+                title: &l_reason,
                 value: &j_reason,
-                placeholder: Some("e.g. Away for half the month")
+                placeholder: Some(l_reason_example.as_str())
             )
         </div>
     )
@@ -1548,19 +1591,19 @@ pub async fn renter_panel(
             saving: &jd_saving,
             alert: true,
             tone: Tone::Danger,
-            title: view! { "Delete this adjustment?" },
+            title: view! { (t!(adjustment_delete.title)) },
             description: view! {
                 <span class="font-medium text-foreground">$(jd_title.get())</span>
-                ". What they owe changes accordingly."
+                (t!(adjustment_delete.text))
             },
-            submit_text: "Delete",
+            submit_text: &l_delete,
             glyph: Some(iconify_icon!("lucide:trash-2")),
             submit: attributes! {
                 @click=(submit!(
                     (jd_open, jd_saving, toast, version)
                     delete_adjustment_proc(jd_id.get());
-                    ok "Adjustment deleted";
-                    failed "Could not delete"
+                    ok l_adjustment_deleted;
+                    failed l_delete_failed
                 ))
             }
         )
@@ -1572,11 +1615,9 @@ pub async fn renter_panel(
         open: &doc_open,
         saving: &doc_saving,
         error: Some(&doc_error),
-        title: view! { "Add a document" },
-        description: view! {
-            "Add it first, then upload its photos (front and back) or a PDF."
-        },
-        submit_text: "Add",
+        title: view! { (t!(document_add.title)) },
+        description: view! { (t!(document_add.text)) },
+        submit_text: &l_add,
         glyph: Some(iconify_icon!("lucide:check")),
         submit: attributes! {
             @click=(submit!(
@@ -1587,31 +1628,31 @@ pub async fn renter_panel(
                     if doc_type.get() == "other" { doc_label.get() } else { "".to_owned() },
                     doc_number.get()
                 );
-                ok "Document added";
+                ok l_document_added;
                 error doc_error
             ))
         },
         <div class="flex flex-col gap-4">
             select_field(
                 id: "document-type",
-                title: "Type",
+                title: &l_type,
                 value: &doc_type,
                 options: &doc_types
             )
             <div :hidden=$(doc_type.get() != "other")>
                 text_field(
                     id: "document-label",
-                    title: "Name of the document",
+                    title: &l_document_name,
                     value: &doc_label,
                     required: true,
-                    placeholder: Some("e.g. Driving licence")
+                    placeholder: Some(l_document_example.as_str())
                 )
             </div>
             text_field(
                 id: "document-number",
-                title: "Number",
+                title: &l_number,
                 value: &doc_number,
-                placeholder: Some("As printed on it")
+                placeholder: Some(l_number_hint.as_str())
             )
         </div>
     )
@@ -1624,19 +1665,19 @@ pub async fn renter_panel(
             saving: &dd_saving,
             alert: true,
             tone: Tone::Danger,
-            title: view! { "Delete this document?" },
+            title: view! { (t!(document_delete.title)) },
             description: view! {
                 <span class="font-medium text-foreground">$(dd_title.get())</span>
-                " and all its files are deleted for good."
+                (t!(document_delete.text))
             },
-            submit_text: "Delete",
+            submit_text: &l_delete,
             glyph: Some(iconify_icon!("lucide:trash-2")),
             submit: attributes! {
                 @click=(submit!(
                     (dd_open, dd_saving, toast, version)
                     delete_document_proc(dd_id.get());
-                    ok "Document deleted";
-                    failed "Could not delete"
+                    ok l_document_deleted;
+                    failed l_delete_failed
                 ))
             }
         )
@@ -1648,20 +1689,20 @@ pub async fn renter_panel(
             saving: &df_saving,
             alert: true,
             tone: Tone::Danger,
-            title: view! { "Remove this file?" },
+            title: view! { (t!(file_remove.title)) },
             description: view! {
-                "Remove "
+                (t!(file_remove.before))
                 <span class="font-medium text-foreground">$(df_title.get())</span>
-                ". It is deleted for good."
+                (t!(file_remove.after))
             },
-            submit_text: "Remove",
+            submit_text: &l_remove,
             glyph: Some(iconify_icon!("lucide:trash-2")),
             submit: attributes! {
                 @click=(submit!(
                     (df_open, df_saving, toast, version)
                     delete_file_proc(df_id.get());
-                    ok "File removed";
-                    failed "Could not remove"
+                    ok l_file_removed;
+                    failed l_remove_failed
                 ))
             }
         )
@@ -1675,22 +1716,16 @@ pub async fn renter_panel(
             saving: &x_saving,
             alert: true,
             tone: Tone::Danger,
-            title: view! {
-                "Delete "
-                (&renter.name)
-                "?"
-            },
-            description: view! {
-                "This permanently deletes their profile (name, phone, age, notes and opening balance) and can't be undone. Only delete renters added by mistake."
-            },
-            submit_text: "Delete",
+            title: view! { (t!(renter_delete.title, name: renter.name.as_str())) },
+            description: view! { (t!(renter_delete.text)) },
+            submit_text: &l_delete,
             glyph: Some(iconify_icon!("lucide:trash-2")),
             submit: attributes! {
                 @click=(submit!(
                     (x_open, x_saving, toast, version)
                     delete_renter_proc(id);
-                    ok "Renter deleted";
-                    failed "Could not delete";
+                    ok l_renter_deleted;
+                    failed l_delete_failed;
                     then {
                         renter_sel.set(0i32);
                         let _js = raw!(

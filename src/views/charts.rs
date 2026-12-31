@@ -22,44 +22,36 @@ use crate::components::table::{
   table, table_body, table_cell, table_head, table_header, table_row,
 };
 use crate::features::auth::require_access;
-use crate::features::records::{self, MONTH_NAMES, MonthTotal, inr, month_label, parse_month};
+use crate::features::lang::{month_abbr, month_label};
+use crate::features::records::{self, MonthTotal, inr, parse_month};
 use crate::state::AppState;
 use crate::views::overview::{Figure, figure, percent_of};
+use crate::{t, tr};
 
-/// Range choices: months shown (0 = all) and label.
-const RANGES: [(usize, &str); 4] = [
-  (6, "6 months"),
-  (12, "12 months"),
-  (24, "2 years"),
-  (0, "All"),
-];
+/// Range choices: months shown (0 = all), also the `charts_range` variant.
+const RANGES: [usize; 4] = [6, 12, 24, 0];
 
-/// Which charts to show; anything else counts as `all`.
-const METRICS: [(&str, &str); 4] = [
-  ("all", "All"),
-  ("net", "Net"),
-  ("rent", "Rent"),
-  ("electricity", "Electricity"),
-];
+/// Which charts to show (`charts_metric` variants); anything else counts as `all`.
+const METRICS: [&str; 4] = ["all", "net", "rent", "electricity"];
 
 /// Axis label for a month bar: `Mar`, with the year on January (and on the
 /// first bar, unless January follows right after) so the axis reads as a
 /// timeline.
-fn axis_label(month: &str, first: bool, sparse: bool, index: usize) -> String {
+fn axis_label(cx: &Cx, month: &str, first: bool, sparse: bool, index: usize) -> String {
   let Some((year, m)) = parse_month(month) else {
     return String::new();
   };
-  let short = &MONTH_NAMES[m as usize - 1][..3];
+  let short = month_abbr(cx, m);
   if m == 1 || (first && m != 12) {
     format!("{short} '{:02}", year % 100)
   } else if sparse && !index.is_multiple_of(3) {
     String::new()
   } else {
-    short.to_owned()
+    short
   }
 }
 
-fn month_bars(totals: &[MonthTotal], value: impl Fn(&MonthTotal) -> i64) -> Vec<Bar> {
+fn month_bars(cx: &Cx, totals: &[MonthTotal], value: impl Fn(&MonthTotal) -> i64) -> Vec<Bar> {
   let sparse = totals.len() > 18;
   totals
     .iter()
@@ -68,13 +60,13 @@ fn month_bars(totals: &[MonthTotal], value: impl Fn(&MonthTotal) -> i64) -> Vec<
       label: if totals.len() > 36 && i % 6 != 0 {
         String::new()
       } else {
-        axis_label(&t.month, i == 0, sparse, i)
+        axis_label(cx, &t.month, i == 0, sparse, i)
       },
-      title: month_label(&t.month),
+      title: month_label(cx, &t.month),
       details: vec![
-        format!("Rent {}", inr(t.rent)),
-        format!("Electricity {}", inr(t.electricity)),
-        format!("Net {}", inr(t.net())),
+        tr!(cx, charts_detail_rent, amount: inr(t.rent)),
+        tr!(cx, charts_detail_electricity, amount: inr(t.electricity)),
+        tr!(cx, charts_detail_net, amount: inr(t.net())),
       ],
       value: value(t),
     })
@@ -110,44 +102,38 @@ impl RangeStats {
     })
   }
 
-  fn figures(&self) -> [Figure; 5] {
+  fn figures(&self, cx: &Cx) -> [Figure; 5] {
     let plain = "text-foreground";
     [
       Figure {
-        label: "Range net",
+        label: tr!(cx, charts_range_net),
         value: inr(self.net),
-        hint: if self.months == 1 {
-          "1 month".to_owned()
-        } else {
-          format!("{} months", self.months)
-        },
+        hint: tr!(cx, charts_months, count: self.months),
         tone: plain,
       },
       Figure {
-        label: "Range avg / month",
+        label: tr!(cx, charts_range_avg),
         value: inr(self.avg),
-        hint: "Net".to_owned(),
+        hint: tr!(cx, common_net),
         tone: plain,
       },
       Figure {
-        label: "Best month",
+        label: tr!(cx, charts_best_month),
         value: inr(self.best.1),
-        hint: month_label(&self.best.0),
+        hint: month_label(cx, &self.best.0),
         tone: "text-emerald-700 dark:text-emerald-400",
       },
       Figure {
-        label: "Lowest month",
+        label: tr!(cx, charts_lowest_month),
         value: inr(self.lowest.1),
-        hint: month_label(&self.lowest.0),
+        hint: month_label(cx, &self.lowest.0),
         tone: plain,
       },
       Figure {
-        label: "Electricity total",
+        label: tr!(cx, charts_electricity_total),
         value: inr(self.electricity),
-        hint: percent_of(self.electricity, self.rent).map_or_else(
-          || "No rent in range".to_owned(),
-          |pct| format!("{pct} of rent"),
-        ),
+        hint: percent_of(self.electricity, self.rent)
+          .map_or_else(|| tr!(cx, charts_no_rent), |pct| tr!(cx, tile_of_rent, pct)),
         tone: plain,
       },
     ]
@@ -210,7 +196,7 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
   let metric = signal(cx, || "all".to_owned());
   let focus = metric.get();
   let focused = |name: &str| focus == name;
-  let show_all = !METRICS[1..].iter().any(|(name, _)| focused(name));
+  let show_all = !METRICS[1..].iter().any(|name| focused(name));
   let show_net = show_all || focused("net");
   let show_rent = show_all || focused("rent");
   let show_electricity = show_all || focused("electricity");
@@ -221,7 +207,7 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
     Ok(t) => (t, None),
     Err(e) => {
       eprintln!("loading totals failed: {e}");
-      (Vec::new(), Some("Database error, try again.".to_owned()))
+      (Vec::new(), Some(tr!(cx, common_db_error)))
     }
   };
   let window = if months == 0 {
@@ -229,10 +215,10 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
   } else {
     &all[all.len().saturating_sub(months)..]
   };
-  let net_bars = month_bars(window, MonthTotal::net);
-  let rent_bars = month_bars(window, |t| t.rent);
-  let electricity_bars = month_bars(window, |t| t.electricity);
-  let figures = RangeStats::new(window).map(|s| s.figures());
+  let net_bars = month_bars(cx, window, MonthTotal::net);
+  let rent_bars = month_bars(cx, window, |t| t.rent);
+  let electricity_bars = month_bars(cx, window, |t| t.electricity);
+  let figures = RangeStats::new(window).map(|s| s.figures(cx));
 
   let mut years: BTreeMap<i32, (i64, i64, usize)> = BTreeMap::new();
   for t in &all {
@@ -249,8 +235,8 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
       label: year.to_string(),
       title: year.to_string(),
       details: vec![
-        format!("Rent {}", inr(*rent)),
-        format!("Electricity {}", inr(*electricity)),
+        tr!(cx, charts_detail_rent, amount: inr(*rent)),
+        tr!(cx, charts_detail_electricity, amount: inr(*electricity)),
       ],
       value: rent - electricity,
     })
@@ -261,16 +247,30 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
     .map(|(y, (r, e, n))| (*y, *r, *e, *n))
     .collect();
 
-  let rent_note = window
-    .iter()
-    .max_by_key(|t| t.rent)
-    .map(|t| format!("Highest: {} in {}", inr(t.rent), month_label(&t.month)));
+  let rent_note = window.iter().max_by_key(|t| t.rent).map(|t| {
+    tr!(
+      cx,
+      charts_highest,
+      amount: inr(t.rent),
+      month: month_label(cx, &t.month),
+    )
+  });
   // The chart has no bars below zero.
   let net_note = match window.iter().filter(|t| t.net() < 0).count() {
     0 => None,
-    1 => Some("1 month below zero (no bar)".to_owned()),
-    n => Some(format!("{n} months below zero (no bars)")),
+    n => Some(tr!(cx, charts_below_zero, count: n)),
   };
+  let metrics: Vec<(&str, String)> = METRICS
+    .iter()
+    .map(|metric| (*metric, tr!(cx, charts_metric, metric: *metric)))
+    .collect();
+  let chart_label = tr!(cx, charts_chart);
+  let load_failed = tr!(cx, charts_load_failed);
+  let nothing = tr!(cx, charts_empty);
+  let net_title = tr!(cx, charts_net_month);
+  let rent_title = tr!(cx, charts_rent_month);
+  let electricity_title = tr!(cx, charts_electricity_month);
+  let year_title = tr!(cx, charts_net_year);
   // Side by side when both are shown.
   let pair = if show_all {
     "grid gap-5 lg:grid-cols-2"
@@ -281,9 +281,9 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
   Ok(view! {
     <div class="flex flex-col gap-5">
         <div class="flex flex-wrap items-center justify-between gap-3">
-            segments(label: "Chart", options: &METRICS, value: &metric)
-            <div class=(SEGMENTS) role="group" aria-label="Range">
-                for (value, text) in RANGES {
+            segments(label: &chart_label, options: &metrics, value: &metric)
+            <div class=(SEGMENTS) role="group" aria-label=(t!(charts_range_label))>
+                for value in RANGES {
                     <button
                         type="button"
                         class=(SEGMENT)
@@ -294,7 +294,7 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
                         })
                         @click=$(|_e: Event| range.set(value))
                     >
-                        (text)
+                        (t!(charts_range, months: value))
                     </button>
                 }
             </div>
@@ -303,14 +303,14 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
         if let Some(error) = &error {
             empty(
                 icon_data: iconify_icon!("lucide:triangle-alert"),
-                title: "Couldn't load trends",
+                title: &load_failed,
                 description: Some(error.as_str()),
                 attrs: attributes! { class="rounded-xl border bg-card" }
             )
         } else if all.is_empty() {
             empty(
                 icon_data: iconify_icon!("lucide:chart-column-big"),
-                title: "Nothing to chart yet",
+                title: &nothing,
                 attrs: attributes! { class="rounded-xl border border-dashed bg-card/60" }
             )
         } else {
@@ -325,7 +325,7 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
             }
             if show_net {
                 chart_card(
-                    title: "Net per month",
+                    title: &net_title,
                     glyph: iconify_icon!("lucide:wallet"),
                     tone: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
                     note: net_note,
@@ -336,7 +336,7 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
             }
             if show_rent {
                 chart_card(
-                    title: "Rent received per month",
+                    title: &rent_title,
                     glyph: iconify_icon!("lucide:house"),
                     tone: "bg-sky-500/10 text-sky-700 dark:text-sky-400",
                     note: rent_note,
@@ -348,7 +348,7 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
             <div class=(pair)>
                 if show_electricity {
                     chart_card(
-                        title: "Electricity bills per month",
+                        title: &electricity_title,
                         glyph: iconify_icon!("lucide:zap"),
                         tone: "bg-amber-500/15 text-amber-700 dark:text-amber-400",
                         note: None,
@@ -358,7 +358,7 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
                     )
                 }
                 chart_card(
-                    title: "Net per year",
+                    title: &year_title,
                     glyph: iconify_icon!("lucide:calendar-range"),
                     tone: "bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
                     note: None,
@@ -372,20 +372,23 @@ pub async fn trends_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View> 
                 table(
                     table_header(
                         table_row(
-                            table_head("Year")
+                            table_head((t!(charts_year)))
                             table_head(
                                 attrs: attributes! { class="text-right" },
-                                "Months"
+                                (t!(charts_months_head))
                             )
                             table_head(
                                 attrs: attributes! { class="text-right" },
-                                "Rent"
+                                (t!(common_rent))
                             )
                             table_head(
                                 attrs: attributes! { class="text-right" },
-                                "Electricity"
+                                (t!(common_electricity))
                             )
-                            table_head(attrs: attributes! { class="text-right" }, "Net")
+                            table_head(
+                                attrs: attributes! { class="text-right" },
+                                (t!(common_net))
+                            )
                         )
                     )
                     table_body(
@@ -454,6 +457,10 @@ mod tests {
         electricity: 4_000,
       }
     );
-    assert_eq!(stats.figures()[4].hint, "20.0% of rent");
+    let cx = &crate::features::lang::test_cx(crate::features::lang::Lang::En);
+    assert_eq!(
+      crate::features::lang::plain(&stats.figures(cx)[4].hint),
+      "20.0% of rent"
+    );
   }
 }
