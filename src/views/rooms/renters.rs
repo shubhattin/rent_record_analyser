@@ -36,6 +36,7 @@ async fn create_renter_proc(
   phone_label: String,
   dob: String,
   age: String,
+  address: String,
   opening_balance: String,
   notes: String,
 ) -> Result<std::result::Result<i32, String>> {
@@ -47,6 +48,7 @@ async fn create_renter_proc(
     phone_label,
     dob,
     age,
+    address,
     notes,
     opening_balance,
   };
@@ -58,10 +60,15 @@ async fn create_renter_proc(
 }
 
 /// Whether the search `text` (trimmed, lowercase) finds this renter: part of the
-/// name, any of their phone numbers or a phone's label, or a whole room code.
+/// name, address, any of their phone numbers or a phone's label, or a whole room code.
 fn found(row: &rooms::RenterRow, text: &str) -> bool {
   let squashed = squash(text);
   row.renter.name.to_lowercase().contains(text)
+    || row
+      .renter
+      .address
+      .as_deref()
+      .is_some_and(|a| a.to_lowercase().contains(text))
     || phone_search_fields(&row.phones).any(|field| squash(field).contains(&squashed))
     || row.rooms.iter().any(|code| code == text)
 }
@@ -119,6 +126,7 @@ pub async fn renters_list(
   let n_phone_label = signal(cx, String::new);
   let n_dob = signal(cx, String::new);
   let n_age = signal(cx, String::new);
+  let n_address = signal(cx, String::new);
   let n_opening = signal(cx, String::new);
   let n_notes = signal(cx, String::new);
 
@@ -136,7 +144,7 @@ pub async fn renters_list(
                     attrs: attributes! {
                         type="search"
                         class="pl-9"
-                        placeholder="Name, phone or room"
+                        placeholder="Name, phone, address or room"
                         aria-label="Search renters"
                         autocomplete="off"
                         :value=$(query.get())
@@ -157,6 +165,7 @@ pub async fn renters_list(
                             n_phone_label.set("".to_owned());
                             n_dob.set("".to_owned());
                             n_age.set("".to_owned());
+                            n_address.set("".to_owned());
                             n_opening.set("".to_owned());
                             n_notes.set("".to_owned());
                             n_error.set("".to_owned());
@@ -309,6 +318,7 @@ pub async fn renters_list(
                     n_phone_label.get(),
                     n_dob.get(),
                     n_age.get(),
+                    n_address.get(),
                     n_opening.get(),
                     n_notes.get(),
                 ).await;
@@ -343,6 +353,7 @@ pub async fn renters_list(
             phone_label: &n_phone_label,
             dob: &n_dob,
             age: &n_age,
+            address: &n_address,
             opening_balance: &n_opening,
             notes: &n_notes,
             examples: true
@@ -368,6 +379,7 @@ mod tests {
         dob: None,
         age: None,
         age_on: None,
+        address: Some("12 Station Road, Patna".to_owned()),
         notes: None,
         opening_balance: 0,
         created_by: "u".to_owned(),
@@ -391,6 +403,8 @@ mod tests {
       "91234 56",
       "wife",
       "wife what",
+      "station road",
+      "patna",
       "03",
     ] {
       assert!(found(&row, text), "{text}");

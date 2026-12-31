@@ -16,6 +16,8 @@ pub struct Model {
   pub age: Option<i16>,
   pub age_on: Option<Date>,
   #[sea_orm(column_type = "Text", nullable)]
+  pub address: Option<String>,
+  #[sea_orm(column_type = "Text", nullable)]
   pub notes: Option<String>,
   /// Whole rupees carried in from before billing: `> 0` is owed (old bakaya),
   /// `< 0` is advance credit.

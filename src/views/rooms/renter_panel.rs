@@ -67,6 +67,7 @@ async fn update_renter_proc(
   phone_label: String,
   dob: String,
   age: String,
+  address: String,
   opening_balance: String,
   notes: String,
 ) -> Result<Answer> {
@@ -78,6 +79,7 @@ async fn update_renter_proc(
     phone_label,
     dob,
     age,
+    address,
     notes,
     opening_balance,
   };
@@ -315,6 +317,7 @@ pub async fn renter_panel(
   let e_phone_label = signal(cx, String::new);
   let e_dob = signal(cx, String::new);
   let e_age = signal(cx, String::new);
+  let e_address = signal(cx, String::new);
   let e_opening = signal(cx, String::new);
   let e_notes = signal(cx, String::new);
   // Add or edit a phone number: two dialogs, one set of fields.
@@ -450,6 +453,7 @@ pub async fn renter_panel(
   } else {
     num_value(age)
   };
+  let address_v = renter.address.clone().unwrap_or_default();
   let notes_v = renter.notes.clone().unwrap_or_default();
   let opening_v = if renter.opening_balance == 0 {
     String::new()
@@ -588,6 +592,7 @@ pub async fn renter_panel(
                                     e_phone_label.set(phone_label_v.clone());
                                     e_dob.set(dob_v.clone());
                                     e_age.set(age_v.clone());
+                                    e_address.set(address_v.clone());
                                     e_opening.set(opening_v.clone());
                                     e_notes.set(notes_v.clone());
                                     e_error.set("".to_owned());
@@ -636,6 +641,15 @@ pub async fn renter_panel(
                     </div>
                 }
             </dl>
+        }
+        if let Some(address) = &renter.address {
+            <div class="flex items-start gap-2 text-sm text-muted-foreground">
+                icon(
+                    data: iconify_icon!("lucide:map-pin"),
+                    attrs: attributes! { class="mt-0.5 size-4 shrink-0" }
+                )
+                <p class="whitespace-pre-line">(address)</p>
+            </div>
         }
         if let Some(notes) = &renter.notes {
             <p
@@ -1322,6 +1336,7 @@ pub async fn renter_panel(
                     e_phone_label.get(),
                     e_dob.get(),
                     e_age.get(),
+                    e_address.get(),
                     e_opening.get(),
                     e_notes.get()
                 );
@@ -1364,6 +1379,7 @@ pub async fn renter_panel(
                 phone_label: &e_phone_label,
                 dob: &e_dob,
                 age: &e_age,
+                address: &e_address,
                 opening_balance: &e_opening,
                 notes: &e_notes
             )

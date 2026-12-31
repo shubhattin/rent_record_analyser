@@ -32,6 +32,7 @@ use crate::utils::db::{by_id, db_error, now};
 /// Longest name, label, phone or note accepted.
 const NAME_MAX: usize = 100;
 const LABEL_MAX: usize = 60;
+const ADDRESS_MAX: usize = 500;
 const NOTES_MAX: usize = 1000;
 const REASON_MAX: usize = 500;
 /// Largest rent, deposit, opening balance or adjustment (₹).
@@ -335,6 +336,7 @@ fn renter_json(r: &renters::Model) -> Value {
     "dob": day(r.dob),
     "age": r.age,
     "age_on": day(r.age_on),
+    "address": r.address,
     "notes": r.notes,
     "opening_balance": r.opening_balance,
     "created_by": r.created_by,
@@ -1036,6 +1038,8 @@ pub struct AssignInput {
   pub new_phone: String,
   /// Whose or what the phone is; may be empty.
   pub new_phone_label: String,
+  /// Optional permanent/home address for a new renter; may be empty.
+  pub new_address: String,
   /// Dues (`+`) or credit (`-`) a new renter comes with; may be empty.
   pub new_opening_balance: String,
   /// Empty = since before records.
@@ -1063,10 +1067,12 @@ pub async fn assign(
   } else {
     let name = required_name(&input.new_name)?;
     let (phone, phone_label) = labelled_phone(&input.new_phone, &input.new_phone_label)?;
+    let address = optional_text(&input.new_address, ADDRESS_MAX, "Address")?;
     let opening_balance = optional_signed_money(&input.new_opening_balance, "Opening balance")?;
     let renter = renters::ActiveModel {
       name: Set(name.clone()),
       phone: Set(phone.clone()),
+      address: Set(address),
       opening_balance: Set(opening_balance),
       created_by: Set(actor.user_id.to_owned()),
       created_at: Set(now()),
@@ -1664,6 +1670,7 @@ pub struct RenterInput {
   pub phone_label: String,
   pub dob: String,
   pub age: String,
+  pub address: String,
   pub notes: String,
   /// Dues (`+`) or credit (`-`) from before billing; empty = 0.
   pub opening_balance: String,
@@ -1676,6 +1683,7 @@ struct ValidRenter {
   phone_label: Option<String>,
   dob: Option<NaiveDate>,
   age: Option<i16>,
+  address: Option<String>,
   notes: Option<String>,
   opening_balance: i32,
 }
@@ -1707,6 +1715,7 @@ impl RenterInput {
       dob,
       // The date of birth gives the age; a typed age is only kept without it.
       age: if dob.is_some() { None } else { age },
+      address: optional_text(&self.address, ADDRESS_MAX, "Address")?,
       notes: optional_text(&self.notes, NOTES_MAX, "Notes")?,
       opening_balance: optional_signed_money(&self.opening_balance, "Opening balance")?,
     })
@@ -1727,6 +1736,7 @@ pub async fn create_renter(
     dob: Set(valid.dob),
     age: Set(valid.age),
     age_on: Set(valid.age.map(|_| today())),
+    address: Set(valid.address),
     notes: Set(valid.notes),
     opening_balance: Set(valid.opening_balance),
     created_by: Set(actor.user_id.to_owned()),
@@ -1778,6 +1788,9 @@ pub async fn update_renter(
   if renter.age != valid.age {
     changes.push("age".to_owned());
   }
+  if renter.address != valid.address {
+    changes.push("address".to_owned());
+  }
   if renter.notes != valid.notes {
     changes.push("notes".to_owned());
   }
@@ -1804,6 +1817,7 @@ pub async fn update_renter(
   active.dob = Set(valid.dob);
   active.age = Set(valid.age);
   active.age_on = Set(age_on);
+  active.address = Set(valid.address);
   active.notes = Set(valid.notes);
   active.opening_balance = Set(valid.opening_balance);
   active.updated_at = Set(now());
@@ -2492,6 +2506,7 @@ mod tests {
       dob: None,
       age: Some(30),
       age_on: Some(d("2024-01-01")),
+      address: None,
       notes: None,
       opening_balance: 0,
       created_by: "u".into(),
@@ -2769,12 +2784,14 @@ mod tests {
       phone_label: " Wife ".into(),
       dob: "1990-01-01".into(),
       age: "40".into(),
+      address: " 12 Station Road, Patna ".into(),
       notes: "".into(),
       opening_balance: "-₹1,500".into(),
     };
     let valid = input.validate().unwrap();
     assert_eq!(valid.name, "Ravi");
     assert_eq!(valid.age, None);
+    assert_eq!(valid.address.as_deref(), Some("12 Station Road, Patna"));
     // A label means nothing without a number.
     assert_eq!((valid.phone, valid.phone_label), (None, None));
     assert_eq!(valid.opening_balance, -1500);
@@ -2785,6 +2802,21 @@ mod tests {
         phone_label: "".into(),
         dob: "".into(),
         age: "".into(),
+        address: "".into(),
+        notes: "".into(),
+        opening_balance: "".into(),
+      }
+      .validate()
+      .is_err()
+    );
+    assert!(
+      RenterInput {
+        name: "Ravi".into(),
+        phone: "".into(),
+        phone_label: "".into(),
+        dob: "".into(),
+        age: "".into(),
+        address: "x".repeat(ADDRESS_MAX + 1),
         notes: "".into(),
         opening_balance: "".into(),
       }

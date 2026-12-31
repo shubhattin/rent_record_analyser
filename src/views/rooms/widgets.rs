@@ -255,9 +255,33 @@ pub async fn terms_fields(
 })
 }
 
-/// Name, primary phone and its label, date of birth, age, opening balance and notes
-/// of a renter.
+/// An optional permanent/home address textarea bound to `value`.
 #[component]
+pub async fn address_field(cx: &Cx, id: &str, value: &Signal<String>) -> Result<impl View> {
+  Ok(view! {
+    <div class="flex flex-col gap-1.5">
+        label(
+            attrs: attributes! { for=(id) },
+            "Address"
+            <span class="font-normal text-muted-foreground">" (optional)"</span>
+        )
+        <textarea
+            id=(id)
+            rows="2"
+            maxlength="500"
+            placeholder="Permanent / home address"
+            class=(TEXTAREA)
+            :value=$(value.get())
+            @input=$(|e: Event| value.set(e.target.value))
+        ></textarea>
+    </div>
+})
+}
+
+/// Name, primary phone and its label, date of birth, age, address, opening balance
+/// and notes of a renter.
+#[component]
+#[allow(clippy::too_many_arguments)]
 pub async fn renter_fields(
   cx: &Cx,
   prefix: &str,
@@ -266,6 +290,7 @@ pub async fn renter_fields(
   phone_label: &Signal<String>,
   dob: &Signal<String>,
   age: &Signal<String>,
+  address: &Signal<String>,
   opening_balance: &Signal<String>,
   notes: &Signal<String>,
   /// Example values in the empty name and phone.
@@ -275,7 +300,7 @@ pub async fn renter_fields(
   let id = |field: &str| format!("{prefix}-{field}");
   let (name_id, phone_id, dob_id) = (id("name"), id("phone"), id("dob"));
   let phone_label_id = id("phone-label");
-  let (age_id, notes_id) = (id("age"), id("notes"));
+  let (age_id, address_id, notes_id) = (id("age"), id("address"), id("notes"));
   let opening_id = id("opening");
   Ok(view! {
     <div class="flex flex-col gap-4">
@@ -316,6 +341,7 @@ pub async fn renter_fields(
                 hint: Some("If the date of birth isn't known")
             )
         </div>
+        address_field(id: &address_id, value: address)
         opening_balance_field(id: &opening_id, value: opening_balance)
         notes_field(id: &notes_id, value: notes)
     </div>
