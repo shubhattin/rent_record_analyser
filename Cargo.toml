@@ -27,6 +27,8 @@ topcoat = { version = "0.12.1", default-features = false, features = [
     "cookie",
     "discover",
     "icon-iconify",
+    # English / Hindi: Fluent files in `l10n/`, loaded by `messages!` in `src/lib.rs`.
+    "l10n-fluent",
     "router",
     "runtime",
     "serve",

@@ -37,9 +37,10 @@ use crate::features::audit::Actor;
 use crate::features::auth::{
   UserSearch, Viewer, require_admin, search_users, user_names, user_profiles,
 };
-use crate::features::permissions::{self, GRANTABLE, ROLES, role_label};
-use crate::features::records::date_label;
+use crate::features::lang::{date_label, shown};
+use crate::features::permissions::{self, GRANTABLE, ROLES};
 use crate::state::AppState;
+use crate::{msg, t, tr};
 
 /// The `/users` page body: header, title, the managed-users list.
 #[component]
@@ -60,9 +61,9 @@ pub async fn users_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                         data: iconify_icon!("lucide:arrow-left"),
                         attrs: attributes! { class="size-4" }
                     )
-                    "Ledger"
+                    (t!(header_ledger))
                 </a>
-                <h1 class="text-2xl font-semibold tracking-tight">"Users"</h1>
+                <h1 class="text-2xl font-semibold tracking-tight">(t!(users_title))</h1>
             </div>
             <div class="fade-in">users_panel(toast: toast.clone())</div>
         </main>
@@ -82,16 +83,15 @@ async fn set_user_access(
   let state = context::<AppState>(cx);
   let names = user_names(cx, &[user_id.as_str()]).await;
   let target_name = names.get(&user_id).map(String::as_str);
-  Ok(
-    permissions::set_role(
-      &state.db,
-      Actor::from_viewer(viewer),
-      &user_id,
-      target_name,
-      &role,
-    )
-    .await,
+  let done = permissions::set_role(
+    &state.db,
+    Actor::from_viewer(viewer),
+    &user_id,
+    target_name,
+    &role,
   )
+  .await;
+  Ok(shown(cx, done))
 }
 
 #[procedure]
@@ -104,16 +104,15 @@ async fn set_user_withhold(
   let state = context::<AppState>(cx);
   let names = user_names(cx, &[user_id.as_str()]).await;
   let target_name = names.get(&user_id).map(String::as_str);
-  Ok(
-    permissions::set_can_withhold(
-      &state.db,
-      Actor::from_viewer(viewer),
-      &user_id,
-      target_name,
-      can_withhold,
-    )
-    .await,
+  let done = permissions::set_can_withhold(
+    &state.db,
+    Actor::from_viewer(viewer),
+    &user_id,
+    target_name,
+    can_withhold,
   )
+  .await;
+  Ok(shown(cx, done))
 }
 
 #[procedure]
@@ -137,7 +136,7 @@ async fn add_user_access(
     },
   )
   .await;
-  Ok(match found {
+  let done = match found {
     Ok(page) => match page.users.iter().find(|u| u.id == user_id) {
       Some(user) => {
         permissions::add(
@@ -149,10 +148,11 @@ async fn add_user_access(
         )
         .await
       }
-      None => Err("This user can't be added.".to_owned()),
+      None => Err(msg!(users_err_not_addable)),
     },
     Err(e) => Err(e),
-  })
+  };
+  Ok(shown(cx, done))
 }
 
 #[procedure]
@@ -164,7 +164,9 @@ async fn remove_user_access(
   let state = context::<AppState>(cx);
   let names = user_names(cx, &[user_id.as_str()]).await;
   let target_name = names.get(&user_id).map(String::as_str);
-  Ok(permissions::remove(&state.db, Actor::from_viewer(viewer), &user_id, target_name).await)
+  let done =
+    permissions::remove(&state.db, Actor::from_viewer(viewer), &user_id, target_name).await;
+  Ok(shown(cx, done))
 }
 
 /// The user picked in the add dialog.
@@ -210,10 +212,10 @@ async fn user_search(
         };
         match search_users(cx, &search).await {
           Ok(found) => (found, None),
-          Err(e) => (Default::default(), Some(e)),
+          Err(e) => (Default::default(), Some(e.text(cx))),
         }
       }
-      Err(e) => (Default::default(), Some(e)),
+      Err(e) => (Default::default(), Some(e.text(cx))),
     }
   } else {
     (Default::default(), None)
@@ -223,10 +225,12 @@ async fn user_search(
   let first = (current - 1) * SEARCH_PAGE + 1;
   let last = (first + found.users.len()).saturating_sub(1);
   let no_results = if text.is_empty() {
-    "Everyone else already has access or is an admin.".to_owned()
+    tr!(cx, users_none_left)
   } else {
-    format!("No one else matches \u{201c}{text}\u{201d}.")
+    tr!(cx, users_no_match, text: text.as_str())
   };
+  let search_failed = tr!(cx, users_search_failed);
+  let none_found = tr!(cx, users_none_found);
 
   Ok(view! {
     <div class="flex flex-col gap-3">
@@ -235,14 +239,14 @@ async fn user_search(
         } else if let Some(error) = &error {
             empty(
                 icon_data: iconify_icon!("lucide:triangle-alert"),
-                title: "Couldn't search users",
+                title: &search_failed,
                 description: Some(error.as_str()),
                 attrs: attributes! { class="py-8" }
             )
         } else if found.users.is_empty() {
             empty(
                 icon_data: iconify_icon!("lucide:search-x"),
-                title: "No users found",
+                title: &none_found,
                 description: Some(no_results.as_str()),
                 attrs: attributes! { class="py-8" }
             )
@@ -291,18 +295,14 @@ async fn user_search(
                                 data: iconify_icon!("lucide:user-plus"),
                                 attrs: attributes! { class="size-3.5" }
                             )
-                            "Add"
+                            (t!(common_add))
                         )
                     </li>
                 }
             </ul>
             <div class="flex items-center justify-between gap-3">
                 <p class="text-xs text-muted-foreground tabular-nums">
-                    (first)
-                    "–"
-                    (last)
-                    " of "
-                    (total)
+                    (t!(users_range, first, last, total))
                 </p>
                 <div class="flex items-center gap-1">
                     button(
@@ -310,7 +310,7 @@ async fn user_search(
                         size: ButtonSize::Icon,
                         attrs: attributes! {
                             type="button"
-                            aria-label="Previous page"
+                            aria-label=(t!(users_previous_page))
                             class="[&]:size-8"
                             disabled=(current <= 1)
                             @click=$(|_e: Event| if page.get() > 1 {
@@ -332,7 +332,7 @@ async fn user_search(
                         size: ButtonSize::Icon,
                         attrs: attributes! {
                             type="button"
-                            aria-label="Next page"
+                            aria-label=(t!(users_next_page))
                             class="[&]:size-8"
                             disabled=(current >= pages)
                             @click=$(|_e: Event| page.increment())
@@ -357,7 +357,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
   let db = &context::<AppState>(cx).db;
   let loaded = permissions::list(db).await;
   let rows = loaded.as_ref().cloned().unwrap_or_default();
-  let error = loaded.err();
+  let error = loaded.err().map(|e| e.text(cx));
   let ids: Vec<&str> = rows.iter().map(|r| r.user_id.as_str()).collect();
   let profiles = user_profiles(cx, &ids).await;
   let with_access = rows.iter().filter(|r| r.role != "none").count();
@@ -391,20 +391,31 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
   let adding = signal(cx, || false);
   let pick = signal(cx, Picked::default);
   let pick_role = signal(cx, || "adder".to_owned());
-  let grantable = GRANTABLE.map(|role| (role, role_label(role)));
+  let grantable = GRANTABLE.map(|role| (role, tr!(cx, access_role, role)));
+  let load_failed = tr!(cx, users_load_failed);
+  let no_users = tr!(cx, users_empty);
+  let no_users_hint = tr!(cx, users_empty_hint);
+  let access_label = tr!(cx, users_access_level);
+  let back = tr!(cx, common_back);
+  let confirm_text = tr!(cx, common_confirm);
+  let changed = tr!(cx, users_changed);
+  let change_failed = tr!(cx, users_change_failed);
+  let withhold_changed = tr!(cx, users_withhold_changed);
+  let withhold_failed = tr!(cx, users_withhold_failed);
+  let remove_text = tr!(cx, common_remove);
+  let removed = tr!(cx, users_removed);
+  let remove_failed = tr!(cx, users_remove_failed);
+  let add_text = tr!(cx, common_add);
+  let added = tr!(cx, users_added);
+  let add_failed = tr!(cx, users_add_failed);
 
   Ok(view! {
     <div class="flex flex-col gap-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
-            <p class="text-sm text-muted-foreground">
-                "Access for people who aren't admins. Adders can add rent (admins approve it); viewers can only look. You can also let individual adders record rent they withheld."
-            </p>
+            <p class="text-sm text-muted-foreground">(t!(users_intro))</p>
             <div class="flex items-center gap-3">
                 <p class="text-xs text-muted-foreground">
-                    (with_access)
-                    " of "
-                    (rows.len())
-                    " with access"
+                    (t!(users_with_access, count: with_access, total: rows.len()))
                 </p>
                 button(
                     size: ButtonSize::Sm,
@@ -421,7 +432,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                         data: iconify_icon!("lucide:user-plus"),
                         attrs: attributes! { class="size-4" }
                     )
-                    "Add user"
+                    (t!(users_add))
                 )
             </div>
         </div>
@@ -430,14 +441,14 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
             if let Some(error) = &error {
                 empty(
                     icon_data: iconify_icon!("lucide:triangle-alert"),
-                    title: "Couldn't load users",
+                    title: &load_failed,
                     description: Some(error.as_str())
                 )
             } else if rows.is_empty() {
                 empty(
                     icon_data: iconify_icon!("lucide:users"),
-                    title: "No users",
-                    description: Some("Nobody besides admins has access yet.")
+                    title: &no_users,
+                    description: Some(no_users_hint.as_str())
                 )
             } else {
                 <div class="overflow-x-auto">
@@ -445,15 +456,15 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                         table_header(
                             attrs: attributes! { class="bg-muted/40" },
                             table_row(
-                                table_head("User")
-                                table_head("Access")
+                                table_head((t!(users_user)))
+                                table_head((t!(header_access)))
                                 table_head(
                                     attrs: attributes! { class="max-sm:hidden" },
-                                    "Since"
+                                    (t!(users_since))
                                 )
                                 table_head(
                                     attrs: attributes! { class="w-12" },
-                                    <span class="sr-only">"Actions"</span>
+                                    <span class="sr-only">(t!(records_actions))</span>
                                 )
                             )
                         )
@@ -462,11 +473,11 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                             for row in &rows {
                                 let profile = profiles.get(&row.user_id);
                                 let name = profile.map_or_else(
-                                    || "Unknown user".to_owned(),
+                                    || tr!(cx, users_unknown),
                                     |p| p.name.clone(),
                                 );
                                 let username = profile.and_then(|p| p.username.clone());
-                                let since = date_label(row.created_at.date_naive());
+                                let since = date_label(cx, row.created_at.date_naive());
                                 let current = row.role.clone();
                                 let remove_id = row.user_id.clone();
                                 let remove_name = name.clone();
@@ -480,7 +491,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                                     "@"
                                                     (username)
                                                 } else {
-                                                    "No username"
+                                                    (t!(users_no_username))
                                                 }
                                             </span>
                                         </div>
@@ -498,7 +509,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                                             data: iconify_icon!("lucide:circle-plus"),
                                                             attrs: attributes! { class="size-3" }
                                                         )
-                                                        "Adder"
+                                                        (t!(access_role, role: "adder"))
                                                     )
                                                     if row.can_withhold {
                                                         badge(
@@ -510,7 +521,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                                                 data: iconify_icon!("lucide:hand-coins"),
                                                                 attrs: attributes! { class="size-3" }
                                                             )
-                                                            "Can withhold"
+                                                            (t!(users_can_withhold))
                                                         )
                                                     }
                                                 </div>
@@ -525,7 +536,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                                         data: iconify_icon!("lucide:eye"),
                                                         attrs: attributes! { class="size-3" }
                                                     )
-                                                    "Viewer"
+                                                    (t!(access_role, role: "viewer"))
                                                 )
                                             }
                                             _ => {
@@ -536,7 +547,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                                         data: iconify_icon!("lucide:ban"),
                                                         attrs: attributes! { class="size-3" }
                                                     )
-                                                    "No access"
+                                                    (t!(access_role, role: "none"))
                                                 )
                                             }
                                         }
@@ -553,7 +564,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                             dropdown_menu_trigger(
                                                 target: &menu,
                                                 attrs: attributes! {
-                                                    aria-label="User actions"
+                                                    aria-label=(t!(users_row_actions))
                                                     class=(topcoat::view::class!(
                                                         button_variants(ButtonVariant::Ghost, ButtonSize::Icon),
                                                         "[&]:size-8",
@@ -568,13 +579,13 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                                 id: &menu,
                                                 align: FloatingAlign::End,
                                                 attrs: attributes! { class="w-44" },
-                                                dropdown_menu_label("Set access")
+                                                dropdown_menu_label((t!(users_set_access)))
                                                 for role in ROLES {
                                                     let is_current = role == current;
                                                     let user_id = row.user_id.clone();
                                                     let name = name.clone();
                                                     let role_s = role.to_owned();
-                                                    let label = role_label(role).to_owned();
+                                                    let label = tr!(cx, access_role, role);
                                                     dropdown_menu_item(
                                                         close: Some(&menu),
                                                         attrs: attributes! {
@@ -603,7 +614,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                                                 icon(data: iconify_icon!("lucide:ban"))
                                                             }
                                                         }
-                                                        (role_label(role))
+                                                        (t!(access_role, role))
                                                         if is_current {
                                                             <span class="ml-auto pl-4 text-muted-foreground">
                                                                 "✓"
@@ -633,10 +644,10 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                                         },
                                                         if row.can_withhold {
                                                             icon(data: iconify_icon!("lucide:ban"))
-                                                            "Revoke withholding"
+                                                            (t!(users_withhold_off))
                                                         } else {
                                                             icon(data: iconify_icon!("lucide:hand-coins"))
-                                                            "Allow withholding"
+                                                            (t!(users_withhold_on))
                                                         }
                                                     )
                                                 }
@@ -652,7 +663,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                                         })
                                                     },
                                                     icon(data: iconify_icon!("lucide:user-minus"))
-                                                    "Remove from list"
+                                                    (t!(users_remove))
                                                 )
                                             )
                                         )
@@ -676,22 +687,22 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
         saving: &saving,
         alert: true,
         badge: Some(iconify_icon!("lucide:user-cog")),
-        title: view! { "Change access?" },
+        title: view! { (t!(users_change_title)) },
         description: view! {
-            "Set "
+            (t!(users_change_text.before))
             <span class="font-medium text-foreground">$(c_name.get())</span>
-            " to "
+            (t!(users_change_text.middle))
             <span class="font-medium text-foreground">$(c_label.get())</span>
-            ". It applies on their next page load."
+            (t!(users_change_text.after))
         },
-        submit_text: "Confirm",
+        submit_text: &confirm_text,
         submit: attributes! {
             @click=(submit!(
-                  (open, saving, toast, refresh)
-                  set_user_access(c_id.get(), c_role.get());
-                  ok "Access updated";
-                  failed "Could not change access"
-              ))
+                        (open, saving, toast, refresh)
+                        set_user_access(c_id.get(), c_role.get());
+                        ok changed;
+                        failed change_failed
+                    ))
         }
     )
 
@@ -703,28 +714,28 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
         alert: true,
         badge: Some(iconify_icon!("lucide:hand-coins")),
         title: view! {
-            <span :hidden=$(!w_allow.get())>"Allow withholding?"</span>
-            <span :hidden=$(w_allow.get())>"Revoke withholding?"</span>
+            <span :hidden=$(!w_allow.get())>(t!(users_withhold_on.title))</span>
+            <span :hidden=$(w_allow.get())>(t!(users_withhold_off.title))</span>
         },
         description: view! {
             <span :hidden=$(!w_allow.get())>
                 <span class="font-medium text-foreground">$(w_name.get())</span>
-                " will be able to record collected rent they kept back and see their own held balance (admins record handovers)."
+                (t!(users_withhold_on.text))
             </span>
             <span :hidden=$(w_allow.get())>
                 <span class="font-medium text-foreground">$(w_name.get())</span>
-                " will no longer be able to record withheld rent or see their own held balance. They stay an adder, and existing entries are kept."
+                (t!(users_withhold_off.text))
             </span>
-            " It takes effect immediately (their page updates on reload)."
+            (t!(users_withhold_when))
         },
-        submit_text: "Confirm",
+        submit_text: &confirm_text,
         submit: attributes! {
             @click=(submit!(
-                  (w_open, w_saving, toast, refresh)
-                  set_user_withhold(w_id.get(), w_allow.get());
-                  ok "Withholding updated";
-                  failed "Could not change withholding"
-              ))
+                        (w_open, w_saving, toast, refresh)
+                        set_user_withhold(w_id.get(), w_allow.get());
+                        ok withhold_changed;
+                        failed withhold_failed
+                    ))
         }
     )
 
@@ -736,19 +747,19 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
         alert: true,
         tone: Tone::Danger,
         badge: Some(iconify_icon!("lucide:user-minus")),
-        title: view! { "Remove from the list?" },
+        title: view! { (t!(users_remove.title)) },
         description: view! {
             <span class="font-medium text-foreground">$(r_name.get())</span>
-            " loses access and leaves this list. Records they added stay. You can add them again later."
+            (t!(users_remove.text))
         },
-        submit_text: "Remove",
+        submit_text: &remove_text,
         submit: attributes! {
             @click=(submit!(
-                  (r_open, removing, toast, refresh)
-                  remove_user_access(r_id.get());
-                  ok "User removed";
-                  failed "Could not remove"
-              ))
+                        (r_open, removing, toast, refresh)
+                        remove_user_access(r_id.get());
+                        ok removed;
+                        failed remove_failed
+                    ))
         }
     )
 
@@ -762,11 +773,9 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
         header: view! {
             dialog_title(
                 attrs: attributes! { id="user-add-dialog-title" },
-                "Add a user"
+                (t!(users_add.title))
             )
-            dialog_description(
-                "Search everyone who has signed in to the auth server. Admins and people already listed aren't shown."
-            )
+            dialog_description((t!(users_add.text)))
         },
         <div class="relative">
             icon(
@@ -779,8 +788,8 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                 attrs: attributes! {
                     type="search"
                     class="pl-9"
-                    placeholder="Name, email or username"
-                    aria-label="Search users"
+                    placeholder=(t!(users_search.placeholder))
+                    aria-label=(t!(users_search))
                     autocomplete="off"
                     autocapitalize="none"
                     :value=$(query.get())
@@ -803,7 +812,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
             button(
                 variant: ButtonVariant::Outline,
                 attrs: attributes! { type="button" @click=$(|_e: Event| add_open.set(false)) },
-                "Close"
+                (t!(common_close))
             )
         )
     )
@@ -815,31 +824,31 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
         saving: &adding,
         alert: true,
         badge: Some(iconify_icon!("lucide:user-plus")),
-        title: view! { "Give access?" },
+        title: view! { (t!(users_give_title)) },
         description: view! {
             <span class="font-medium text-foreground">$(pick.get().name)</span>
             <span class="block truncate">$(pick.get().email)</span>
         },
-        cancel_text: "Back",
-        submit_text: "Add",
+        cancel_text: Some(&back),
+        submit_text: &add_text,
         submit: attributes! {
             @click=(submit!(
-                  (pick_open, adding, toast, refresh)
-                  add_user_access(pick.get().id, pick_role.get());
-                  ok "User added";
-                  failed "Could not add";
-                  then { add_open.set(false); }
-              ))
+                        (pick_open, adding, toast, refresh)
+                        add_user_access(pick.get().id, pick_role.get());
+                        ok added;
+                        failed add_failed;
+                        then { add_open.set(false); }
+                    ))
         },
         <div class="flex flex-col gap-2">
-            <p class="text-sm font-medium">"Access"</p>
-            segments(label: "Access level", options: &grantable, value: &pick_role)
+            <p class="text-sm font-medium">(t!(header_access))</p>
+            segments(label: &access_label, options: &grantable, value: &pick_role)
             <p class="text-xs text-muted-foreground">
                 <span :hidden=$(pick_role.get() != "adder")>
-                    "Can view and add rent; additions wait for an admin's approval."
+                    (t!(users_role_hint, role: "adder"))
                 </span>
                 <span :hidden=$(pick_role.get() != "viewer")>
-                    "Can only view records."
+                    (t!(users_role_hint, role: "viewer"))
                 </span>
             </p>
         </div>

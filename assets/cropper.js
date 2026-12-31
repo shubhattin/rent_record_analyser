@@ -39,10 +39,17 @@
 
   const fmtSize = (n) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.ceil(n / 1024)} KB`);
 
-  const showError = (text) => {
+  // A message in the page's language, from the dialog's `data-texts` (rendered by
+  // `cropper_texts` in widgets.rs). `detail` replaces `%s`.
+  const text = (key, detail = '') => {
+    const texts = JSON.parse($('cropper').dataset.texts || '{}');
+    return (texts[key] || key).replace('%s', () => detail);
+  };
+
+  const showError = (message) => {
     const el = $('cropper-error');
-    el.textContent = text || '';
-    el.hidden = !text;
+    el.textContent = message || '';
+    el.hidden = !message;
   };
 
   const setBusy = (busy) => {
@@ -101,12 +108,12 @@
   const decodeError = (file, kind) => {
     const name = file.name || '';
     if (kind === 'heic' || /\.(heic|heif)$/i.test(name)) {
-      return 'HEIC/HEIF photos aren\u2019t supported by this browser. Use the Camera button, or export/share the photo as JPEG, PNG, or WebP.';
+      return text('heic');
     }
     if (kind === 'tiff' || /\.tiff?$/i.test(name)) {
-      return 'TIFF images aren\u2019t supported by this browser. Convert to JPEG, PNG, or WebP first.';
+      return text('tiff');
     }
-    return 'This image couldn\u2019t be opened here. Try a JPEG, PNG, WebP, AVIF, GIF, or BMP image.';
+    return text('decode');
   };
 
   // Pixel size of an <img>, canvas or ImageBitmap.
@@ -350,12 +357,12 @@
     let quality = QUALITY[mode];
     for (let i = 0; i < 4; i++) {
       const encoded = await encodeImage(c, quality);
-      if (!encoded) throw new Error('This browser couldn\u2019t convert the image. Try another browser.');
+      if (!encoded) throw new Error(text('convert'));
       if (encoded.blob.size <= MAX_BYTES) return encoded;
       if (encoded.mime === 'image/png') break; // PNG is lossless, so retrying won't shrink it
       quality -= 0.15;
     }
-    throw new Error('The image is too large even after compressing it.');
+    throw new Error(text('too_large'));
   };
 
   const upload = async (blob, mime) => {
@@ -365,15 +372,15 @@
       headers: { 'Content-Type': mime },
       credentials: 'same-origin',
     });
-    if (response.status === 401 || response.status === 403) throw new Error('You can\u2019t upload here. Sign in again?');
-    if (response.status === 413) throw new Error('The file is larger than 4 MB.');
+    if (response.status === 401 || response.status === 403) throw new Error(text('denied'));
+    if (response.status === 413) throw new Error(text('file_too_large'));
     let result = null;
     try {
       result = await response.json();
     } catch {
-      throw new Error('Upload failed, try again.');
+      throw new Error(text('failed'));
     }
-    if (!result.ok) throw new Error(result.message || 'Upload failed, try again.');
+    if (!result.ok) throw new Error(result.message || text('failed'));
     return result.message || '';
   };
 
@@ -439,7 +446,7 @@
       stream: null,
       request: 0,
     };
-    $('cropper-title').textContent = el.dataset.title || 'Upload';
+    $('cropper-title').textContent = el.dataset.title || text('upload');
     $('cropper-info').textContent = '';
     showError('');
     setBusy(false);
@@ -480,14 +487,14 @@
     if (isPdf) {
       $('cropper-pdf-name').textContent = file.name;
       $('cropper-info').textContent = `PDF \u00b7 ${fmtSize(file.size)}`;
-      if (state.mode !== 'doc') return showError('Pick a photo, not a PDF.');
-      if (file.size > MAX_BYTES) return showError('This PDF is larger than 4 MB. Compress it first, or upload photos of the pages.');
+      if (state.mode !== 'doc') return showError(text('photo_not_pdf'));
+      if (file.size > MAX_BYTES) return showError(text('pdf_too_large'));
       state.pdf = file.slice(0, file.size, 'application/pdf');
       return;
     }
     if (detected.kind === 'other') {
       showView(null);
-      return showError(state.mode === 'doc' ? 'Pick a photo or a PDF.' : 'Pick a photo.');
+      return showError(text(state.mode === 'doc' ? 'pick_photo_or_pdf' : 'pick_photo'));
     }
     await cropImage(file, detected);
   };
@@ -508,12 +515,12 @@
     switch (error.name) {
       case 'NotAllowedError':
       case 'PermissionDeniedError':
-        return 'Camera permission was denied. Allow camera access or choose a file instead.';
+        return text('camera_denied');
       case 'NotFoundError':
       case 'NotReadableError':
-        return 'No camera available. Choose a file instead.';
+        return text('camera_none');
       default:
-        return `The camera could not be started (${error.message || error.name}). Choose a file instead.`;
+        return text('camera_failed', error.message || error.name);
     }
   };
 
@@ -526,7 +533,7 @@
     const stale = () => state !== session || state.request !== request;
     showError('');
     showView('camera');
-    $('cropper-info').textContent = 'Camera';
+    $('cropper-info').textContent = text('camera');
     $('cropper-snap').disabled = true; // until there is a picture
     try {
       const stream = await requestCamera(state.facingMode);
@@ -579,7 +586,7 @@
     if (state !== session || state.request !== request) return; // closed or flipped
     if (blob) return cropImage(blob, await detectKind(blob));
     showView(null);
-    showError('The photo could not be taken. Try again.');
+    showError(text('snap_failed'));
   };
 
   document.addEventListener('change', (event) => {
@@ -601,7 +608,7 @@
     if (!document.hidden || !state || !state.stream) return;
     stopCamera();
     showView(null, { retry: true, chooseFile: true });
-    showError('Camera paused while the app was in the background.');
+    showError(text('camera_paused'));
   });
 
   const ready = () => {

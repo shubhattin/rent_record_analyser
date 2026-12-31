@@ -13,11 +13,12 @@ use topcoat::{
   view::{Child, View, attributes, component, view},
 };
 
-use super::app_header::theme_menu;
+use super::app_header::{lang_menu, theme_menu};
 use super::button::{ButtonSize, ButtonVariant, button, button_variants};
 use super::input::input;
 use super::label::label;
 use crate::features::auth::User;
+use crate::t;
 
 /// Official Google "G" (Lucide ships no brand icons).
 #[component]
@@ -79,13 +80,16 @@ pub async fn brand_mark(cx: &Cx, #[default] large: bool) -> Result<impl View> {
 })
 }
 
-/// Full-page frame for the auth screens: a centered column with the theme menu
-/// in the corner.
+/// Full-page frame for the auth screens: a centered column with the language and
+/// theme menus in the corner.
 #[component]
 pub async fn auth_shell(cx: &Cx, #[default] child: Child<'_>) -> Result<impl View> {
   Ok(view! {
     <main class="app-backdrop relative flex min-h-svh flex-col bg-background">
-        <div class="flex justify-end p-4">theme_menu()</div>
+        <div class="flex justify-end gap-1 p-4">
+            lang_menu()
+            theme_menu()
+        </div>
         <div class="flex flex-1 items-center justify-center px-4 pb-20">
             <div class="rise w-full max-w-sm">(child)</div>
         </div>
@@ -112,11 +116,11 @@ pub async fn sign_in_card(cx: &Cx, error: Option<&str>, email: &str) -> Result<i
             ))
         >
             google_icon()
-            "Continue with Google"
+            (t!(auth_google))
         </a>
         <div class="flex items-center gap-3 text-xs text-muted-foreground uppercase">
             <span class="h-px flex-1 bg-border"></span>
-            "or"
+            (t!(auth_or))
             <span class="h-px flex-1 bg-border"></span>
         </div>
         <form
@@ -126,7 +130,7 @@ pub async fn sign_in_card(cx: &Cx, error: Option<&str>, email: &str) -> Result<i
             @submit=$(|_e: Event| pending.set(true))
         >
             <div class="flex flex-col gap-2">
-                label(attrs: attributes! { for="email" }, "Email or username")
+                label(attrs: attributes! { for="email" }, (t!(auth_identifier)))
                 input(
                     attrs: attributes! {
                         id="email"
@@ -143,7 +147,7 @@ pub async fn sign_in_card(cx: &Cx, error: Option<&str>, email: &str) -> Result<i
                 )
             </div>
             <div class="flex flex-col gap-2">
-                label(attrs: attributes! { for="password" }, "Password")
+                label(attrs: attributes! { for="password" }, (t!(auth_password)))
                 input(
                     attrs: attributes! {
                         id="password"
@@ -178,10 +182,10 @@ pub async fn sign_in_card(cx: &Cx, error: Option<&str>, email: &str) -> Result<i
                         data: iconify_icon!("lucide:loader-circle"),
                         attrs: attributes! { class="size-4 animate-spin" }
                     )
-                    "Signing in…"
+                    (t!(auth_signing_in))
                 </span>
                 <span class="contents" :hidden=$(pending.get())>
-                    "Sign in"
+                    (t!(auth_sign_in))
                     icon(
                         data: iconify_icon!("lucide:arrow-right"),
                         attrs: attributes! { class="size-4" }
@@ -207,11 +211,15 @@ pub async fn no_access(cx: &Cx, user: &User) -> Result<impl View> {
             )
         </span>
         <div class="flex flex-col gap-2">
-            <h1 class="text-2xl font-semibold tracking-tight">"No access yet"</h1>
+            <h1 class="text-2xl font-semibold tracking-tight">(t!(auth_no_access))</h1>
+            // The email sits inside the sentence: the text before and after it
+            // are separate attributes, so each language can place it.
             <p class="text-sm text-muted-foreground">
-                "Signed in as "
+                (t!(auth_no_access.before))
+                " "
                 <span class="font-medium text-foreground">(&user.email)</span>
-                " has no access here."
+                " "
+                (t!(auth_no_access.after))
             </p>
         </div>
         <form
@@ -226,7 +234,7 @@ pub async fn no_access(cx: &Cx, user: &User) -> Result<impl View> {
                     data: iconify_icon!("lucide:log-out"),
                     attrs: attributes! { class="size-4" }
                 )
-                "Sign in with another account"
+                (t!(auth_switch_account))
             )
         </form>
     </div>

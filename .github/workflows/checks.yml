@@ -17,3 +17,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      # Every `t!` message must exist in English and Hindi, with the variables it uses.
+      # Same version as `topcoat` in Cargo.toml; rust-cache keeps the installed binary.
+      - run: topcoat --version | grep -qF 0.12.1 || cargo install topcoat-cli --version 0.12.1 --locked
+      - run: topcoat l10n check --bin main

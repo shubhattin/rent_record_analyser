@@ -12,6 +12,7 @@ use topcoat::{
 
 use super::auth_screens::brand_mark;
 use super::button::{ButtonVariant, button};
+use crate::t;
 
 /// One numbered step in the iOS dialog.
 #[component]
@@ -31,6 +32,9 @@ async fn step(cx: &Cx, n: &str, glyph: topcoat::icon::IconData, text: &str) -> R
 
 #[component]
 pub async fn pwa_install(cx: &Cx) -> Result<impl View> {
+  let step_share = t!(pwa_step_share).resolve(cx);
+  let step_choose = t!(pwa_step_choose).resolve(cx);
+  let step_add = t!(pwa_step_add).resolve(cx);
   Ok(view! {
     <section id="pwa-install" hidden="" class="mx-auto w-full max-w-5xl px-4 pb-8">
         <div
@@ -38,9 +42,9 @@ pub async fn pwa_install(cx: &Cx) -> Result<impl View> {
         >
             brand_mark()
             <div class="flex min-w-0 flex-1 flex-col">
-                <span class="text-sm font-medium">"Install Rent Record"</span>
+                <span class="text-sm font-medium">(t!(pwa_title))</span>
                 <span class="truncate text-xs text-muted-foreground">
-                    "Use it like an app"
+                    (t!(pwa_subtitle))
                 </span>
             </div>
             button(
@@ -49,7 +53,7 @@ pub async fn pwa_install(cx: &Cx) -> Result<impl View> {
                     data: iconify_icon!("lucide:download"),
                     attrs: attributes! { class="size-4" }
                 )
-                "Install"
+                (t!(pwa_install))
             )
         </div>
     </section>
@@ -63,34 +67,24 @@ pub async fn pwa_install(cx: &Cx) -> Result<impl View> {
             <div class="flex items-center gap-3">
                 brand_mark()
                 <h2 id="pwa-ios-title" class="text-lg leading-none font-semibold">
-                    "Add to Home Screen"
+                    (t!(pwa_ios_title))
                 </h2>
             </div>
             <ol class="flex flex-col gap-4">
-                step(
-                    n: "1",
-                    glyph: iconify_icon!("lucide:share"),
-                    text: "Tap the Share button"
-                )
+                step(n: "1", glyph: iconify_icon!("lucide:share"), text: &step_share)
                 step(
                     n: "2",
                     glyph: iconify_icon!("lucide:square-plus"),
-                    text: "Choose \u{201c}Add to Home Screen\u{201d}"
+                    text: &step_choose
                 )
-                step(
-                    n: "3",
-                    glyph: iconify_icon!("lucide:check"),
-                    text: "Tap \u{201c}Add\u{201d}"
-                )
+                step(n: "3", glyph: iconify_icon!("lucide:check"), text: &step_add)
             </ol>
-            <p class="text-xs text-muted-foreground">
-                "In Safari the Share button is in the toolbar; on iPad it is at the top."
-            </p>
+            <p class="text-xs text-muted-foreground">(t!(pwa_ios_hint))</p>
             <div class="flex justify-end">
                 button(
                     variant: ButtonVariant::Outline,
                     attrs: attributes! { type="button" data-close="" },
-                    "Done"
+                    (t!(common_done))
                 )
             </div>
         </div>

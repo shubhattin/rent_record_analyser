@@ -25,6 +25,7 @@ use topcoat::{
   Result,
   context::{Cx, context, memoize},
   cookie::{Cookies, SameSite, cookie_store, cookies, time::Duration},
+  l10n::Translation,
   router::{
     content::Form,
     error::{SeeOther, forbidden, internal_server_error, see_other, unauthorized},
@@ -35,7 +36,9 @@ use topcoat::{
 };
 
 use crate::entities::user_permissions;
+use crate::features::lang::Msg;
 use crate::state::AppState;
+use crate::{msg, t};
 
 /// Auth-server role with full access (the only one that can edit and approve records).
 pub const ADMIN_ROLE: &str = "admin";
@@ -129,12 +132,16 @@ impl Access {
     }
   }
 
-  pub fn label(self) -> &'static str {
+  pub fn slug(self) -> &'static str {
     match self {
-      Self::Admin => "Admin",
-      Self::Adder => "Adder",
-      Self::Viewer => "Viewer",
+      Self::Admin => "admin",
+      Self::Adder => "adder",
+      Self::Viewer => "viewer",
     }
+  }
+
+  pub fn label(self) -> Translation<'static> {
+    t!(access_role, role: self.slug())
   }
 
   pub fn is_admin(self) -> bool {
@@ -275,13 +282,34 @@ fn query(pairs: &[(&str, &str)]) -> String {
   url.query().unwrap_or_default().to_owned()
 }
 
-/// Human-readable form of an `?error=` code (`invalid_credentials` /
-/// `INVALID_USERNAME_OR_PASSWORD` → lower-case words).
-pub fn error_message(code: &str) -> String {
-  if code == "too_many_attempts" {
-    return "too many attempts. Wait 10 seconds and try again.".to_owned();
+/// The `?error=` codes with their own Hindi message; English shows every code
+/// as text (`invalid_credentials` → "invalid credentials").
+fn error_kind(code: &str) -> &'static str {
+  match code {
+    "too_many_attempts" => "too_many_attempts",
+    "auth_unavailable" => "auth_unavailable",
+    "email_not_verified" => "email_not_verified",
+    "invalid_credentials"
+    | "invalid_email_or_password"
+    | "invalid_username_or_password"
+    | "invalid_password"
+    | "invalid_email"
+    | "invalid_username"
+    | "user_not_found"
+    | "credential_account_not_found" => "invalid_credentials",
+    _ => "other",
   }
-  code.replace('_', " ").to_lowercase()
+}
+
+/// The message for an `?error=` code in the request's language. In English it
+/// is the code as lower-case words (`INVALID_USERNAME_OR_PASSWORD` → "invalid
+/// username or password"); the screen capitalizes the first letter.
+pub fn error_message(cx: &Cx, code: &str) -> String {
+  let code = code.to_lowercase();
+  let text = code.replace('_', " ");
+  t!(auth_error, kind: error_kind(&code), text)
+    .resolve(cx)
+    .into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -546,9 +574,9 @@ pub struct UserSearch<'a> {
 pub async fn search_users(
   cx: &Cx,
   search: &UserSearch<'_>,
-) -> std::result::Result<SearchPage, String> {
+) -> std::result::Result<SearchPage, Msg> {
   let Some(cookie) = request_cookie(cx) else {
-    return Err("Signed out.".to_owned());
+    return Err(msg!(auth_err_signed_out));
   };
   let result = async {
     state(cx)
@@ -565,7 +593,7 @@ pub async fn search_users(
   .await;
   result.map_err(|e| {
     eprintln!("user search failed: {e}");
-    "Couldn't reach the auth server, try again.".to_owned()
+    msg!(auth_err_unreachable)
   })
 }
 
@@ -575,12 +603,19 @@ mod tests {
 
   #[test]
   fn error_codes_read_as_text() {
-    assert_eq!(error_message("invalid_credentials"), "invalid credentials");
+    use crate::features::lang::{Lang, plain, test_cx};
+    let cx = &test_cx(Lang::En);
     assert_eq!(
-      error_message("INVALID_USERNAME_OR_PASSWORD"),
+      plain(error_message(cx, "invalid_credentials")),
+      "invalid credentials"
+    );
+    assert_eq!(
+      plain(error_message(cx, "INVALID_USERNAME_OR_PASSWORD")),
       "invalid username or password"
     );
-    assert!(error_message("too_many_attempts").contains("Wait 10 seconds"));
+    assert!(error_message(cx, "too_many_attempts").contains("Wait 10 seconds"));
+    let hi = &test_cx(Lang::Hi);
+    assert!(!plain(error_message(hi, "invalid_credentials")).contains("invalid"));
   }
 
   #[test]

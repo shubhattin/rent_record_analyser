@@ -9,22 +9,23 @@ use sea_orm::{
 
 use crate::entities::audit_logs;
 use crate::features::auth::{Access, Viewer};
+use crate::features::lang::Msg;
 use crate::utils::db::{db_error, now};
 
-/// Entity types as (slug, label), for the filter; `all` means no filter.
-pub const ENTITY_TYPES: [(&str, &str); 12] = [
-  ("all", "All"),
-  ("record", "Records"),
-  ("renter", "Renters"),
-  ("phone", "Phones"),
-  ("stay", "Stays"),
-  ("room", "Rooms"),
-  ("rate_change", "Rent changes"),
-  ("adjustment", "Adjustments"),
-  ("document", "Documents"),
-  ("file", "Files"),
-  ("permission", "Permissions"),
-  ("hold", "Withheld funds"),
+/// Entity types for the filter (labels: `audit_entity`); `all` means no filter.
+pub const ENTITY_TYPES: [&str; 12] = [
+  "all",
+  "record",
+  "renter",
+  "phone",
+  "stay",
+  "room",
+  "rate_change",
+  "adjustment",
+  "document",
+  "file",
+  "permission",
+  "hold",
 ];
 
 /// Who made a change: auth-server user id and their role here at the time.
@@ -72,7 +73,7 @@ pub struct AuditEntry<'a> {
 }
 
 /// Adds `entry` on the caller's connection or transaction.
-pub async fn record(db: &impl ConnectionTrait, entry: AuditEntry<'_>) -> Result<(), String> {
+pub async fn record(db: &impl ConnectionTrait, entry: AuditEntry<'_>) -> Result<(), Msg> {
   audit_logs::ActiveModel {
     actor_id: Set(entry.actor.user_id.to_owned()),
     actor_role: Set(entry.actor.role.to_owned()),
@@ -125,7 +126,7 @@ pub async fn list(
   db: &DatabaseConnection,
   filter: &AuditFilter,
   limit: u64,
-) -> Result<(Vec<audit_logs::Model>, u64), String> {
+) -> Result<(Vec<audit_logs::Model>, u64), Msg> {
   let query = filtered(filter);
   let total = query
     .clone()
@@ -188,11 +189,11 @@ mod tests {
 
   #[test]
   fn entity_types_are_unique() {
-    let mut slugs: Vec<_> = ENTITY_TYPES.iter().map(|(slug, _)| slug).collect();
+    let mut slugs = ENTITY_TYPES.to_vec();
     slugs.sort_unstable();
     slugs.dedup();
     assert_eq!(slugs.len(), ENTITY_TYPES.len());
-    assert_eq!(ENTITY_TYPES[0].0, "all");
+    assert_eq!(ENTITY_TYPES[0], "all");
   }
 
   #[test]

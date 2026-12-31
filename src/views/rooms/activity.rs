@@ -16,9 +16,10 @@ use crate::components::button::{ButtonVariant, button};
 use crate::components::empty::empty;
 use crate::entities::room_activity;
 use crate::features::auth::{require_access, user_names};
-use crate::features::records::date_label;
+use crate::features::lang::date_label;
 use crate::features::rooms::{self, ActivityScope};
 use crate::state::AppState;
+use crate::{t, tr};
 
 const PAGE: usize = 40;
 const LIMIT_MAX: usize = 2000;
@@ -62,10 +63,14 @@ fn action_tone(action: &str) -> &'static str {
 }
 
 /// `5 Mar 2026, 14:05` in India time.
-fn when(entry: &room_activity::Model) -> String {
+fn when(cx: &Cx, entry: &room_activity::Model) -> String {
   let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("valid offset");
   let at = entry.created_at.with_timezone(&ist);
-  format!("{}, {}", date_label(at.date_naive()), at.format("%H:%M"))
+  format!(
+    "{}, {}",
+    date_label(cx, at.date_naive()),
+    at.format("%H:%M")
+  )
 }
 
 /// A list of entries with who made them. `compact` for the side panels.
@@ -78,7 +83,7 @@ pub async fn activity_list(
 ) -> Result<impl View> {
   Ok(view! {
     if entries.is_empty() {
-        <p class="text-sm text-muted-foreground">"Nothing yet."</p>
+        <p class="text-sm text-muted-foreground">(t!(activity_nothing))</p>
     } else {
         <ol
             class=(if compact {
@@ -92,8 +97,8 @@ pub async fn activity_list(
                 let who = names
                     .get(&entry.user_id)
                     .cloned()
-                    .unwrap_or_else(|| "Someone".to_owned());
-                let at = when(entry);
+                    .unwrap_or_else(|| tr!(cx, common_someone));
+                let at = when(cx, entry);
                 <li
                     class=(if compact { "flex gap-2.5" } else { "flex gap-3 px-4 py-3" })
                 >
@@ -133,7 +138,10 @@ pub async fn activity_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
   let shown = limit.get().clamp(1, LIMIT_MAX);
   let db = &context::<AppState>(cx).db;
   let loaded = rooms::activity(db, ActivityScope::All, shown as u64 + 1).await;
-  let error = loaded.as_ref().err().cloned();
+  let error = loaded.as_ref().err().map(|e| e.text(cx));
+  let load_failed = tr!(cx, activity_load_failed);
+  let no_changes = tr!(cx, activity_empty);
+  let no_changes_hint = tr!(cx, activity_empty_hint);
   let mut entries = loaded.unwrap_or_default();
   let more = entries.len() > shown;
   entries.truncate(shown);
@@ -148,16 +156,14 @@ pub async fn activity_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
             if let Some(error) = &error {
                 empty(
                     icon_data: iconify_icon!("lucide:triangle-alert"),
-                    title: "Couldn't load activity",
+                    title: &load_failed,
                     description: Some(error.as_str())
                 )
             } else if entries.is_empty() {
                 empty(
                     icon_data: iconify_icon!("lucide:history"),
-                    title: "No changes yet",
-                    description: Some(
-                        "Room assignments, renter edits and uploads show up here with who made them.",
-                    )
+                    title: &no_changes,
+                    description: Some(no_changes_hint.as_str())
                 )
             } else {
                 activity_list(entries: &entries, names: &names)
@@ -171,7 +177,7 @@ pub async fn activity_panel(cx: &Cx, version: Signal<usize>) -> Result<impl View
                         type="button"
                         @click=$(|_e: Event| limit.set(limit.get() + PAGE))
                     },
-                    "Load more"
+                    (t!(common_load_more))
                 )
             </div>
         }

@@ -5,6 +5,9 @@ use sea_orm::{
   PrimaryKeyTrait, prelude::DateTimeWithTimeZone,
 };
 
+use crate::features::lang::Msg;
+use crate::msg;
+
 pub type DbPool = DatabaseConnection;
 
 /// Connect to Postgres (Rustls-backed when using `postgresql://…` URLs, e.g. Neon).
@@ -28,10 +31,10 @@ pub fn now() -> DateTimeWithTimeZone {
 }
 
 /// Logs a failed query as `action`; the user only sees a generic message.
-pub fn db_error(action: &str) -> impl Fn(DbErr) -> String {
+pub fn db_error(action: &str) -> impl Fn(DbErr) -> Msg {
   move |e| {
     eprintln!("{action} failed: {e}");
-    "Database error, try again.".to_owned()
+    msg!(common_db_error)
   }
 }
 
@@ -39,10 +42,8 @@ pub fn db_error(action: &str) -> impl Fn(DbErr) -> String {
 pub async fn by_id<E: EntityTrait>(
   db: &impl ConnectionTrait,
   id: impl Into<<E::PrimaryKey as PrimaryKeyTrait>::ValueType>,
-  missing: &str,
-) -> Result<E::Model, String> {
+  missing: Msg,
+) -> Result<E::Model, Msg> {
   let row = E::find_by_id(id).one(db).await;
-  row
-    .map_err(db_error("load by id"))?
-    .ok_or_else(|| missing.to_owned())
+  row.map_err(db_error("load by id"))?.ok_or(missing)
 }

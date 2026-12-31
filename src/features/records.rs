@@ -16,7 +16,10 @@ use serde_json::{Value, json};
 use crate::entities::rent_data::{self, RentType};
 use crate::entities::{renters, tenancies, verification_requests};
 use crate::features::audit::{self, Actor, AuditEntry};
+use crate::features::lang::{self, Msg};
 use crate::utils::db::{by_id, db_error, now};
+use crate::{msg, tr};
+use topcoat::context::Cx;
 
 pub const MONTH_NAMES: [&str; 12] = [
   "January",
@@ -372,13 +375,13 @@ pub struct RenterOption {
 impl RenterOption {
   /// `Ravi Kumar · Room 03, 04`, `Sita Devi (past)`, or just the name of a
   /// renter who never had a room.
-  pub fn label(&self) -> String {
+  pub fn label(&self, cx: &Cx) -> String {
     if self.rooms.is_empty() {
       self.name.clone()
     } else if self.is_current {
-      format!("{} · Room {}", self.name, self.rooms.join(", "))
+      tr!(cx, record_renter_current, name: self.name.as_str(), rooms: self.rooms.join(", "))
     } else {
-      format!("{} (past)", self.name)
+      tr!(cx, record_renter_past, name: self.name.as_str())
     }
   }
 }
@@ -575,26 +578,21 @@ pub struct ValidRecord {
 }
 
 impl RecordInput {
-  pub fn validate(&self) -> Result<ValidRecord, String> {
-    let rent_type = RentType::parse(self.rent_type.trim())
-      .ok_or_else(|| "Choose rent or electricity".to_owned())?;
-    let date = NaiveDate::parse_from_str(self.date.trim(), "%Y-%m-%d")
-      .map_err(|_| "Enter a valid payment date".to_owned())?;
+  pub fn validate(&self) -> Result<ValidRecord, Msg> {
+    let rent_type = RentType::parse(self.rent_type.trim()).ok_or_else(|| msg!(record_err_type))?;
+    let date =
+      NaiveDate::parse_from_str(self.date.trim(), "%Y-%m-%d").map_err(|_| msg!(record_err_date))?;
     if !(2000..=2100).contains(&date.year()) {
-      return Err("Enter a valid payment date".to_owned());
+      return Err(msg!(record_err_date));
     }
-    let (year, month) =
-      parse_month(&self.month).ok_or_else(|| "Choose the month this payment is for".to_owned())?;
+    let (year, month) = parse_month(&self.month).ok_or_else(|| msg!(record_err_month))?;
     let amount: i32 = self
       .amount
       .trim()
       .parse()
-      .map_err(|_| "Amount must be a whole number of rupees".to_owned())?;
+      .map_err(|_| msg!(record_err_amount_whole))?;
     if !(1..=AMOUNT_MAX).contains(&amount) {
-      return Err(format!(
-        "Amount must be between ₹1 and {}",
-        inr(AMOUNT_MAX.into())
-      ));
+      return Err(msg!(record_err_amount_range, max: inr(AMOUNT_MAX.into())));
     }
     let renter_id = match self.renter_id.trim() {
       "" | "0" => None,
@@ -603,16 +601,16 @@ impl RecordInput {
           .parse::<i32>()
           .ok()
           .filter(|id| *id > 0)
-          .ok_or_else(|| "Pick a valid renter".to_owned())?,
+          .ok_or_else(|| msg!(record_err_renter))?,
       ),
     };
     if rent_type == RentType::Electricity && renter_id.is_some() {
-      return Err("Electricity records cannot be linked to a renter".to_owned());
+      return Err(msg!(record_err_electricity_renter));
     }
     // One line: a note is shown inline (and in the approval comparison).
     let notes = self.notes.split_whitespace().collect::<Vec<_>>().join(" ");
     if notes.chars().count() > NOTES_MAX {
-      return Err(format!("Notes can be at most {NOTES_MAX} characters"));
+      return Err(msg!(record_err_notes, max: NOTES_MAX));
     }
     Ok(ValidRecord {
       rent_type,
@@ -625,11 +623,6 @@ impl RecordInput {
   }
 }
 
-const MISSING: &str = "This record no longer exists";
-const NOT_OWN: &str = "You can only edit payments you added";
-const NOT_PENDING: &str = "This payment is not awaiting approval";
-const CHANGED: &str = "This payment changed since you opened it; review it again";
-
 /// A record's change token: its `updated_at`, in microseconds.
 pub fn stamp(row: &rent_data::Model) -> String {
   row.updated_at.timestamp_micros().to_string()
@@ -638,16 +631,14 @@ pub fn stamp(row: &rent_data::Model) -> String {
 /// Record `id`, locked until the transaction ends. Every write locks the record
 /// before its verification request, so concurrent ones queue up (no deadlocks,
 /// and none acts on values another is changing).
-async fn locked(db: &impl ConnectionTrait, id: i32) -> Result<rent_data::Model, String> {
+async fn locked(db: &impl ConnectionTrait, id: i32) -> Result<rent_data::Model, Msg> {
   rent_data::Entity::find_by_id(id)
     .lock_exclusive()
     .one(db)
     .await
     .map_err(db_error("find record"))?
-    .ok_or_else(|| MISSING.to_owned())
+    .ok_or_else(|| msg!(record_err_missing))
 }
-const RENTER_MISSING: &str = "Selected renter no longer exists";
-const RENTER_REQUIRED: &str = "Pick the renter for this payment";
 
 /// ` from Ravi Kumar`, or nothing.
 fn from_renter(renter: Option<&str>) -> String {
@@ -656,13 +647,19 @@ fn from_renter(renter: Option<&str>) -> String {
     .unwrap_or_default()
 }
 
-/// `₹5,000 for March 2026 from Ravi Kumar`, for toasts.
-fn describe(amount: i32, month: &str, renter: Option<&str>) -> String {
-  format!(
-    "{} for {}{}",
-    inr(amount.into()),
-    month_label(month.trim()),
-    from_renter(renter)
+/// What a write did, for the toast: `₹5,000 for March 2026 from Ravi Kumar`,
+/// with `outcome` one of `plain`, `reopened`, `deleted`, `restored`
+/// (`record_done`).
+fn describe(outcome: &'static str, amount: i32, month: &str, renter: Option<&str>) -> Msg {
+  let (year, month) = parse_month(month.trim()).unwrap_or((0, 1));
+  msg!(
+    record_done,
+    outcome,
+    amount: inr(amount.into()),
+    month,
+    year: year.to_string(),
+    has_renter: if renter.is_some() { "yes" } else { "no" },
+    renter: renter.unwrap_or_default().to_owned(),
   )
 }
 
@@ -717,10 +714,13 @@ fn snapshot(row: &rent_data::Model, renter: Option<&str>) -> Value {
   Snapshot::of(row, renter).json()
 }
 
-/// One field an edit changed, as the admin compares them: `(field, before, after)`.
+/// One field an edit changed, as the admin compares them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Change {
-  pub field: &'static str,
+  /// `type`, `amount`, `date`, `month`, `renter` or `notes`.
+  pub key: &'static str,
+  /// The field's name in the request's language.
+  pub field: String,
   pub before: String,
   pub after: String,
 }
@@ -729,55 +729,61 @@ pub struct Change {
 /// display form. `renter_before` / `renter_now` are the renters' current names
 /// (the snapshot's name is used when the earlier renter's is not given).
 pub fn review_changes(
+  cx: &Cx,
   previous: &Snapshot,
   current: &Record,
   renter_before: Option<&str>,
   renter_now: Option<&str>,
 ) -> Vec<Change> {
   let kind = |slug: &str| match slug {
-    "electricity" => "Electricity".to_owned(),
-    "rent" => "Rent".to_owned(),
+    "electricity" | "rent" => tr!(cx, record_kind, kind: slug),
     other => other.to_owned(),
   };
   let day = |raw: &str| {
     NaiveDate::parse_from_str(raw, "%Y-%m-%d")
-      .map(date_label)
+      .map(|date| lang::date_label(cx, date))
       .unwrap_or_else(|_| raw.to_owned())
   };
   let text = |value: Option<&str>| value.map_or_else(|| "—".to_owned(), str::to_owned);
+  let unknown = tr!(cx, common_unknown);
   let renter_label = |id: Option<i32>, name: Option<&str>| match id {
     None => "—".to_owned(),
-    Some(_) => name.unwrap_or("Unknown").to_owned(),
+    Some(_) => name.unwrap_or(&unknown).to_owned(),
   };
   let mut changes = Vec::new();
-  let mut push = |field, before: String, after: String| {
+  let mut push = |key: &'static str, before: String, after: String| {
     if before != after {
       changes.push(Change {
-        field,
+        key,
+        field: tr!(cx, record_field, field: key),
         before,
         after,
       });
     }
   };
   push(
-    "Type",
+    "type",
     kind(&previous.rent_type),
     kind(current.rent_type.slug()),
   );
   push(
-    "Amount",
+    "amount",
     inr(previous.amount.into()),
     inr(current.amount.into()),
   );
-  push("Paid on", day(&previous.date), date_label(current.date));
   push(
-    "For month",
-    month_label(&previous.month),
-    month_label(&current.month),
+    "date",
+    day(&previous.date),
+    lang::date_label(cx, current.date),
+  );
+  push(
+    "month",
+    lang::month_label(cx, &previous.month),
+    lang::month_label(cx, &current.month),
   );
   if previous.renter_id != current.renter_id {
     push(
-      "Renter",
+      "renter",
       renter_label(
         previous.renter_id,
         renter_before.or(previous.renter_name.as_deref()),
@@ -786,7 +792,7 @@ pub fn review_changes(
     );
   }
   push(
-    "Notes",
+    "notes",
     text(previous.notes.as_deref()),
     text(current.notes.as_deref()),
   );
@@ -794,10 +800,10 @@ pub fn review_changes(
 }
 
 /// Name of the renter `id`, who must exist.
-async fn renter_name(db: &impl ConnectionTrait, id: Option<i32>) -> Result<Option<String>, String> {
+async fn renter_name(db: &impl ConnectionTrait, id: Option<i32>) -> Result<Option<String>, Msg> {
   match id {
     Some(id) => {
-      let renter = by_id::<renters::Entity>(db, id, RENTER_MISSING).await?;
+      let renter = by_id::<renters::Entity>(db, id, msg!(record_err_renter_missing)).await?;
       Ok(Some(renter.name))
     }
     None => Ok(None),
@@ -812,7 +818,7 @@ async fn log(
   id: i32,
   summary: &str,
   details: Value,
-) -> Result<(), String> {
+) -> Result<(), Msg> {
   audit::record(
     db,
     AuditEntry {
@@ -834,14 +840,14 @@ pub async fn create(
   actor: Actor<'_>,
   is_admin: bool,
   input: &RecordInput,
-) -> Result<String, String> {
+) -> Result<Msg, Msg> {
   let valid = input.validate()?;
   if !is_admin {
     if valid.rent_type != RentType::Rent {
-      return Err("Only admins can add electricity records".to_owned());
+      return Err(msg!(record_err_admin_add_electricity));
     }
     if valid.renter_id.is_none() {
-      return Err(RENTER_REQUIRED.to_owned());
+      return Err(msg!(record_err_renter_required));
     }
   }
   let txn = db.begin().await.map_err(db_error("begin"))?;
@@ -879,7 +885,7 @@ pub async fn create(
   let logged = audit_summary("Added", &created, renter);
   log(&txn, actor, "record.create", created.id, &logged, details).await?;
   txn.commit().await.map_err(db_error("commit"))?;
-  Ok(describe(created.amount, &created.month, renter))
+  Ok(describe("plain", created.amount, &created.month, renter))
 }
 
 /// Update every field of record `id`. Admins edit anything and the approval
@@ -894,30 +900,30 @@ pub async fn update(
   actor: Actor<'_>,
   is_admin: bool,
   input: &RecordInput,
-) -> Result<String, String> {
+) -> Result<Msg, Msg> {
   let valid = input.validate()?;
   let txn = db.begin().await.map_err(db_error("begin"))?;
   let existing = locked(&txn, id).await?;
   if !is_admin {
     if existing.user_id != actor.user_id {
-      return Err(NOT_OWN.to_owned());
+      return Err(msg!(record_err_not_own));
     }
     if existing.rent_type != RentType::Rent {
-      return Err("Only admins can edit electricity records".to_owned());
+      return Err(msg!(record_err_admin_edit_electricity));
     }
     if existing.renter_id.is_none() {
-      return Err("Only admins can edit unlinked records".to_owned());
+      return Err(msg!(record_err_admin_edit_unlinked));
     }
     if valid.rent_type != RentType::Rent {
-      return Err("Only admins can add electricity records".to_owned());
+      return Err(msg!(record_err_admin_add_electricity));
     }
     if valid.renter_id.is_none() {
-      return Err(RENTER_REQUIRED.to_owned());
+      return Err(msg!(record_err_renter_required));
     }
   }
   let renter = renter_name(&txn, valid.renter_id).await?;
   let renter = renter.as_deref();
-  let summary = describe(valid.amount, &valid.month, renter);
+  let summary = describe("plain", valid.amount, &valid.month, renter);
   let unchanged = existing.amount == valid.amount
     && existing.date == valid.date
     && existing.month.trim() == valid.month
@@ -972,14 +978,14 @@ pub async fn update(
   log(&txn, actor, "record.update", id, &logged, details).await?;
   txn.commit().await.map_err(db_error("commit"))?;
   Ok(if reopened {
-    format!("{summary}. It now awaits approval again.")
+    describe("reopened", updated.amount, &updated.month, renter)
   } else {
     summary
   })
 }
 
 /// Delete record `id` (its verification request goes with it).
-pub async fn delete(db: &DatabaseConnection, id: i32, actor: Actor<'_>) -> Result<String, String> {
+pub async fn delete(db: &DatabaseConnection, id: i32, actor: Actor<'_>) -> Result<Msg, Msg> {
   let txn = db.begin().await.map_err(db_error("begin"))?;
   let existing = locked(&txn, id).await?;
   let renter = renter_name(&txn, existing.renter_id).await?;
@@ -990,7 +996,7 @@ pub async fn delete(db: &DatabaseConnection, id: i32, actor: Actor<'_>) -> Resul
     .map_err(db_error("delete record"))?;
   // Someone else deleted it since it was loaded.
   if deleted.rows_affected == 0 {
-    return Err(MISSING.to_owned());
+    return Err(msg!(record_err_missing));
   }
   let mut details = snapshot(&existing, renter);
   details["added_by"] = json!(existing.user_id);
@@ -998,7 +1004,7 @@ pub async fn delete(db: &DatabaseConnection, id: i32, actor: Actor<'_>) -> Resul
   let details = json!({ "deleted": details });
   log(&txn, actor, "record.delete", id, &logged, details).await?;
   txn.commit().await.map_err(db_error("commit"))?;
-  Ok(describe(existing.amount, &existing.month, renter))
+  Ok(describe("plain", existing.amount, &existing.month, renter))
 }
 
 /// Approve record `id` (remove its verification request), as long as it is
@@ -1009,11 +1015,11 @@ pub async fn approve(
   id: i32,
   seen: &str,
   actor: Actor<'_>,
-) -> Result<String, String> {
+) -> Result<Msg, Msg> {
   let txn = db.begin().await.map_err(db_error("begin"))?;
   let existing = locked(&txn, id).await?;
   if stamp(&existing) != seen {
-    return Err(CHANGED.to_owned());
+    return Err(msg!(record_err_changed));
   }
   let renter = renter_name(&txn, existing.renter_id).await?;
   let renter = renter.as_deref();
@@ -1041,11 +1047,8 @@ pub async fn approve(
     log(&txn, actor, "record.approve", id, &logged, details).await?;
   }
   txn.commit().await.map_err(db_error("commit"))?;
-  Ok(describe(existing.amount, &existing.month, renter))
+  Ok(describe("plain", existing.amount, &existing.month, renter))
 }
-
-const UNTRACKED: &str = "This request is from before edits were tracked, so it may be an edit \
-                         of an approved payment. Use Edit or Delete instead";
 
 /// Whether [`reject`] can handle this request: an edit with its approved values,
 /// or a new payment known to be one (requests from before kinds were tracked
@@ -1069,21 +1072,21 @@ pub async fn reject(
   id: i32,
   seen: &str,
   actor: Actor<'_>,
-) -> Result<String, String> {
+) -> Result<Msg, Msg> {
   let txn = db.begin().await.map_err(db_error("begin"))?;
   let existing = locked(&txn, id).await?;
   if stamp(&existing) != seen {
-    return Err(CHANGED.to_owned());
+    return Err(msg!(record_err_changed));
   }
   let request = verification_requests::Entity::find_by_id(id)
     .lock_exclusive()
     .one(&txn)
     .await
     .map_err(db_error("find verification request"))?
-    .ok_or_else(|| NOT_PENDING.to_owned())?;
+    .ok_or_else(|| msg!(record_err_not_pending))?;
   let edit = request.kind == verification_requests::KIND_EDIT;
   if !rejectable(&request) {
-    return Err(UNTRACKED.to_owned());
+    return Err(msg!(record_err_untracked));
   }
   let renter = renter_name(&txn, existing.renter_id).await?;
   let current = Snapshot::of(&existing, renter.as_deref());
@@ -1100,14 +1103,14 @@ pub async fn reject(
     let logged = audit_summary("Rejected new", &existing, renter.as_deref());
     log(&txn, actor, "record.reject", id, &logged, details).await?;
     txn.commit().await.map_err(db_error("commit"))?;
-    return Ok(format!(
-      "Deleted {}",
-      describe(existing.amount, &existing.month, renter.as_deref())
+    return Ok(describe(
+      "deleted",
+      existing.amount,
+      &existing.month,
+      renter.as_deref(),
     ));
   }
-  let corrupt = || {
-    "The approved values of this payment are missing; edit the payment, then approve it".to_owned()
-  };
+  let corrupt = || msg!(record_err_corrupt);
   let previous: Snapshot = request
     .previous
     .clone()
@@ -1122,11 +1125,7 @@ pub async fn reject(
         .one(&txn)
         .await
         .map_err(db_error("find renter"))?
-        .ok_or_else(|| {
-          "The renter this payment was linked to before no longer exists; edit the payment, \
-           then approve it"
-            .to_owned()
-        })?
+        .ok_or_else(|| msg!(record_err_previous_renter))?
         .name,
     ),
     None => None,
@@ -1160,9 +1159,11 @@ pub async fn reject(
   );
   log(&txn, actor, "record.reject", id, &logged, details).await?;
   txn.commit().await.map_err(db_error("commit"))?;
-  Ok(format!(
-    "Put back {}",
-    describe(restored.amount, &restored.month, renter_before.as_deref())
+  Ok(describe(
+    "restored",
+    restored.amount,
+    &restored.month,
+    renter_before.as_deref(),
   ))
 }
 
@@ -1246,7 +1247,7 @@ mod tests {
     );
   }
 
-  fn linked(rent_type: &str, renter_id: &str, notes: &str) -> Result<ValidRecord, String> {
+  fn linked(rent_type: &str, renter_id: &str, notes: &str) -> Result<ValidRecord, Msg> {
     RecordInput {
       rent_type: rent_type.into(),
       date: "2026-03-05".into(),
@@ -1271,7 +1272,10 @@ mod tests {
     }
     for raw in ["-1", "abc", "1.5", "99999999999"] {
       assert_eq!(
-        linked("rent", raw, "").err().as_deref(),
+        linked("rent", raw, "")
+          .err()
+          .map(|e| e.english())
+          .as_deref(),
         Some("Pick a valid renter"),
         "{raw:?}"
       );
@@ -1283,7 +1287,10 @@ mod tests {
     assert_eq!(linked("electricity", "", "").unwrap().renter_id, None);
     assert_eq!(linked("electricity", "0", "").unwrap().renter_id, None);
     assert_eq!(
-      linked("electricity", "5", "").err().as_deref(),
+      linked("electricity", "5", "")
+        .err()
+        .map(|e| e.english())
+        .as_deref(),
       Some("Electricity records cannot be linked to a renter")
     );
   }
@@ -1320,7 +1327,11 @@ mod tests {
     ]
     .map(|(id, room, open)| (id, room.to_owned(), open));
     let options = group_renters(renters.into(), stays.into());
-    let labels: Vec<_> = options.iter().map(|r| (r.id, r.label())).collect();
+    let cx = &crate::features::lang::test_cx(crate::features::lang::Lang::En);
+    let labels: Vec<_> = options
+      .iter()
+      .map(|r| (r.id, crate::features::lang::plain(r.label(cx))))
+      .collect();
     let expected = [
       (4, "Anil · Room 06"),
       (5, "Anil · Room 05"),
@@ -1346,8 +1357,12 @@ mod tests {
       updated_at: now(),
     };
     assert_eq!(
-      describe(row.amount, &row.month, None),
+      describe("plain", row.amount, &row.month, None),
       "₹5,000 for February 2026"
+    );
+    assert_eq!(
+      describe("reopened", row.amount, &row.month, Some("Ravi")),
+      "₹5,000 for February 2026 from Ravi. It now awaits approval again."
     );
     assert_eq!(
       audit_summary("Added", &row, Some("Ravi")),
@@ -1397,22 +1412,27 @@ mod tests {
 
   #[test]
   fn review_changes_lists_only_what_changed() {
+    let cx = &crate::features::lang::test_cx(crate::features::lang::Lang::En);
     let same = record(5000, "2026-12", Some(7), None);
-    assert!(review_changes(&approved(), &same, Some("Ravi"), Some("Ravi")).is_empty());
+    assert!(review_changes(cx, &approved(), &same, Some("Ravi"), Some("Ravi")).is_empty());
 
     let edited = record(4500, "2026-11", Some(8), Some("partial"));
-    let changes = review_changes(&approved(), &edited, None, Some("Sita"));
-    let fields: Vec<_> = changes.iter().map(|c| c.field).collect();
+    let changes = review_changes(cx, &approved(), &edited, None, Some("Sita"));
+    let fields: Vec<_> = changes.iter().map(|c| c.field.as_str()).collect();
     assert_eq!(fields, ["Amount", "For month", "Renter", "Notes"]);
     assert_eq!(
       changes[0],
       Change {
-        field: "Amount",
+        key: "amount",
+        field: "Amount".into(),
         before: "₹5,000".into(),
         after: "₹4,500".into(),
       }
     );
-    assert_eq!(changes[1].before, "December 2026");
+    assert_eq!(
+      crate::features::lang::plain(&changes[1].before),
+      "December 2026"
+    );
     // The snapshot's name stands in when the earlier renter's isn't given.
     assert_eq!(
       (changes[2].before.as_str(), changes[2].after.as_str()),

@@ -20,12 +20,14 @@ use crate::components::toast::Toast;
 use crate::features::audit::Actor;
 use crate::features::auth::{require_access, require_adder};
 use crate::features::billing;
-use crate::features::records::{date_label, default_month, today};
+use crate::features::lang::{date_label, shown_err};
+use crate::features::records::{default_month, today};
 use crate::features::rooms::{self, RenterInput};
 use crate::state::AppState;
 use crate::views::rooms::widgets::{
   balance_badge, phone_search_fields, phones_summary, renter_fields, squash,
 };
+use crate::{t, tr};
 
 #[procedure]
 #[allow(clippy::too_many_arguments)]
@@ -52,11 +54,8 @@ async fn create_renter_proc(
     notes,
     opening_balance,
   };
-  Ok(
-    rooms::create_renter(db, Actor::from_viewer(viewer), &input)
-      .await
-      .map(|(id, _)| id),
-  )
+  let created = rooms::create_renter(db, Actor::from_viewer(viewer), &input).await;
+  Ok(shown_err(cx, created.map(|(id, _)| id)))
 }
 
 /// Whether the search `text` (trimmed, lowercase) finds this renter: part of the
@@ -73,11 +72,8 @@ fn found(row: &rooms::RenterRow, text: &str) -> bool {
     || row.rooms.iter().any(|code| code == text)
 }
 
-const FILTERS: [(&str, &str); 3] = [
-  ("current", "Living here"),
-  ("past", "Moved out"),
-  ("all", "All"),
-];
+/// `renters_filter` variants.
+const FILTERS: [&str; 3] = ["current", "past", "all"];
 
 #[shard]
 pub async fn renters_list(
@@ -101,7 +97,16 @@ pub async fn renters_list(
   let wanted = filter.get();
   let db = &context::<AppState>(cx).db;
   let loaded = rooms::renters_list(db).await;
-  let error = loaded.as_ref().err().cloned();
+  let error = loaded.as_ref().err().map(|e| e.text(cx));
+  let load_failed = tr!(cx, renters_load_failed);
+  let no_renters = tr!(cx, renters_empty);
+  let no_renters_hint = tr!(cx, renters_empty_hint);
+  let no_match = tr!(cx, renters_no_match);
+  let no_match_hint = tr!(cx, renters_no_match_hint);
+  let filters = FILTERS.map(|filter| (filter, tr!(cx, renters_filter, filter)));
+  let filter_label = tr!(cx, renters_show);
+  let add_text = tr!(cx, renters_add);
+  let added = tr!(cx, renters_added);
   let all = loaded.unwrap_or_default();
   let total = all.len();
   let rows: Vec<rooms::RenterRow> = all
@@ -144,15 +149,15 @@ pub async fn renters_list(
                     attrs: attributes! {
                         type="search"
                         class="pl-9"
-                        placeholder="Name, phone, address or room"
-                        aria-label="Search renters"
+                        placeholder=(t!(renters_search.placeholder))
+                        aria-label=(t!(renters_search))
                         autocomplete="off"
                         :value=$(query.get())
                         @input=$(|e: Event| query.set(e.target.value))
                     }
                 )
             </div>
-            segments(label: "Show", options: &FILTERS, value: &filter)
+            segments(label: &filter_label, options: &filters, value: &filter)
             if can_manage {
                 button(
                     size: ButtonSize::Sm,
@@ -176,7 +181,7 @@ pub async fn renters_list(
                         data: iconify_icon!("lucide:user-plus"),
                         attrs: attributes! { class="size-4" }
                     )
-                    "New renter"
+                    (t!(renters_new))
                 )
             }
         </div>
@@ -184,22 +189,20 @@ pub async fn renters_list(
             if let Some(error) = &error {
                 empty(
                     icon_data: iconify_icon!("lucide:triangle-alert"),
-                    title: "Couldn't load renters",
+                    title: &load_failed,
                     description: Some(error.as_str())
                 )
             } else if total == 0 {
                 empty(
                     icon_data: iconify_icon!("lucide:users"),
-                    title: "No renters yet",
-                    description: Some(
-                        "Add someone to a room from the Plan, or add a renter here.",
-                    )
+                    title: &no_renters,
+                    description: Some(no_renters_hint.as_str())
                 )
             } else if rows.is_empty() {
                 empty(
                     icon_data: iconify_icon!("lucide:search-x"),
-                    title: "No one matches",
-                    description: Some("Try another name, or show everyone.")
+                    title: &no_match,
+                    description: Some(no_match_hint.as_str())
                 )
             } else {
                 <ul class="flex flex-col divide-y">
@@ -208,17 +211,17 @@ pub async fn renters_list(
                         let id = row.renter.id;
                         let balance = ledgers
                             .get(&id)
-                            .and_then(|l| balance_badge(l.balance));
+                            .and_then(|l| balance_badge(cx, l.balance));
                         let phones = phones_summary(&row.phones);
                         let photo = row.photo.map(|p| format!("/api/rooms/files/{p}"));
                         let where_ = if !row.rooms.is_empty() {
-                            format!("Room {}", row.rooms.join(", "))
+                            tr!(cx, room_name, code: row.rooms.join(", "))
                         } else if let Some(left) = row.left_on {
-                            format!("Moved out {}", date_label(left))
+                            tr!(cx, renters_left_on, date: date_label(cx, left))
                         } else if row.has_stays {
-                            "Moved out".to_owned()
+                            tr!(cx, renters_filter, filter: "past")
                         } else {
-                            "No room yet".to_owned()
+                            tr!(cx, renters_no_room)
                         };
                         <li>
                             <button
@@ -275,7 +278,7 @@ pub async fn renters_list(
                                 if row.documents > 0 {
                                     <span
                                         class="inline-flex shrink-0 items-center gap-1 text-xs text-muted-foreground"
-                                        title="Documents"
+                                        title=(t!(audit_entity, entity: "document"))
                                     >
                                         icon(
                                             data: iconify_icon!("lucide:id-card"),
@@ -302,11 +305,9 @@ pub async fn renters_list(
         saving: &n_saving,
         error: Some(&n_error),
         wide: true,
-        title: view! { "New renter" },
-        description: view! {
-            "Only the name is needed. Photo, documents and a room can be added after."
-        },
-        submit_text: "Add renter",
+        title: view! { (t!(renters_new)) },
+        description: view! { (t!(renters_new.text)) },
+        submit_text: &add_text,
         glyph: Some(iconify_icon!("lucide:check")),
         // Not `submit!`: the procedure returns the new renter's id, to select them.
         submit: attributes! {
@@ -335,7 +336,7 @@ pub async fn renters_list(
                         Toast {
                             seq: toast.get().seq + 1,
                             kind: "success".to_owned(),
-                            title: "Renter added".to_owned(),
+                            title: added.clone(),
                             description: n_name.get().trim().to_owned(),
                         },
                     );

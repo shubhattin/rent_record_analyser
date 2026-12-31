@@ -19,32 +19,36 @@ use crate::components::empty::empty;
 use crate::components::segments::{SEGMENT, SEGMENTS};
 use crate::features::audit::{self, AuditFilter, ENTITY_TYPES};
 use crate::features::auth::{Viewer, require_admin, user_names};
-use crate::features::records::date_label;
+use crate::features::lang::{date_label, time_label};
 use crate::state::AppState;
+use crate::{t, tr};
 
 const PAGE: usize = 40;
 const LIMIT_MAX: usize = 2000;
 
 /// `31 Dec 2026, 4:58 PM` in India time.
-fn when(at: &DateTimeWithTimeZone) -> String {
+fn when(cx: &Cx, at: &DateTimeWithTimeZone) -> String {
   let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("valid offset");
   let at = at.with_timezone(&ist);
   format!(
     "{}, {}",
-    date_label(at.date_naive()),
-    at.format("%-I:%M %p")
+    date_label(cx, at.date_naive()),
+    time_label(cx, at)
   )
 }
 
 /// Label and colors of the actor's role badge.
-fn role_badge(role: &str) -> (&str, &'static str) {
+fn role_badge(cx: &Cx, role: &str) -> (String, &'static str) {
   match role {
-    "admin" => ("Admin", "border-primary/30 bg-primary/10 text-primary"),
+    "admin" => (
+      tr!(cx, access_role, role),
+      "border-primary/30 bg-primary/10 text-primary",
+    ),
     "adder" => (
-      "Adder",
+      tr!(cx, access_role, role),
       "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
     ),
-    other => (other, "text-muted-foreground"),
+    other => (other.to_owned(), "text-muted-foreground"),
   }
 }
 
@@ -72,12 +76,12 @@ pub async fn audit_view(
                         data: iconify_icon!("lucide:arrow-left"),
                         attrs: attributes! { class="size-4" }
                     )
-                    "Ledger"
+                    (t!(header_ledger))
                 </a>
-                <h1 class="text-2xl font-semibold tracking-tight">"Audit logs"</h1>
-                <p class="text-sm text-muted-foreground">
-                    "Every change across payments, rooms, renters, billing and access. Visible to admins only."
-                </p>
+                <h1 class="text-2xl font-semibold tracking-tight">
+                    (t!(header_audit_logs))
+                </h1>
+                <p class="text-sm text-muted-foreground">(t!(audit_intro))</p>
             </div>
             <div class="fade-in">audit_panel(entity_type: entity_type.clone())</div>
         </main>
@@ -97,7 +101,10 @@ pub async fn audit_panel(cx: &Cx, entity_type: Signal<String>) -> Result<impl Vi
   };
   let db = &context::<AppState>(cx).db;
   let loaded = audit::list(db, &filter, shown as u64).await;
-  let error = loaded.as_ref().err().cloned();
+  let error = loaded.as_ref().err().map(|e| e.text(cx));
+  let load_failed = tr!(cx, audit_load_failed);
+  let no_entries = tr!(cx, audit_empty);
+  let no_entries_hint = tr!(cx, audit_empty_hint);
   let (rows, total) = loaded.unwrap_or_default();
   let count = rows.len();
   let remaining = total.saturating_sub(count as u64);
@@ -111,9 +118,13 @@ pub async fn audit_panel(cx: &Cx, entity_type: Signal<String>) -> Result<impl Vi
   Ok(view! {
     <div class="flex flex-col gap-3">
         <div class="flex flex-wrap items-center justify-between gap-3">
-            <div class=(SEGMENTS) role="group" aria-label="Filter by type">
-                for (slug, text) in ENTITY_TYPES {
-                    let slug = slug.to_owned();
+            <div
+                class=(SEGMENTS)
+                role="group"
+                aria-label=(t!(records_filter_label, group: "type"))
+            >
+                for entity in ENTITY_TYPES {
+                    let slug = entity.to_owned();
                     <button
                         type="button"
                         class=(SEGMENT)
@@ -131,16 +142,13 @@ pub async fn audit_panel(cx: &Cx, entity_type: Signal<String>) -> Result<impl Vi
                             );
                         })
                     >
-                        (text)
+                        (t!(audit_entity, entity))
                     </button>
                 }
             </div>
             if error.is_none() {
                 <p class="text-xs text-muted-foreground tabular-nums">
-                    (count)
-                    " of "
-                    (total)
-                    " entries"
+                    (t!(audit_shown, shown: count, total))
                 </p>
             }
         </div>
@@ -148,14 +156,14 @@ pub async fn audit_panel(cx: &Cx, entity_type: Signal<String>) -> Result<impl Vi
             if let Some(error) = &error {
                 empty(
                     icon_data: iconify_icon!("lucide:triangle-alert"),
-                    title: "Couldn't load the audit log",
+                    title: &load_failed,
                     description: Some(error.as_str())
                 )
             } else if rows.is_empty() {
                 empty(
                     icon_data: iconify_icon!("lucide:scroll-text"),
-                    title: "No entries",
-                    description: Some("Changes show up here with who made them.")
+                    title: &no_entries,
+                    description: Some(no_entries_hint.as_str())
                 )
             } else {
                 <ol class="flex flex-col divide-y">
@@ -164,9 +172,9 @@ pub async fn audit_panel(cx: &Cx, entity_type: Signal<String>) -> Result<impl Vi
                         let who = names
                             .get(&row.actor_id)
                             .cloned()
-                            .unwrap_or_else(|| "Someone".to_owned());
-                        let at = when(&row.created_at);
-                        let (role, role_class) = role_badge(&row.actor_role);
+                            .unwrap_or_else(|| tr!(cx, common_someone));
+                        let at = when(cx, &row.created_at);
+                        let (role, role_class) = role_badge(cx, &row.actor_role);
                         let details = audit::pretty_details(&row.details);
                         <li class="flex flex-col gap-2 px-4 py-3">
                             <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -201,7 +209,7 @@ pub async fn audit_panel(cx: &Cx, entity_type: Signal<String>) -> Result<impl Vi
                                 <summary
                                     class="w-fit cursor-pointer rounded-sm text-muted-foreground transition-colors outline-none hover:text-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50"
                                 >
-                                    "Details (JSON)"
+                                    (t!(audit_details))
                                 </summary>
                                 <pre
                                     class="mt-2 overflow-x-auto rounded-lg bg-muted/60 p-3 font-mono text-xs leading-relaxed"
@@ -222,7 +230,7 @@ pub async fn audit_panel(cx: &Cx, entity_type: Signal<String>) -> Result<impl Vi
                         type="button"
                         @click=$(|_e: Event| limit.set(limit.get() + PAGE))
                     },
-                    "Load more"
+                    (t!(common_load_more))
                 )
             </div>
         }
@@ -233,12 +241,14 @@ pub async fn audit_panel(cx: &Cx, entity_type: Signal<String>) -> Result<impl Vi
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::features::lang::{Lang, plain, test_cx};
 
   #[test]
   fn times_are_in_india_time() {
     let at = DateTimeWithTimeZone::parse_from_rfc3339("2026-12-31T11:28:00Z").unwrap();
-    assert_eq!(when(&at), "31 Dec 2026, 4:58 PM");
+    let cx = &test_cx(Lang::En);
+    assert_eq!(plain(when(cx, &at)), "31 Dec 2026, 4:58 PM");
     let next_day = DateTimeWithTimeZone::parse_from_rfc3339("2026-12-31T18:35:00Z").unwrap();
-    assert_eq!(when(&next_day), "1 Jan 2027, 12:05 AM");
+    assert_eq!(plain(when(cx, &next_day)), "1 Jan 2027, 12:05 AM");
   }
 }

@@ -18,10 +18,14 @@ use serde_json::{Value, json};
 
 use crate::entities::collector_holds::{self, HoldKind};
 use crate::features::audit::{self, Actor, AuditEntry};
+use crate::features::lang::Msg;
 use crate::features::records::{self, inr, month_label};
+use crate::msg;
 use crate::utils::db::{by_id, db_error, now};
 
-const MISSING: &str = "This entry no longer exists.";
+fn missing() -> Msg {
+  msg!(hold_err_missing)
+}
 
 /// Longest note on an entry, in characters.
 pub const NOTES_MAX: usize = 500;
@@ -52,33 +56,31 @@ pub struct ValidHold {
 }
 
 impl HoldInput {
-  pub fn validate(&self) -> Result<ValidHold, String> {
+  pub fn validate(&self) -> Result<ValidHold, Msg> {
     let holder_id = self.holder_id.trim();
     if holder_id.is_empty() {
-      return Err("Choose who holds the money".to_owned());
+      return Err(msg!(hold_err_holder));
     }
-    let kind = HoldKind::parse(self.kind.trim())
-      .ok_or_else(|| "Choose withheld or handed over".to_owned())?;
+    let kind = HoldKind::parse(self.kind.trim()).ok_or_else(|| msg!(hold_err_kind))?;
     let date = NaiveDate::parse_from_str(self.date.trim(), "%Y-%m-%d")
       .ok()
       .filter(|date| (2000..=2100).contains(&date.year()))
-      .ok_or_else(|| "Enter a valid date".to_owned())?;
-    let (year, month) = records::parse_month(&self.month)
-      .ok_or_else(|| "Choose the month this money is from".to_owned())?;
+      .ok_or_else(|| msg!(hold_err_date))?;
+    let (year, month) = records::parse_month(&self.month).ok_or_else(|| msg!(hold_err_month))?;
     let amount: i32 = self
       .amount
       .trim()
       .parse()
-      .map_err(|_| "Amount must be a whole number of rupees".to_owned())?;
+      .map_err(|_| msg!(record_err_amount_whole))?;
     if !(1..=records::AMOUNT_MAX).contains(&amount) {
-      return Err(format!(
-        "Amount must be between ₹1 and {}",
-        inr(records::AMOUNT_MAX.into())
+      return Err(msg!(
+        record_err_amount_range,
+        max: inr(records::AMOUNT_MAX.into()),
       ));
     }
     let notes = self.notes.trim();
     if notes.chars().count() > NOTES_MAX {
-      return Err(format!("Notes can be at most {NOTES_MAX} characters"));
+      return Err(msg!(record_err_notes, max: NOTES_MAX));
     }
     Ok(ValidHold {
       holder_id: holder_id.to_owned(),
@@ -91,7 +93,19 @@ impl HoldInput {
   }
 }
 
-/// `Withheld ₹5,000 for December 2026`.
+/// `Withheld ₹5,000 for December 2026`, for the toast.
+fn done(hold: &collector_holds::Model) -> Msg {
+  let (year, month) = records::parse_month(&hold.month).unwrap_or((0, 1));
+  msg!(
+    hold_done,
+    kind: hold.kind.slug(),
+    amount: inr(hold.amount.into()),
+    month,
+    year: year.to_string(),
+  )
+}
+
+/// `Withheld ₹5,000 for December 2026`, in English for the audit log.
 fn describe(hold: &collector_holds::Model) -> String {
   format!(
     "{} {} for {}",
@@ -119,7 +133,7 @@ pub async fn create(
   actor: Actor<'_>,
   input: &HoldInput,
   holder_name: Option<&str>,
-) -> Result<String, String> {
+) -> Result<Msg, Msg> {
   let valid = input.validate()?;
   let txn = db.begin().await.map_err(db_error("begin"))?;
   let created = collector_holds::ActiveModel {
@@ -155,20 +169,20 @@ pub async fn create(
   )
   .await?;
   txn.commit().await.map_err(db_error("commit"))?;
-  Ok(described)
+  Ok(done(&created))
 }
 
 /// Delete an entry permanently. Returns a short description for the toast.
-pub async fn delete(db: &DatabaseConnection, actor: Actor<'_>, id: i32) -> Result<String, String> {
+pub async fn delete(db: &DatabaseConnection, actor: Actor<'_>, id: i32) -> Result<Msg, Msg> {
   let txn = db.begin().await.map_err(db_error("begin"))?;
-  let existing = by_id::<collector_holds::Entity>(&txn, id, MISSING).await?;
+  let existing = by_id::<collector_holds::Entity>(&txn, id, missing()).await?;
   let deleted = collector_holds::Entity::delete_by_id(id)
     .exec(&txn)
     .await
     .map_err(db_error("delete hold"))?;
   // Someone else deleted it since it was loaded.
   if deleted.rows_affected == 0 {
-    return Err(MISSING.to_owned());
+    return Err(missing());
   }
   let described = describe(&existing);
   let mut details = snapshot(&existing);
@@ -188,7 +202,7 @@ pub async fn delete(db: &DatabaseConnection, actor: Actor<'_>, id: i32) -> Resul
   )
   .await?;
   txn.commit().await.map_err(db_error("commit"))?;
-  Ok(described)
+  Ok(done(&existing))
 }
 
 /// Every entry, or only `holder_id`'s.
@@ -206,7 +220,7 @@ pub async fn list(
   db: &DatabaseConnection,
   holder_id: Option<&str>,
   limit: u64,
-) -> Result<(Vec<collector_holds::Model>, u64), String> {
+) -> Result<(Vec<collector_holds::Model>, u64), Msg> {
   let query = filtered(holder_id);
   let total = query
     .clone()
@@ -303,7 +317,7 @@ pub async fn summary(
   db: &DatabaseConnection,
   holder_id: Option<&str>,
   cycle_month: &str,
-) -> Result<HoldsSummary, String> {
+) -> Result<HoldsSummary, Msg> {
   let rows = filtered(holder_id)
     .all(db)
     .await

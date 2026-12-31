@@ -36,29 +36,23 @@ use crate::components::toast::Toast;
 use crate::entities::rent_data::RentType;
 use crate::features::audit::Actor;
 use crate::features::auth::{require_access, require_adder, require_admin, user_names};
-use crate::features::records::{
-  self, MONTH_NAMES, RecordInput, Status, date_label, inr, month_label,
-};
+use crate::features::lang::{date_label, short_month_label, shown};
+use crate::features::records::{self, RecordInput, Status, inr, parse_month};
 use crate::state::AppState;
 use crate::views::add_record::{BARE_VALUE, record_dialog, renter_choices};
 use crate::views::overview::PENDING_MARK;
+use crate::{t, tr};
 
 /// Rows shown at first, and added by each "Load more".
 const PAGE: usize = 25;
 /// Upper bound for the client-controlled limit.
 const LIMIT_MAX: usize = 5000;
 
-const FILTERS: [(&str, &str); 3] = [
-  ("all", "All"),
-  ("rent", "Rent"),
-  ("electricity", "Electricity"),
-];
+/// Type filter values (`records_filter` variants).
+const FILTERS: [&str; 3] = ["all", "rent", "electricity"];
 
-const STATUS_FILTERS: [(&str, &str); 3] = [
-  ("all", "All"),
-  ("approved", "Approved"),
-  ("pending", "Pending"),
-];
+/// Approval filter values (`records_status` variants).
+const STATUS_FILTERS: [&str; 3] = ["all", "approved", "pending"];
 
 // ---------------------------------------------------------------------------
 // Procedures (each has its own endpoint: always re-check access)
@@ -88,14 +82,20 @@ async fn update_record(
     notes,
   };
   let actor = Actor::from_viewer(viewer);
-  Ok(records::update(&state.db, id, actor, is_admin, &input).await)
+  Ok(shown(
+    cx,
+    records::update(&state.db, id, actor, is_admin, &input).await,
+  ))
 }
 
 #[procedure]
 async fn delete_record(cx: &Cx, id: i32) -> Result<std::result::Result<String, String>> {
   let viewer = require_admin(cx).await?;
   let state = context::<AppState>(cx);
-  Ok(records::delete(&state.db, id, Actor::from_viewer(viewer)).await)
+  Ok(shown(
+    cx,
+    records::delete(&state.db, id, Actor::from_viewer(viewer)).await,
+  ))
 }
 
 /// `confirmed` is the dialog's "I understand" box.
@@ -108,10 +108,13 @@ async fn reject_record(
 ) -> Result<std::result::Result<String, String>> {
   let viewer = require_admin(cx).await?;
   if !confirmed {
-    return Ok(Err("Tick the box to confirm".to_owned()));
+    return Ok(Err(tr!(cx, records_tick_to_confirm)));
   }
   let state = context::<AppState>(cx);
-  Ok(records::reject(&state.db, id, &seen, Actor::from_viewer(viewer)).await)
+  Ok(shown(
+    cx,
+    records::reject(&state.db, id, &seen, Actor::from_viewer(viewer)).await,
+  ))
 }
 
 /// `seen` is the record's stamp when the dialog was opened.
@@ -123,20 +126,15 @@ async fn approve_record(
 ) -> Result<std::result::Result<String, String>> {
   let viewer = require_admin(cx).await?;
   let state = context::<AppState>(cx);
-  Ok(records::approve(&state.db, id, &seen, Actor::from_viewer(viewer)).await)
+  Ok(shown(
+    cx,
+    records::approve(&state.db, id, &seen, Actor::from_viewer(viewer)).await,
+  ))
 }
 
 // ---------------------------------------------------------------------------
 // View
 // ---------------------------------------------------------------------------
-
-/// `Feb 2026`.
-fn short_month(month: &str) -> String {
-  match records::parse_month(month) {
-    Some((year, m)) => format!("{} {year}", &MONTH_NAMES[m as usize - 1][..3]),
-    None => month.to_owned(),
-  }
-}
 
 #[shard]
 pub async fn records_panel(
@@ -161,7 +159,7 @@ pub async fn records_panel(
   };
   let error = loaded.err().map(|e| {
     eprintln!("loading records failed: {e}");
-    "Database error, try again.".to_owned()
+    tr!(cx, common_db_error)
   });
   let requesters = rows
     .iter()
@@ -194,8 +192,23 @@ pub async fn records_panel(
   } else {
     Vec::new()
   };
-  let renters = renter_choices(&renters);
+  let renters = renter_choices(cx, &renters);
   let remaining = (total as usize).saturating_sub(rows.len());
+  let unknown = tr!(cx, common_unknown);
+  let load_failed = tr!(cx, overview_load_failed);
+  let no_records = tr!(cx, records_empty);
+  let no_match = tr!(cx, records_empty_filter);
+  let saved = tr!(cx, records_updated);
+  let approved = tr!(cx, records_approved);
+  let approve_failed = tr!(cx, records_approve_failed);
+  let rejected = tr!(cx, records_rejected);
+  let reject_failed = tr!(cx, records_reject_failed);
+  let deleted = tr!(cx, records_deleted);
+  let delete_failed = tr!(cx, common_delete_failed);
+  let approve_text = tr!(cx, common_approve);
+  let reject_text = tr!(cx, common_reject);
+  let delete_text = tr!(cx, common_delete);
+  let confirm_text = tr!(cx, common_confirm);
 
   // Edit dialog: current values and the originals they are compared with.
   let edit_open = signal(cx, || false);
@@ -247,12 +260,16 @@ pub async fn records_panel(
   Ok(view! {
     <div class="flex flex-col gap-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
-            for (label, options, value) in [
-                ("Filter by type", FILTERS, &filter),
-                ("Filter by approval", STATUS_FILTERS, &status),
+            for (group, options, value) in [
+                ("type", FILTERS, &filter),
+                ("approval", STATUS_FILTERS, &status),
             ] {
-                <div class=(SEGMENTS) role="group" aria-label=(label)>
-                    for (option, text) in options {
+                <div
+                    class=(SEGMENTS)
+                    role="group"
+                    aria-label=(t!(records_filter_label, group))
+                >
+                    for option in options {
                         <button
                             type="button"
                             class=(SEGMENT)
@@ -266,16 +283,17 @@ pub async fn records_panel(
                                 limit.set(PAGE);
                             })
                         >
-                            (text)
+                            if group == "type" {
+                                (t!(records_filter, filter: option))
+                            } else {
+                                (t!(records_status, status: option))
+                            }
                         </button>
                     }
                 </div>
             }
             <p class="text-xs text-muted-foreground">
-                (rows.len())
-                " of "
-                (total)
-                " records"
+                (t!(records_shown, shown: rows.len(), total))
             </p>
         </div>
 
@@ -283,14 +301,14 @@ pub async fn records_panel(
             if let Some(error) = &error {
                 empty(
                     icon_data: iconify_icon!("lucide:triangle-alert"),
-                    title: "Couldn't load records",
+                    title: &load_failed,
                     description: Some(error.as_str())
                 )
             } else if rows.is_empty() {
                 empty(
                     icon_data: iconify_icon!("lucide:inbox"),
-                    title: "No records",
-                    description: Some("Nothing matches this filter yet.")
+                    title: &no_records,
+                    description: Some(no_match.as_str())
                 )
             } else {
                 <div class="overflow-x-auto">
@@ -298,25 +316,25 @@ pub async fn records_panel(
                         table_header(
                             attrs: attributes! { class="bg-muted/40" },
                             table_row(
-                                table_head("Paid on")
+                                table_head((t!(record_field, field: "date")))
                                 table_head(
                                     attrs: attributes! { class="max-sm:hidden" },
-                                    "For month"
+                                    (t!(record_field, field: "month"))
                                 )
-                                table_head("Type")
-                                table_head("Renter")
+                                table_head((t!(record_field, field: "type")))
+                                table_head((t!(record_field, field: "renter")))
                                 table_head(
                                     attrs: attributes! { class="text-right" },
-                                    "Amount"
+                                    (t!(record_field, field: "amount"))
                                 )
                                 table_head(
                                     attrs: attributes! { class="max-sm:hidden" },
-                                    "Added by"
+                                    (t!(records_added_by_head))
                                 )
                                 if can_edit {
                                     table_head(
                                         attrs: attributes! { class="w-12" },
-                                        <span class="sr-only">"Actions"</span>
+                                        <span class="sr-only">(t!(records_actions))</span>
                                     )
                                 }
                             )
@@ -337,29 +355,33 @@ pub async fn records_panel(
                                 let notes_s = row.notes.clone().unwrap_or_default();
                                 let renter = row.renter_id.map(
                                     |id| {
-                                        renter_names.get(&id).map_or("Unknown", String::as_str)
+                                        renter_names
+                                            .get(&id)
+                                            .map_or(unknown.as_str(), String::as_str)
                                     },
                                 );
-                                let summary = format!(
-                                    "{} {}{} for {}, paid on {}",
-                                    inr(row.amount.into()),
-                                    if row.rent_type == RentType::Rent {
-                                        "rent"
-                                    } else {
-                                        "electricity"
-                                    },
-                                    renter.map(|r| format!(" from {r}")).unwrap_or_default(),
-                                    month_label(&row.month),
-                                    date_label(row.date),
+                                let (year, month_number) = parse_month(&row.month).unwrap_or(
+                                    (0, 1),
                                 );
+                                let summary = tr!(
+                                          cx,
+                                          records_row_summary,
+                                          amount: inr(row.amount.into()),
+                                          kind: row.rent_type.slug(),
+                                          has_renter: if renter.is_some() { "yes" } else { "no" },
+                                          renter: renter.unwrap_or_default(),
+                                          month: month_number,
+                                          year: year.to_string(),
+                                          date: date_label(cx, row.date),
+                                      );
                                 let added_by = names
                                     .get(&row.user_id)
                                     .cloned()
-                                    .unwrap_or_else(|| "Unknown".to_owned());
+                                    .unwrap_or_else(|| unknown.clone());
                                 let added_by_first = added_by
                                     .split_whitespace()
                                     .next()
-                                    .unwrap_or("Unknown")
+                                    .unwrap_or(&unknown)
                                     .to_owned();
                                 let pending = row.pending;
                                 // Who sent it for review: the adder who added or edited it.
@@ -380,6 +402,7 @@ pub async fn records_panel(
                                     .map(
                                         |p| {
                                             records::review_changes(
+                                                cx,
                                                 p,
                                                 row,
                                                 p
@@ -400,9 +423,7 @@ pub async fn records_panel(
                                     .join("\n");
                                 // Changed and then changed back: still awaits approval.
                                 let changes_text = if changes.is_empty() {
-                                    "No difference from the approved values (it was changed back)".to_owned(
-
-                                    )
+                                    tr!(cx, records_no_difference)
                                 } else {
                                     changes_text
                                 };
@@ -414,9 +435,7 @@ pub async fn records_panel(
                                     .collect::<Vec<_>>()
                                     .join("\n");
                                 let restore_text = if changes.is_empty() {
-                                    "Nothing changes; it only counts as approved again".to_owned(
-
-                                    )
+                                    tr!(cx, records_nothing_restored)
                                 } else {
                                     restore_text
                                 };
@@ -427,7 +446,7 @@ pub async fn records_panel(
                                     .is_some_and(|r| r.rejectable);
                                 let amount_before = changes
                                     .iter()
-                                    .find(|c| c.field == "Amount")
+                                    .find(|c| c.key == "amount")
                                     .map(|c| c.before.clone());
                                 // Unlinked payments are admin only, like electricity; adders
                                 // edit only what they added.
@@ -443,10 +462,12 @@ pub async fn records_panel(
                                     table_cell(
                                         attrs: attributes! { class="whitespace-nowrap tabular-nums" },
                                         <div class="flex flex-col">
-                                            (date_label(row.date))
+                                            (date_label(cx, row.date))
                                             <span class="text-xs text-muted-foreground sm:hidden">
-                                                "for "
-                                                (short_month(&row.month))
+                                                (t!(
+                                                    records_for_month,
+                                                    month: short_month_label(cx, &row.month),
+                                                ))
                                             </span>
                                         </div>
                                     )
@@ -454,7 +475,7 @@ pub async fn records_panel(
                                         attrs: attributes! {
                                             class="whitespace-nowrap text-muted-foreground max-sm:hidden"
                                         },
-                                        (short_month(&row.month))
+                                        (short_month_label(cx, &row.month))
                                     )
                                     table_cell(
                                         <div class="flex items-center gap-1.5">
@@ -468,7 +489,7 @@ pub async fn records_panel(
                                                         data: iconify_icon!("lucide:house"),
                                                         attrs: attributes! { class="size-3" }
                                                     )
-                                                    "Rent"
+                                                    (t!(common_rent))
                                                 )
                                             } else {
                                                 badge(
@@ -480,7 +501,7 @@ pub async fn records_panel(
                                                         data: iconify_icon!("lucide:zap"),
                                                         attrs: attributes! { class="size-3" }
                                                     )
-                                                    "Electricity"
+                                                    (t!(common_electricity))
                                                 )
                                             }
                                             if edited {
@@ -488,13 +509,13 @@ pub async fn records_panel(
                                                     variant: BadgeVariant::Outline,
                                                     attrs: attributes! {
                                                         class="gap-1 border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300"
-                                                        title="Changed after approval; awaiting approval again"
+                                                        title=(t!(records_edited.title))
                                                     },
                                                     icon(
                                                         data: iconify_icon!("lucide:pencil-line"),
                                                         attrs: attributes! { class="size-3" }
                                                     )
-                                                    "Edited"
+                                                    (t!(records_edited))
                                                 )
                                             }
                                         </div>
@@ -505,14 +526,14 @@ pub async fn records_panel(
                                                 <a
                                                     href=(format!("/rooms?view=renters&renter={rid}"))
                                                     class="truncate font-medium underline-offset-4 hover:underline"
-                                                    title="Open renter profile"
+                                                    title=(t!(records_open_renter))
                                                 >
                                                     (renter)
                                                 </a>
                                             } else if row.rent_type == RentType::Rent {
                                                 <span
                                                     class="text-muted-foreground"
-                                                    title="Not linked to a renter"
+                                                    title=(t!(records_unlinked))
                                                 >
                                                     "—"
                                                 </span>
@@ -538,13 +559,16 @@ pub async fn records_panel(
                                             </span>
                                         } else if row.pending {
                                             <div class="flex flex-col items-end">
-                                                <span class=(PENDING_MARK) title="Awaiting approval">
+                                                <span
+                                                    class=(PENDING_MARK)
+                                                    title=(t!(common_awaiting_approval))
+                                                >
                                                     (inr(row.amount.into()))
                                                 </span>
                                                 if let Some(before) = &amount_before {
                                                     <span
                                                         class="text-xs font-normal text-muted-foreground line-through"
-                                                        title="Approved amount before the edit"
+                                                        title=(t!(records_amount_before))
                                                     >
                                                         (before)
                                                     </span>
@@ -566,7 +590,7 @@ pub async fn records_panel(
                                                     dropdown_menu_trigger(
                                                         target: &menu,
                                                         attrs: attributes! {
-                                                            aria-label="Record actions"
+                                                            aria-label=(t!(records_row_actions))
                                                             class=(topcoat::view::class!(
                                                                 button_variants(ButtonVariant::Ghost, ButtonSize::Icon),
                                                                 "[&]:size-8",
@@ -599,7 +623,7 @@ pub async fn records_panel(
                                                                     })
                                                                 },
                                                                 icon(data: iconify_icon!("lucide:badge-check"))
-                                                                "Approve"
+                                                                (t!(common_approve))
                                                             )
                                                         }
                                                         dropdown_menu_item(
@@ -628,7 +652,7 @@ pub async fn records_panel(
                                                                 })
                                                             },
                                                             icon(data: iconify_icon!("lucide:pencil"))
-                                                            "Edit"
+                                                            (t!(common_edit))
                                                         )
                                                         if is_admin {
                                                             dropdown_menu_item(
@@ -643,7 +667,7 @@ pub async fn records_panel(
                                                                     })
                                                                 },
                                                                 icon(data: iconify_icon!("lucide:trash-2"))
-                                                                "Delete"
+                                                                (t!(common_delete))
                                                             )
                                                         }
                                                     )
@@ -672,9 +696,7 @@ pub async fn records_panel(
                         data: iconify_icon!("lucide:chevrons-down"),
                         attrs: attributes! { class="size-4" }
                     )
-                    "Load "
-                    (PAGE.min(remaining))
-                    " more"
+                    (t!(records_load_more, count: PAGE.min(remaining)))
                 )
             </div>
         }
@@ -704,11 +726,12 @@ pub async fn records_panel(
         header: view! {
             dialog_title(
                 attrs: attributes! { id="edit-record-dialog-title" },
-                <span :hidden=$(edit_confirming.get())>"Edit record"</span>
-                <span :hidden=$(!edit_confirming.get())>"Save these changes?"</span>
+                <span :hidden=$(edit_confirming.get())>(t!(records_edit_title))</span>
+                <span :hidden=$(!edit_confirming.get())>(t!(records_save_title))</span>
             )
             dialog_description(
-                "Added by "
+                (t!(records_added_by))
+                " "
                 <span class="font-medium text-foreground">$(e_added_by.get())</span>
             )
         },
@@ -717,7 +740,7 @@ pub async fn records_panel(
                 data: iconify_icon!("lucide:save"),
                 attrs: attributes! { class="size-4" }
             )
-            "Save"
+            (t!(common_save))
         },
         next_attrs: attributes! {
             :disabled=$(if e_amount.get().trim() != o_amount.get().trim() {
@@ -736,27 +759,27 @@ pub async fn records_panel(
                 true
             })
         },
-        confirm_text: "Confirm",
+        confirm_text: &confirm_text,
         submit: attributes! {
             @click=(submit!(
-                      (edit_open, edit_saving, toast, version)
-                      update_record(
-                          e_id.get(),
-                          e_kind.get(),
-                          e_date.get(),
-                          e_month.get(),
-                          e_amount.get(),
-                          if e_renter_id.get() == BARE_VALUE {
-                              "".to_owned()
-                          } else {
-                              e_renter_id.get()
-                          },
-                          e_notes.get()
-                      );
-                      ok "Record updated";
-                      error edit_error;
-                      always { edit_confirming.set(false); }
-                  ))
+                            (edit_open, edit_saving, toast, version)
+                            update_record(
+                                e_id.get(),
+                                e_kind.get(),
+                                e_date.get(),
+                                e_month.get(),
+                                e_amount.get(),
+                                if e_renter_id.get() == BARE_VALUE {
+                                    "".to_owned()
+                                } else {
+                                    e_renter_id.get()
+                                },
+                                e_notes.get()
+                            );
+                            ok saved;
+                            error edit_error;
+                            always { edit_confirming.set(false); }
+                        ))
         },
         if !is_admin {
             <p
@@ -769,9 +792,11 @@ pub async fn records_panel(
                     attrs: attributes! { class="mt-0.5 size-4 shrink-0" }
                 )
                 <span>
-                    "This payment is approved. Saving a change moves it back to "
-                    <span class="font-medium">"awaiting approval"</span>
-                    " until an admin approves it again."
+                    (t!(records_edit_warning.before))
+                    " "
+                    <span class="font-medium">(t!(records_edit_warning.bold))</span>
+                    " "
+                    (t!(records_edit_warning.after))
                 </span>
             </p>
         }
@@ -786,33 +811,34 @@ pub async fn records_panel(
         tone: Tone::Success,
         badge: Some(iconify_icon!("lucide:badge-check")),
         title: view! {
-            <span :hidden=$(a_edit.get())>"Approve this payment?"</span>
-            <span :hidden=$(!a_edit.get())>"Approve this edit?"</span>
+            <span :hidden=$(a_edit.get())>(t!(records_approve_title))</span>
+            <span :hidden=$(!a_edit.get())>(t!(records_approve_edit_title))</span>
         },
         description: view! {
             <span class="font-medium text-foreground">$(a_summary.get())</span>
-            <span :hidden=$(a_edit.get())>", added by "</span>
-            <span :hidden=$(!a_edit.get())>", edited by "</span>
+            <span :hidden=$(a_edit.get())>(t!(records_by.added))</span>
+            <span :hidden=$(!a_edit.get())>(t!(records_by.edited))</span>
             <span class="font-medium text-foreground">$(a_added_by.get())</span>
-            "."
+            <span :hidden=$(a_edit.get())>(t!(records_by.added_end))</span>
+            <span :hidden=$(!a_edit.get())>(t!(records_by.edited_end))</span>
         },
-        submit_text: "Approve",
+        submit_text: &approve_text,
         glyph: Some(iconify_icon!("lucide:check")),
         submit: attributes! {
             @click=(submit!(
-                      (approve_open, approving, toast, version)
-                      approve_record(a_id.get(), a_stamp.get());
-                      ok "Record approved";
-                      failed "Could not approve";
-                      otherwise { version.increment(); }
-                  ))
+                            (approve_open, approving, toast, version)
+                            approve_record(a_id.get(), a_stamp.get());
+                            ok approved;
+                            failed approve_failed;
+                            otherwise { version.increment(); }
+                        ))
         },
         <div
             class="flex flex-col gap-1.5 rounded-lg border border-violet-500/30 bg-violet-500/5 px-3 py-2"
             :hidden=$(!a_edit.get())
         >
             <p class="text-xs font-medium text-muted-foreground">
-                "Changed since it was approved (before → now)"
+                (t!(records_changed_since))
             </p>
             <p class="text-sm break-words whitespace-pre-line tabular-nums">
                 $(a_changes.get())
@@ -833,7 +859,7 @@ pub async fn records_panel(
                     data: iconify_icon!("lucide:undo-2"),
                     attrs: attributes! { class="size-3" }
                 )
-                "Reject…"
+                (t!(records_reject_link))
             </button>
         </div>
     )
@@ -847,28 +873,29 @@ pub async fn records_panel(
         tone: Tone::Danger,
         badge: Some(iconify_icon!("lucide:triangle-alert")),
         title: view! {
-            <span :hidden=$(a_edit.get())>"Reject and delete this payment?"</span>
-            <span :hidden=$(!a_edit.get())>"Reject this edit?"</span>
+            <span :hidden=$(a_edit.get())>(t!(records_reject_title))</span>
+            <span :hidden=$(!a_edit.get())>(t!(records_reject_edit_title))</span>
         },
         description: view! {
             <span class="font-medium text-foreground">$(a_summary.get())</span>
-            <span :hidden=$(a_edit.get())>", added by "</span>
-            <span :hidden=$(!a_edit.get())>", edited by "</span>
+            <span :hidden=$(a_edit.get())>(t!(records_by.added))</span>
+            <span :hidden=$(!a_edit.get())>(t!(records_by.edited))</span>
             <span class="font-medium text-foreground">$(a_added_by.get())</span>
-            "."
+            <span :hidden=$(a_edit.get())>(t!(records_by.added_end))</span>
+            <span :hidden=$(!a_edit.get())>(t!(records_by.edited_end))</span>
         },
-        submit_text: "Reject",
+        submit_text: &reject_text,
         glyph: Some(iconify_icon!("lucide:undo-2")),
         submit: attributes! {
             // Dimmed until the box is ticked; the procedure checks it too.
             :style=$(if r_ack.get() { "" } else { "pointer-events: none; opacity: 0.5" })
             @click=(submit!(
-                      (reject_open, rejecting, toast, version)
-                      reject_record(a_id.get(), a_stamp.get(), r_ack.get());
-                      ok "Rejected";
-                      failed "Could not reject";
-                      otherwise { version.increment(); }
-                  ))
+                            (reject_open, rejecting, toast, version)
+                            reject_record(a_id.get(), a_stamp.get(), r_ack.get());
+                            ok rejected;
+                            failed reject_failed;
+                            otherwise { version.increment(); }
+                        ))
         },
         <div
             class="flex flex-col gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
@@ -880,9 +907,10 @@ pub async fn records_panel(
                     attrs: attributes! { class="mt-0.5 size-4 shrink-0" }
                 )
                 <span>
-                    "The payment is "
-                    <span class="font-medium">"deleted permanently"</span>
-                    ". Only do this if the money was never received. To fix a wrong amount, month or renter, edit the payment instead."
+                    (t!(records_reject_warning.before))
+                    " "
+                    <span class="font-medium">(t!(records_reject_warning.bold))</span>
+                    (t!(records_reject_warning.after))
                 </span>
             </p>
             <p class="flex items-start gap-2" :hidden=$(!a_edit.get())>
@@ -890,14 +918,10 @@ pub async fn records_panel(
                     data: iconify_icon!("lucide:triangle-alert"),
                     attrs: attributes! { class="mt-0.5 size-4 shrink-0" }
                 )
-                <span>
-                    "The change is thrown away and the payment goes back to the values that were approved, and counts as approved again. Any change made since, by anyone, is undone too. To keep part of it, edit the payment instead."
-                </span>
+                <span>(t!(records_reject_edit_warning))</span>
             </p>
             <div class="flex flex-col gap-1 pl-6" :hidden=$(!a_edit.get())>
-                <p class="text-xs font-medium">
-                    "What is put back (now → after rejecting)"
-                </p>
+                <p class="text-xs font-medium">(t!(records_put_back))</p>
                 <p class="break-words whitespace-pre-line text-foreground tabular-nums">
                     $(a_restore.get())
                 </p>
@@ -911,12 +935,8 @@ pub async fn records_panel(
                 @change=$(|e: Event| r_ack.set(e.target.checked))
             >
             <span>
-                <span :hidden=$(a_edit.get())>
-                    "I understand this payment will be deleted and cannot be restored."
-                </span>
-                <span :hidden=$(!a_edit.get())>
-                    "I understand this edit will be undone."
-                </span>
+                <span :hidden=$(a_edit.get())>(t!(records_ack_delete))</span>
+                <span :hidden=$(!a_edit.get())>(t!(records_ack_undo))</span>
             </span>
         </label>
     )
@@ -929,22 +949,23 @@ pub async fn records_panel(
         alert: true,
         tone: Tone::Danger,
         badge: Some(iconify_icon!("lucide:triangle-alert")),
-        title: view! { "Delete this payment?" },
+        title: view! { (t!(records_delete_title)) },
         description: view! {
             <span class="font-medium text-foreground">$(d_summary.get())</span>
-            ", added by "
+            (t!(records_by.added))
             <span class="font-medium text-foreground">$(d_added_by.get())</span>
-            ". This cannot be undone."
+            (t!(records_by.added_end))
+            (t!(common_cannot_undo))
         },
-        submit_text: "Delete",
+        submit_text: &delete_text,
         glyph: Some(iconify_icon!("lucide:trash-2")),
         submit: attributes! {
             @click=(submit!(
-                      (delete_open, deleting, toast, version)
-                      delete_record(d_id.get());
-                      ok "Record deleted";
-                      failed "Could not delete"
-                  ))
+                            (delete_open, deleting, toast, version)
+                            delete_record(d_id.get());
+                            ok deleted;
+                            failed delete_failed
+                        ))
         }
     )
 })

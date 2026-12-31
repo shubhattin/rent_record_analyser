@@ -31,7 +31,7 @@ pub async fn audit(cx: &Cx) -> Result<impl View> {
     Ok(q) => q.entity.as_deref().unwrap_or("all"),
     Err(_) => return Err(redirect("/audit?entity=all").into()),
   };
-  if !ENTITY_TYPES.iter().any(|(slug, _)| *slug == entity) {
+  if !ENTITY_TYPES.contains(&entity) {
     return Err(redirect("/audit?entity=all").into());
   }
   let initial_entity = entity.to_owned();

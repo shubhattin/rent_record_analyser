@@ -51,7 +51,7 @@ pub async fn rooms(cx: &Cx) -> Result<impl View> {
     Err(_) => return Err(redirect("/rooms?view=plan").into()),
   };
   let view = query.view.as_deref().unwrap_or("plan");
-  if !MODES.iter().any(|(mode, _, _)| *mode == view) {
+  if !MODES.iter().any(|(mode, _)| *mode == view) {
     return Err(redirect("/rooms?view=plan").into());
   }
   let without_selection = format!("/rooms?view={view}");
