@@ -36,7 +36,7 @@ use crate::components::input::input;
 use crate::components::label::label;
 use crate::components::segments::{Choice, switch};
 use crate::components::toast::Toast;
-use crate::entities::tenancies;
+use crate::entities::{renter_phones, tenancies};
 use crate::features::audit::Actor;
 use crate::features::auth::{require_access, require_adder, require_admin, user_names};
 use crate::features::billing::{default_billing_end_month, month_of};
@@ -49,7 +49,8 @@ use crate::state::AppState;
 use crate::views::rooms::activity::activity_list;
 use crate::views::rooms::widgets::{
   Answer, billing_label, date_value, money_field, notes_field, num_value, opening_balance_field,
-  rent_history, rent_text, select_field, state_badge, state_icon, terms_fields, text_field,
+  phone_search_fields, phones_summary, rent_history, rent_text, select_field, squash, state_badge,
+  state_icon, terms_fields, text_field,
 };
 
 // ---------------------------------------------------------------------------
@@ -84,6 +85,7 @@ async fn assign_proc(
   renter_id: String,
   new_name: String,
   new_phone: String,
+  new_phone_label: String,
   new_opening_balance: String,
   start: String,
   billing_start_month: String,
@@ -103,6 +105,7 @@ async fn assign_proc(
     renter_id: renter_id.trim().parse().unwrap_or(0).max(0),
     new_name,
     new_phone,
+    new_phone_label,
     new_opening_balance,
     start,
     billing_start_month,
@@ -291,7 +294,8 @@ async fn renter_link(
 struct Candidate {
   id: String,
   name: String,
-  phone: Option<String>,
+  /// The primary number and how many more there are.
+  phones: Option<String>,
   rooms: Vec<String>,
   /// Shown when they have no room now.
   no_room: &'static str,
@@ -301,13 +305,12 @@ struct Candidate {
 
 impl Candidate {
   fn new(row: &rooms::RenterRow) -> Self {
-    let phone = row.renter.phone.clone();
     let rooms: Vec<String> = row.rooms.iter().map(|c| format!("Room {c}")).collect();
     Self {
       id: row.renter.id.to_string(),
-      haystack: search_text(&row.renter.name, phone.as_deref(), &rooms),
+      haystack: search_text(&row.renter.name, &row.phones, &rooms),
       name: row.renter.name.clone(),
-      phone,
+      phones: phones_summary(&row.phones),
       rooms,
       no_room: if row.has_stays {
         "Moved out"
@@ -320,7 +323,7 @@ impl Candidate {
   /// `Ram Kumar · 98765 43210 · Room 03`
   fn summary(&self) -> String {
     let mut parts = vec![self.name.as_str()];
-    parts.extend(self.phone.as_deref());
+    parts.extend(self.phones.as_deref());
     if self.rooms.is_empty() {
       parts.push(self.no_room);
     }
@@ -329,16 +332,12 @@ impl Candidate {
   }
 }
 
-/// Lowercase without any spaces, so that a phone number is found however it is
-/// grouped. The browser does the same to the query ([`matches`]).
-fn squash(text: &str) -> String {
-  text.split_whitespace().collect::<String>().to_lowercase()
-}
-
-/// One squashed line per field: a query, having no line breaks, matches within one.
-fn search_text(name: &str, phone: Option<&str>, rooms: &[String]) -> String {
+/// One line per field (the name, every phone number and label, the rooms), each
+/// [`squash`]ed like the browser does to the query ([`matches`]). A query, having no
+/// line breaks, matches within one.
+fn search_text(name: &str, phones: &[renter_phones::Model], rooms: &[String]) -> String {
   let fields = std::iter::once(name)
-    .chain(phone)
+    .chain(phone_search_fields(phones))
     .chain(rooms.iter().map(String::as_str));
   fields.map(squash).collect::<Vec<_>>().join("\n")
 }
@@ -424,8 +423,8 @@ async fn renter_picker(
                     <span
                         class="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground"
                     >
-                        if let Some(phone) = &candidate.phone {
-                            <span class="tabular-nums">(phone)</span>
+                        if let Some(phones) = &candidate.phones {
+                            <span class="tabular-nums">(phones)</span>
                         }
                         for room in &candidate.rooms {
                             <span
@@ -542,6 +541,7 @@ pub async fn room_panel(
   let a_search = signal(cx, String::new);
   let a_name = signal(cx, String::new);
   let a_phone = signal(cx, String::new);
+  let a_phone_label = signal(cx, String::new);
   let a_opening = signal(cx, String::new);
   let a_start = signal(cx, String::new);
   let a_billing_start = signal(cx, String::new);
@@ -762,6 +762,7 @@ pub async fn room_panel(
                                     a_search.set("".to_owned());
                                     a_name.set("".to_owned());
                                     a_phone.set("".to_owned());
+                                    a_phone_label.set("".to_owned());
                                     a_opening.set("".to_owned());
                                     a_start.set("".to_owned());
                                     a_billing_start.set(billing_from.clone());
@@ -1242,6 +1243,7 @@ pub async fn room_panel(
                     if a_new.get() { "0".to_owned() } else { a_renter.get() },
                     a_name.get(),
                     a_phone.get(),
+                    a_phone_label.get(),
                     a_opening.get(),
                     a_start.get(),
                     a_billing_start.get(),
@@ -1286,19 +1288,27 @@ pub async fn room_panel(
                 )
             </div>
             <div class="grid gap-3 sm:grid-cols-2" :hidden=$(!a_new.get())>
-                text_field(
-                    id: "assign-name",
-                    title: "Name",
-                    value: &a_name,
-                    required: true,
-                    placeholder: Some("Full name")
-                )
+                <div class="sm:col-span-2">
+                    text_field(
+                        id: "assign-name",
+                        title: "Name",
+                        value: &a_name,
+                        required: true,
+                        placeholder: Some("Full name")
+                    )
+                </div>
                 text_field(
                     id: "assign-phone",
                     title: "Phone",
                     value: &a_phone,
                     kind: Some("tel"),
                     placeholder: Some("98765 43210")
+                )
+                text_field(
+                    id: "assign-phone-label",
+                    title: "Phone label",
+                    value: &a_phone_label,
+                    placeholder: Some("e.g. Self, Wife, WhatsApp")
                 )
                 <div class="sm:col-span-2">
                     opening_balance_field(id: "assign-opening", value: &a_opening)
@@ -1684,17 +1694,28 @@ pub async fn room_panel(
 #[cfg(test)]
 mod tests {
   use super::*;
+  use crate::views::rooms::widgets::tests::phones;
 
   #[test]
   fn renter_search_text() {
     let rooms = ["Room 03".to_owned()];
-    let text = search_text("Ram Kumar", Some("98765 43210"), &rooms);
-    assert_eq!(text, "ramkumar\n9876543210\nroom03");
+    let phones = phones(&[
+      ("98765 43210", None),
+      ("+91 91234 56789", Some("Wife WhatsApp")),
+    ]);
+    let text = search_text("Ram Kumar", &phones, &rooms);
+    assert_eq!(
+      text,
+      "ramkumar\n9876543210\n+919123456789\nwifewhatsapp\nroom03"
+    );
     for query in [
       "RAM k",
       "ram kumar",
       "98765 43",
       "9876543210",
+      "91234567",
+      "wife",
+      "Wife Whats",
       "room 03",
       "03",
       " ",

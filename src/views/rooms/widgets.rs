@@ -13,9 +13,9 @@ use topcoat::{
 use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
 use crate::components::input::input;
 use crate::components::label::label;
-use crate::entities::{tenancies, tenancy_rent_changes};
+use crate::entities::{renter_phones, tenancies, tenancy_rent_changes};
 use crate::features::records::{MONTH_NAMES, inr, parse_month};
-use crate::features::rooms::{MONEY_MAX, OCCUPANTS_MAX, RoomState};
+use crate::features::rooms::{MONEY_MAX, OCCUPANTS_MAX, RoomState, phone_text};
 
 /// What the page's procedures return: a toast text, or the message to show.
 pub type Answer = std::result::Result<String, String>;
@@ -255,13 +255,15 @@ pub async fn terms_fields(
 })
 }
 
-/// Name, phone, date of birth, age, opening balance and notes of a renter.
+/// Name, primary phone and its label, date of birth, age, opening balance and notes
+/// of a renter.
 #[component]
 pub async fn renter_fields(
   cx: &Cx,
   prefix: &str,
   name: &Signal<String>,
   phone: &Signal<String>,
+  phone_label: &Signal<String>,
   dob: &Signal<String>,
   age: &Signal<String>,
   opening_balance: &Signal<String>,
@@ -272,24 +274,33 @@ pub async fn renter_fields(
 ) -> Result<impl View> {
   let id = |field: &str| format!("{prefix}-{field}");
   let (name_id, phone_id, dob_id) = (id("name"), id("phone"), id("dob"));
+  let phone_label_id = id("phone-label");
   let (age_id, notes_id) = (id("age"), id("notes"));
   let opening_id = id("opening");
   Ok(view! {
     <div class="flex flex-col gap-4">
         <div class="grid gap-3 sm:grid-cols-2">
-            text_field(
-                id: &name_id,
-                title: "Name",
-                value: name,
-                required: true,
-                placeholder: examples.then_some("Full name")
-            )
+            <div class="sm:col-span-2">
+                text_field(
+                    id: &name_id,
+                    title: "Name",
+                    value: name,
+                    required: true,
+                    placeholder: examples.then_some("Full name")
+                )
+            </div>
             text_field(
                 id: &phone_id,
                 title: "Phone",
                 value: phone,
                 kind: Some("tel"),
                 placeholder: examples.then_some("98765 43210")
+            )
+            text_field(
+                id: &phone_label_id,
+                title: "Phone label",
+                value: phone_label,
+                placeholder: Some("e.g. Self, Wife, WhatsApp")
             )
             text_field(
                 id: &dob_id,
@@ -308,6 +319,84 @@ pub async fn renter_fields(
         opening_balance_field(id: &opening_id, value: opening_balance)
         notes_field(id: &notes_id, value: notes)
     </div>
+})
+}
+
+/// Number, label and "Set as primary" of one of a renter's phones.
+#[component]
+pub async fn phone_fields(
+  cx: &Cx,
+  prefix: &str,
+  phone: &Signal<String>,
+  label_text: &Signal<String>,
+  primary: &Signal<bool>,
+  /// It is the primary number (or their first one): there is nothing to choose.
+  always_primary: &Signal<bool>,
+) -> Result<impl View> {
+  let phone_id = format!("{prefix}-number");
+  let label_id = format!("{prefix}-label");
+  Ok(view! {
+    <div class="flex flex-col gap-4">
+        text_field(
+            id: &phone_id,
+            title: "Phone number",
+            value: phone,
+            kind: Some("tel"),
+            placeholder: Some("98765 43210"),
+            required: true
+        )
+        text_field(
+            id: &label_id,
+            title: "Label / note",
+            value: label_text,
+            placeholder: Some("e.g. Wife, Son, WhatsApp, Work")
+        )
+        <label
+            class="flex w-fit cursor-pointer items-center gap-2 text-sm font-medium"
+            :hidden=$(always_primary.get())
+        >
+            <input
+                type="checkbox"
+                class="size-4 cursor-pointer accent-primary"
+                :checked=$(primary.get())
+                @change=$(|e: Event| primary.set(e.target.checked))
+            >
+            "Set as primary"
+        </label>
+        <p class="text-xs text-muted-foreground" :hidden=$(!always_primary.get())>
+            "This is their primary number."
+        </p>
+    </div>
+})
+}
+
+/// The star that marks a renter's primary number.
+#[component]
+pub async fn primary_star(cx: &Cx) -> Result<impl View> {
+  Ok(view! {
+    <span
+        role="img"
+        aria-label="Primary number"
+        title="Primary number"
+        class="inline-flex shrink-0 text-amber-500 [&_*]:fill-current"
+    >
+        icon(
+            data: iconify_icon!("lucide:star"),
+            attrs: attributes! { class="size-3.5" }
+        )
+    </span>
+})
+}
+
+/// Whose or what a phone is (`Wife`, `WhatsApp`).
+#[component]
+pub async fn phone_label_tag(cx: &Cx, text: &str) -> Result<impl View> {
+  Ok(view! {
+    <span
+        class="max-w-full rounded-md border bg-muted px-1.5 py-0.5 text-xs break-words text-muted-foreground"
+    >
+        (text)
+    </span>
 })
 }
 
@@ -401,10 +490,13 @@ pub async fn upload_button(
   text: &str,
   #[default] small: bool,
 ) -> Result<impl View> {
+  // Extensions too: some systems don't know newer formats as `image/*`.
+  // Omit `.heic,.heif` so iOS Safari auto-converts HEIC photos to JPEG on pick;
+  // cropper.js still detects raw HEIC files via magic bytes if picked elsewhere.
   let accept = if mode == "doc" {
-    "image/*,application/pdf"
+    "image/*,.jpg,.jpeg,.jfif,.png,.webp,.avif,.gif,.bmp,application/pdf,.pdf"
   } else {
-    "image/*"
+    "image/*,.jpg,.jpeg,.jfif,.png,.webp,.avif,.gif,.bmp"
   };
   let size = if small {
     ButtonSize::Sm
@@ -755,6 +847,40 @@ pub fn rent_text(rent: Option<i64>) -> Option<String> {
   rent.map(|r| format!("{}/mo", inr(r)))
 }
 
+/// The `tel:` link of a phone number.
+pub fn tel_href(phone: &str) -> String {
+  let digits = phone.chars().filter(|c| c.is_ascii_digit() || *c == '+');
+  format!("tel:{}", digits.collect::<String>())
+}
+
+/// Longest label shown next to a number in lists.
+const SHORT_LABEL: usize = 12;
+
+/// A renter's numbers (primary first) in one line: `98765 43210 (+2)` when there
+/// are more, else `98765 43210 (Wife)` if the label is short.
+pub fn phones_summary(phones: &[renter_phones::Model]) -> Option<String> {
+  let (first, rest) = phones.split_first()?;
+  if !rest.is_empty() {
+    return Some(format!("{} (+{})", first.phone, rest.len()));
+  }
+  let label = first.label.as_deref();
+  let label = label.filter(|l| l.chars().count() <= SHORT_LABEL);
+  Some(phone_text(&first.phone, label))
+}
+
+/// Text without any spaces and in lowercase, so that a phone number is found however
+/// it is grouped.
+pub fn squash(text: &str) -> String {
+  text.split_whitespace().collect::<String>().to_lowercase()
+}
+
+/// What a search looks in for a renter's phones: every number and label.
+pub fn phone_search_fields(phones: &[renter_phones::Model]) -> impl Iterator<Item = &str> {
+  phones
+    .iter()
+    .flat_map(|p| std::iter::once(p.phone.as_str()).chain(p.label.as_deref()))
+}
+
 /// `2028-01` → `Jan 2028` (the input unchanged if it is not a month).
 pub fn month_short(raw: &str) -> String {
   match parse_month(raw) {
@@ -800,8 +926,40 @@ pub fn num_value<T: ToString>(value: Option<T>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
   use super::*;
+  use crate::utils::db::now;
+
+  /// A renter's numbers from `(phone, label)`; the first one is primary.
+  pub fn phones(rows: &[(&str, Option<&str>)]) -> Vec<renter_phones::Model> {
+    let phone = |(i, (phone, label)): (usize, &(&str, Option<&str>))| renter_phones::Model {
+      id: i as i32 + 1,
+      renter_id: 1,
+      phone: (*phone).to_owned(),
+      label: label.map(str::to_owned),
+      is_primary: i == 0,
+      created_by: "u".to_owned(),
+      created_at: now(),
+      updated_at: now(),
+    };
+    rows.iter().enumerate().map(phone).collect()
+  }
+
+  #[test]
+  fn phone_lines() {
+    let line = |rows: &[(&str, Option<&str>)]| phones_summary(&phones(rows));
+    let first = ("98765 43210", Some("Self"));
+    assert_eq!(line(&[]), None);
+    assert_eq!(line(&[("98765 43210", None)]).unwrap(), "98765 43210");
+    assert_eq!(line(&[first]).unwrap(), "98765 43210 (Self)");
+    assert_eq!(
+      line(&[("98765 43210", Some("Brother-in-law, office"))]).unwrap(),
+      "98765 43210"
+    );
+    let more = ("91234 56789", Some("Wife"));
+    assert_eq!(line(&[first, more, more]).unwrap(), "98765 43210 (+2)");
+    assert_eq!(tel_href("+91-98765 (43210)"), "tel:+919876543210");
+  }
 
   #[test]
   fn month_and_balance_text() {

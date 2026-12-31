@@ -33,6 +33,10 @@ fn action_icon(action: &str) -> IconData {
       iconify_icon!("lucide:trash-2")
     }
     "renter_create" => iconify_icon!("lucide:user-plus"),
+    "phone_add" => iconify_icon!("lucide:phone"),
+    "phone_update" => iconify_icon!("lucide:pencil"),
+    "phone_primary" => iconify_icon!("lucide:star"),
+    "phone_delete" => iconify_icon!("lucide:phone-off"),
     "document_add" | "file_add" => iconify_icon!("lucide:file-plus"),
     "photo_set" => iconify_icon!("lucide:camera"),
     "room_update" => iconify_icon!("lucide:settings-2"),
@@ -45,12 +49,14 @@ fn action_icon(action: &str) -> IconData {
   }
 }
 
-/// Colours of the icon's badge: billing changes stand out.
+/// Colours of the icon's badge: billing and phone changes stand out.
 fn action_tone(action: &str) -> &'static str {
   match action {
-    "rent_change_set" => "bg-primary/10 text-primary",
-    "adjustment_add" => "bg-amber-500/10 text-amber-700 dark:text-amber-300",
-    "rent_change_delete" | "adjustment_delete" => "bg-destructive/10 text-destructive",
+    "rent_change_set" | "phone_add" => "bg-primary/10 text-primary",
+    "adjustment_add" | "phone_primary" => "bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    "rent_change_delete" | "adjustment_delete" | "phone_delete" => {
+      "bg-destructive/10 text-destructive"
+    }
     _ => "bg-muted text-muted-foreground",
   }
 }

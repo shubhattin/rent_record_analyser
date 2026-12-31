@@ -3,6 +3,7 @@
 pub mod add_record;
 pub mod audit;
 pub mod charts;
+pub mod holds;
 pub mod home;
 pub mod overview;
 pub mod records_table;

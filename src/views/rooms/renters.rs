@@ -23,13 +23,17 @@ use crate::features::billing;
 use crate::features::records::{date_label, default_month, today};
 use crate::features::rooms::{self, RenterInput};
 use crate::state::AppState;
-use crate::views::rooms::widgets::{balance_badge, renter_fields};
+use crate::views::rooms::widgets::{
+  balance_badge, phone_search_fields, phones_summary, renter_fields, squash,
+};
 
 #[procedure]
+#[allow(clippy::too_many_arguments)]
 async fn create_renter_proc(
   cx: &Cx,
   name: String,
   phone: String,
+  phone_label: String,
   dob: String,
   age: String,
   opening_balance: String,
@@ -40,6 +44,7 @@ async fn create_renter_proc(
   let input = RenterInput {
     name,
     phone,
+    phone_label,
     dob,
     age,
     notes,
@@ -50,6 +55,15 @@ async fn create_renter_proc(
       .await
       .map(|(id, _)| id),
   )
+}
+
+/// Whether the search `text` (trimmed, lowercase) finds this renter: part of the
+/// name, any of their phone numbers or a phone's label, or a whole room code.
+fn found(row: &rooms::RenterRow, text: &str) -> bool {
+  let squashed = squash(text);
+  row.renter.name.to_lowercase().contains(text)
+    || phone_search_fields(&row.phones).any(|field| squash(field).contains(&squashed))
+    || row.rooms.iter().any(|code| code == text)
 }
 
 const FILTERS: [(&str, &str); 3] = [
@@ -90,16 +104,7 @@ pub async fn renters_list(
       "past" => r.rooms.is_empty(),
       _ => true,
     })
-    .filter(|r| {
-      text.is_empty()
-        || r.renter.name.to_lowercase().contains(&text)
-        || r
-          .renter
-          .phone
-          .as_deref()
-          .is_some_and(|p| p.replace(' ', "").contains(&text.replace(' ', "")))
-        || r.rooms.iter().any(|c| c == &text)
-    })
+    .filter(|r| text.is_empty() || found(r, &text))
     .collect();
   let ledgers = billing::all_renter_ledgers(db, &default_month(today()))
     .await
@@ -111,6 +116,7 @@ pub async fn renters_list(
   let n_error = signal(cx, String::new);
   let n_name = signal(cx, String::new);
   let n_phone = signal(cx, String::new);
+  let n_phone_label = signal(cx, String::new);
   let n_dob = signal(cx, String::new);
   let n_age = signal(cx, String::new);
   let n_opening = signal(cx, String::new);
@@ -148,6 +154,7 @@ pub async fn renters_list(
                         @click=$(|_e: Event| {
                             n_name.set("".to_owned());
                             n_phone.set("".to_owned());
+                            n_phone_label.set("".to_owned());
                             n_dob.set("".to_owned());
                             n_age.set("".to_owned());
                             n_opening.set("".to_owned());
@@ -193,6 +200,7 @@ pub async fn renters_list(
                         let balance = ledgers
                             .get(&id)
                             .and_then(|l| balance_badge(l.balance));
+                        let phones = phones_summary(&row.phones);
                         let photo = row.photo.map(|p| format!("/api/rooms/files/{p}"));
                         let where_ = if !row.rooms.is_empty() {
                             format!("Room {}", row.rooms.join(", "))
@@ -240,9 +248,9 @@ pub async fn renters_list(
                                     </span>
                                     <span class="truncate text-xs text-muted-foreground">
                                         (&where_)
-                                        if let Some(phone) = &row.renter.phone {
+                                        if let Some(phones) = &phones {
                                             " · "
-                                            (phone)
+                                            (phones)
                                         }
                                     </span>
                                 </span>
@@ -298,6 +306,7 @@ pub async fn renters_list(
                 let result = create_renter_proc(
                     n_name.get(),
                     n_phone.get(),
+                    n_phone_label.get(),
                     n_dob.get(),
                     n_age.get(),
                     n_opening.get(),
@@ -331,6 +340,7 @@ pub async fn renters_list(
             prefix: "new-renter",
             name: &n_name,
             phone: &n_phone,
+            phone_label: &n_phone_label,
             dob: &n_dob,
             age: &n_age,
             opening_balance: &n_opening,
@@ -339,4 +349,54 @@ pub async fn renters_list(
         )
     )
 })
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::entities::renters;
+  use crate::utils::db::now;
+  use crate::views::rooms::widgets::tests::phones;
+
+  #[test]
+  fn search_finds_any_phone_or_label() {
+    let row = rooms::RenterRow {
+      renter: renters::Model {
+        id: 1,
+        name: "Ram Kumar".to_owned(),
+        phone: Some("98765 43210".to_owned()),
+        dob: None,
+        age: None,
+        age_on: None,
+        notes: None,
+        opening_balance: 0,
+        created_by: "u".to_owned(),
+        created_at: now(),
+        updated_at: now(),
+      },
+      rooms: vec!["03".to_owned()],
+      left_on: None,
+      has_stays: true,
+      phones: phones(&[
+        ("98765 43210", None),
+        ("+91 91234 56789", Some("Wife WhatsApp")),
+      ]),
+      photo: None,
+      documents: 0,
+    };
+    for text in [
+      "ram k",
+      "9876543",
+      "98 76",
+      "91234 56",
+      "wife",
+      "wife what",
+      "03",
+    ] {
+      assert!(found(&row, text), "{text}");
+    }
+    for text in ["shyam", "55555", "3210+91", "room 03"] {
+      assert!(!found(&row, text), "{text}");
+    }
+  }
 }

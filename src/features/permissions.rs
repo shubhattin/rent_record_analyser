@@ -5,10 +5,13 @@
 //! user stays listed and can be granted access again). [`super::auth::Access::parse`]
 //! treats anything else as no access.
 //!
+//! `can_withhold` lets an adder record rent they kept back ([`super::holds`]); it is
+//! cleared when they stop being an adder.
+//!
 //! Every write is logged to the audit log in the same transaction.
 
 use sea_orm::{
-  ActiveModelTrait, DatabaseConnection, EntityTrait, QueryOrder, Set, TransactionTrait,
+  ActiveModelTrait, DatabaseConnection, EntityTrait, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde_json::json;
 
@@ -59,11 +62,25 @@ pub async fn set_role(
     .filter(|s| !s.trim().is_empty())
     .unwrap_or(user_id);
   let txn = db.begin().await.map_err(db_error("begin"))?;
-  let existing = by_id::<user_permissions::Entity>(&txn, user_id, MISSING).await?;
+  let existing = user_permissions::Entity::find_by_id(user_id.to_owned())
+    .lock_exclusive()
+    .one(&txn)
+    .await
+    .map_err(db_error("load by id"))?
+    .ok_or_else(|| MISSING.to_owned())?;
   if existing.role != role {
     let old_role = existing.role.clone();
+    let mut before = json!({ "role": old_role });
+    let mut after = json!({ "role": role });
+    if role != "adder" && existing.can_withhold {
+      before["can_withhold"] = json!(true);
+      after["can_withhold"] = json!(false);
+    }
     let mut active: user_permissions::ActiveModel = existing.into();
     active.role = Set(role.to_owned());
+    if role != "adder" {
+      active.can_withhold = Set(false);
+    }
     active
       .update(&txn)
       .await
@@ -83,8 +100,8 @@ pub async fn set_role(
         details: json!({
           "target_user_id": user_id,
           "target_name": target_name,
-          "before": { "role": old_role },
-          "after": { "role": role },
+          "before": before,
+          "after": after,
         }),
       },
     )
@@ -92,6 +109,70 @@ pub async fn set_role(
   }
   txn.commit().await.map_err(db_error("commit"))?;
   Ok(format!("Access set to {}.", role_label(role)))
+}
+
+/// Allow or stop an adder recording rent they kept back. Returns a short description
+/// for the toast. Setting the same value again changes (and logs) nothing.
+pub async fn set_can_withhold(
+  db: &DatabaseConnection,
+  actor: Actor<'_>,
+  user_id: &str,
+  target_name: Option<&str>,
+  can_withhold: bool,
+) -> Result<String, String> {
+  let label = target_name
+    .filter(|s| !s.trim().is_empty())
+    .unwrap_or(user_id);
+  let txn = db.begin().await.map_err(db_error("begin"))?;
+  let existing = user_permissions::Entity::find_by_id(user_id.to_owned())
+    .lock_exclusive()
+    .one(&txn)
+    .await
+    .map_err(db_error("load by id"))?
+    .ok_or_else(|| MISSING.to_owned())?;
+  if existing.role != "adder" {
+    return Err("Only adders can be granted withholding access.".to_owned());
+  }
+  if existing.can_withhold != can_withhold {
+    let before = existing.can_withhold;
+    let mut active: user_permissions::ActiveModel = existing.into();
+    active.can_withhold = Set(can_withhold);
+    active
+      .update(&txn)
+      .await
+      .map_err(db_error("change permission"))?;
+    let summary = if can_withhold {
+      format!("Allowed {label} to withhold collected rent")
+    } else {
+      format!("Revoked withholding access for {label}")
+    };
+    audit::record(
+      &txn,
+      AuditEntry {
+        actor,
+        action: "permission.update",
+        entity_type: "permission",
+        entity_id: user_id.to_owned(),
+        summary: &summary,
+        details: json!({
+          "target_user_id": user_id,
+          "target_name": target_name,
+          "before": { "can_withhold": before },
+          "after": { "can_withhold": can_withhold },
+        }),
+      },
+    )
+    .await?;
+  }
+  txn.commit().await.map_err(db_error("commit"))?;
+  Ok(
+    if can_withhold {
+      "Withholding allowed."
+    } else {
+      "Withholding access revoked."
+    }
+    .to_owned(),
+  )
 }
 
 /// Add `user_id` with `role` (`adder` / `viewer`). The caller checks that the user exists
@@ -120,6 +201,7 @@ pub async fn add(
   user_permissions::ActiveModel {
     user_id: Set(user_id.to_owned()),
     role: Set(role.to_owned()),
+    can_withhold: Set(false),
     created_at: Set(now()),
   }
   .insert(&txn)
@@ -174,7 +256,7 @@ pub async fn remove(
       details: json!({
         "target_user_id": user_id,
         "target_name": target_name,
-        "deleted": { "role": existing.role },
+        "deleted": { "role": existing.role, "can_withhold": existing.can_withhold },
       }),
     },
   )

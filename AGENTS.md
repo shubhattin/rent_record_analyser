@@ -50,13 +50,22 @@ sibling project `links_tool` uses the same stack and layout.
 - Admins manage `user_permissions` on `/users` ("Manage users" in the account
   menu): change a role (`adder` /
   `viewer` / `none`; `none` is just a text value, no schema change: access
-  revoked, row kept), remove a row, or add a user found through the auth
-  server's admin-only `POST /api/users/search` (it never returns admins and
-  takes the listed ids as `exclude`). The rent app needs that `my_auth` route
-  deployed.
+  revoked, row kept), grant/revoke `can_withhold` on individual `adder` rows
+  (resets to `false` when role changes away from `adder`), remove a row, or add
+  a user found through the auth server's admin-only `POST /api/users/search` (it
+  never returns admins and takes the listed ids as `exclude`). The rent app
+  needs that `my_auth` route deployed.
 - Shards and procedures have their own endpoints and skip page guards:
-  **every shard calls `require_access`, every procedure `require_adder` or
-  `require_admin`.**
+  **every shard calls `require_access`, every procedure `require_adder`,
+  `require_withholder`, or `require_admin`.**
+- Withheld / held rent (`collector_holds`, `features::holds`, `views::holds`):
+  separate from renter balances (`rent_data`), tracks collected rent kept back
+  (`held`) or handed over (`settled`). Admins and adders granted `can_withhold`
+  can record `held` entries (`require_withholder`; non-admins are locked to
+  their own `user_id` and cannot record `settled` handovers — only admins
+  confirm handovers). Admins and viewers see all collectors' held totals (and
+  the Collection & backlog card in Trends); authorized adders see only their own
+  entries; other adders see nothing. Permanent deletes are admin-only.
 - Non-admin additions are rent only, must be linked to a renter
   (`rent_data.renter_id`), and get a `verification_requests` row; admins approve
   them from the Records tab. Admins may still enter bare (`renter_id IS NULL`)
@@ -89,6 +98,13 @@ sibling project `links_tool` uses the same stack and layout.
   `tenancy_rent_changes`; one-off monthly overrides and signed non-cash
   adjustments (`+` extra / `-` waiver or write-off) live in `renter_adjustments`.
   `features::billing` derives per-renter ledgers and balances purely from these.
+- Phone numbers (`renter_phones`): up to 10 per renter, each with an optional label;
+  at most one `is_primary` (partial unique index). `renters.phone` is a copy of the
+  primary one (`None` without phones), so never write it alone: lock the renter,
+  demote the old primary before setting a new one, then call `sync_primary_phone`
+  (which promotes the earliest number if none is primary). "Edit details" edits the
+  primary number. Adders can remove numbers too, and they don't block deleting a
+  renter: they go along with the profile.
 - Deleting a renter is admin-only (`require_admin`) and blocked at both DB
   (`ON DELETE RESTRICT` on `tenancies`, `rent_data`, `renter_adjustments`) and
   backend levels whenever the renter has any stay, payment, adjustment,
@@ -99,8 +115,9 @@ sibling project `links_tool` uses the same stack and layout.
   for permanent deletes). Every write adds a `room_activity` row and a structured
   `audit_logs` JSONB entry in the same transaction.
 - Files: `POST /api/rooms/upload?renter=<id>[&document=<id>]` takes the raw
-  file already cropped/resized/encoded by `assets/cropper.js` (WebP, JPEG
-  fallback; PDFs as-is; 4 MB max, magic bytes checked). Objects go to the R2
+  file already cropped/resized/encoded by `assets/cropper.js` (converts
+  browser-decodable images to WebP primary with JPEG/PNG fallback; PDFs as-is;
+  4 MB max, server magic-byte checked for WebP, JPEG, PNG, and PDF). Objects go to the R2
   bucket under `rent_record/`; `GET /api/rooms/files/<id>` redirects to a
   15-minute presigned URL. Deleting rows deletes their objects.
 - After an upload, `cropper.js` clicks the hidden `#rooms-refresh` button (its

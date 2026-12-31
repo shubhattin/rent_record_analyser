@@ -21,7 +21,8 @@ use serde_json::{Value, json};
 use crate::entities::renter_adjustments::{self, AdjustmentKind};
 use crate::entities::renter_documents::{self, DocumentType};
 use crate::entities::{
-  rent_data, renter_files, renters, room_activity, rooms, tenancies, tenancy_rent_changes,
+  rent_data, renter_files, renter_phones, renters, room_activity, rooms, tenancies,
+  tenancy_rent_changes,
 };
 use crate::features::audit::{self, Actor, AuditEntry};
 use crate::features::billing::{self, RenterLedger, effective_stay_rent};
@@ -39,6 +40,7 @@ pub const OCCUPANTS_MAX: i16 = 50;
 
 const NO_RENTER: &str = "This renter no longer exists";
 const NO_DOCUMENT: &str = "This document no longer exists";
+const NO_PHONE: &str = "This phone number no longer exists";
 const BILLING_ORDER: &str = "Billing end month cannot be before billing start month";
 
 /// `5 Mar 2026 – now`, `before records – 2 Jan 2026`.
@@ -338,6 +340,25 @@ fn renter_json(r: &renters::Model) -> Value {
     "created_by": r.created_by,
     "created_at": r.created_at.to_rfc3339(),
   })
+}
+
+fn phone_json(p: &renter_phones::Model) -> Value {
+  json!({
+    "id": p.id,
+    "renter_id": p.renter_id,
+    "phone": p.phone,
+    "label": p.label,
+    "is_primary": p.is_primary,
+    "created_by": p.created_by,
+    "created_at": p.created_at.to_rfc3339(),
+  })
+}
+
+/// [`renter_json`] with all of the renter's phone numbers.
+fn renter_phones_json(renter: &renters::Model, phones: &[renter_phones::Model]) -> Value {
+  let mut value = renter_json(renter);
+  value["phones"] = json!(list_json(phones, phone_json));
+  value
 }
 
 fn stay_json(s: &tenancies::Model) -> Value {
@@ -654,6 +675,8 @@ pub struct RenterRow {
   /// The last day of their latest stay, when they have left every room.
   pub left_on: Option<NaiveDate>,
   pub has_stays: bool,
+  /// The primary number first.
+  pub phones: Vec<renter_phones::Model>,
   pub photo: Option<i32>,
   pub documents: usize,
 }
@@ -677,6 +700,10 @@ pub async fn renters_list(db: &DatabaseConnection) -> Result<Vec<RenterRow>, Str
     .all(db)
     .await
     .map_err(db_error("load documents"))?;
+  let mut phones: HashMap<i32, Vec<renter_phones::Model>> = HashMap::new();
+  for phone in phones_where(db, Condition::all()).await? {
+    phones.entry(phone.renter_id).or_default().push(phone);
+  }
   let mut rows: Vec<RenterRow> = people
     .into_iter()
     .map(|renter| {
@@ -704,6 +731,7 @@ pub async fn renters_list(db: &DatabaseConnection) -> Result<Vec<RenterRow>, Str
           .filter(|d| d.renter_id == renter.id)
           .count(),
         has_stays: !mine.is_empty(),
+        phones: phones.remove(&renter.id).unwrap_or_default(),
         rooms,
         left_on,
         renter,
@@ -734,6 +762,8 @@ pub struct DocumentInfo {
 #[derive(Clone, Debug)]
 pub struct RenterDetail {
   pub renter: renters::Model,
+  /// The primary number first.
+  pub phones: Vec<renter_phones::Model>,
   pub photo: Option<renter_files::Model>,
   pub documents: Vec<DocumentInfo>,
   /// Open stays first.
@@ -809,6 +839,7 @@ pub async fn renter_detail(
   else {
     return Ok(None);
   };
+  let phones = phones_of(db, id).await?;
   let files = renter_files::Entity::find()
     .filter(renter_files::Column::RenterId.eq(id))
     .order_by_asc(renter_files::Column::Id)
@@ -859,6 +890,7 @@ pub async fn renter_detail(
     .collect();
   Ok(Some(RenterDetail {
     renter,
+    phones,
     photo,
     documents,
     stays,
@@ -1002,6 +1034,8 @@ pub struct AssignInput {
   pub renter_id: i32,
   pub new_name: String,
   pub new_phone: String,
+  /// Whose or what the phone is; may be empty.
+  pub new_phone_label: String,
   /// Dues (`+`) or credit (`-`) a new renter comes with; may be empty.
   pub new_opening_balance: String,
   /// Empty = since before records.
@@ -1028,11 +1062,11 @@ pub async fn assign(
     (renter.id, renter.name, false)
   } else {
     let name = required_name(&input.new_name)?;
-    let phone = optional_phone(&input.new_phone)?;
+    let (phone, phone_label) = labelled_phone(&input.new_phone, &input.new_phone_label)?;
     let opening_balance = optional_signed_money(&input.new_opening_balance, "Opening balance")?;
     let renter = renters::ActiveModel {
       name: Set(name.clone()),
-      phone: Set(phone),
+      phone: Set(phone.clone()),
       opening_balance: Set(opening_balance),
       created_by: Set(actor.user_id.to_owned()),
       created_at: Set(now()),
@@ -1042,10 +1076,11 @@ pub async fn assign(
     .insert(&w.txn)
     .await
     .map_err(db_error("insert renter"))?;
+    let phones = first_phone(&w, renter.id, phone, phone_label).await?;
     let summary = format!("Added renter {name}");
     w.log("renter_create", &summary, None, Some(renter.id))
       .await?;
-    let details = json!({ "renter": renter_json(&renter) });
+    let details = json!({ "renter": renter_phones_json(&renter, &phones) });
     w.audit("renter.create", renter.id, &summary, details)
       .await?;
     (renter.id, name, true)
@@ -1623,7 +1658,10 @@ pub async fn delete_adjustment(
 /// Renter fields as typed; only the name is required.
 pub struct RenterInput {
   pub name: String,
+  /// The primary number.
   pub phone: String,
+  /// Whose or what it is (`Self`, `Wife`, `WhatsApp`).
+  pub phone_label: String,
   pub dob: String,
   pub age: String,
   pub notes: String,
@@ -1634,6 +1672,8 @@ pub struct RenterInput {
 struct ValidRenter {
   name: String,
   phone: Option<String>,
+  /// `None` without a phone.
+  phone_label: Option<String>,
   dob: Option<NaiveDate>,
   age: Option<i16>,
   notes: Option<String>,
@@ -1658,9 +1698,12 @@ impl RenterInput {
       }
       Some(value)
     };
+    let name = required_name(&self.name)?;
+    let (phone, phone_label) = labelled_phone(&self.phone, &self.phone_label)?;
     Ok(ValidRenter {
-      name: required_name(&self.name)?,
-      phone: optional_phone(&self.phone)?,
+      name,
+      phone,
+      phone_label,
       dob,
       // The date of birth gives the age; a typed age is only kept without it.
       age: if dob.is_some() { None } else { age },
@@ -1680,7 +1723,7 @@ pub async fn create_renter(
   let w = Write::begin(db, actor).await?;
   let renter = renters::ActiveModel {
     name: Set(valid.name.clone()),
-    phone: Set(valid.phone),
+    phone: Set(valid.phone.clone()),
     dob: Set(valid.dob),
     age: Set(valid.age),
     age_on: Set(valid.age.map(|_| today())),
@@ -1694,8 +1737,9 @@ pub async fn create_renter(
   .insert(&w.txn)
   .await
   .map_err(db_error("insert renter"))?;
+  let phones = first_phone(&w, renter.id, valid.phone, valid.phone_label).await?;
   let summary = format!("Added renter {}", valid.name);
-  let details = json!({ "renter": renter_json(&renter) });
+  let details = json!({ "renter": renter_phones_json(&renter, &phones) });
   w.audit("renter.create", renter.id, &summary, details)
     .await?;
   let summary = w
@@ -1712,13 +1756,21 @@ pub async fn update_renter(
 ) -> Result<String, String> {
   let valid = input.validate()?;
   let w = Write::begin(db, actor).await?;
-  let renter = by_id::<renters::Entity>(&w.txn, id, NO_RENTER).await?;
+  let renter = lock_renter(&w.txn, id).await?;
+  let phones = phones_of(&w.txn, id).await?;
+  let primary = phones.iter().find(|p| p.is_primary).cloned();
   let mut changes = Vec::new();
   if renter.name != valid.name {
     changes.push(format!("name (was {})", renter.name));
   }
-  if renter.phone != valid.phone {
+  let primary_phone = primary.as_ref().map(|p| &p.phone);
+  if renter.phone != valid.phone || primary_phone != valid.phone.as_ref() {
     changes.push("phone".to_owned());
+  }
+  // Without a phone its label goes too, which is no change of its own.
+  let primary_label = primary.as_ref().and_then(|p| p.label.as_ref());
+  if valid.phone.is_some() && primary_label != valid.phone_label.as_ref() {
+    changes.push("phone label".to_owned());
   }
   if renter.dob != valid.dob {
     changes.push("date of birth".to_owned());
@@ -1745,22 +1797,23 @@ pub async fn update_renter(
     Some(age) if renter.age == Some(age) => renter.age_on.or(Some(today())),
     Some(_) => Some(today()),
   };
-  let before = renter_json(&renter);
+  let before = renter_phones_json(&renter, &phones);
+  set_primary_details(&w, id, primary, valid.phone, valid.phone_label).await?;
   let mut active: renters::ActiveModel = renter.into();
   active.name = Set(valid.name.clone());
-  active.phone = Set(valid.phone);
   active.dob = Set(valid.dob);
   active.age = Set(valid.age);
   active.age_on = Set(age_on);
   active.notes = Set(valid.notes);
   active.opening_balance = Set(valid.opening_balance);
   active.updated_at = Set(now());
-  let renter = active
+  active
     .update(&w.txn)
     .await
     .map_err(db_error("update renter"))?;
+  let (renter, phones) = sync_primary_phone(&w.txn, id).await?;
   let summary = format!("Updated {}: {}", valid.name, changes.join(", "));
-  let details = diff(before, renter_json(&renter));
+  let details = diff(before, renter_phones_json(&renter, &phones));
   w.audit("renter.update", id, &summary, details).await?;
   w.finish("renter_update", summary, None, Some(id)).await
 }
@@ -1788,12 +1841,7 @@ pub async fn delete_renter(
   let w = Write::begin(db, actor).await?;
   // Locked, so that nothing can be linked between the checks and the delete
   // (documents and files would be deleted along).
-  let renter = renters::Entity::find_by_id(id)
-    .lock_exclusive()
-    .one(&w.txn)
-    .await
-    .map_err(db_error("load renter"))?
-    .ok_or(NO_RENTER)?;
+  let renter = lock_renter(&w.txn, id).await?;
   let blockers = LinkedRecords {
     stays: tenancies::Entity::find()
       .filter(tenancies::Column::RenterId.eq(id))
@@ -1826,14 +1874,371 @@ pub async fn delete_renter(
       blockers.join(", ")
     ));
   }
+  // Phone numbers are part of the profile: they don't block it and go along.
+  let phones = phones_of(&w.txn, id).await?;
   renters::Entity::delete_by_id(id)
     .exec(&w.txn)
     .await
     .map_err(db_error("delete renter"))?;
   let summary = format!("Deleted renter {}", renter.name);
-  let details = json!({ "renter": renter_json(&renter) });
+  let details = json!({ "renter": renter_phones_json(&renter, &phones) });
   w.audit("renter.delete", id, &summary, details).await?;
   w.finish("renter_delete", summary, None, Some(id)).await
+}
+
+// ---------------------------------------------------------------------------
+// Phone numbers
+// ---------------------------------------------------------------------------
+
+/// Phone numbers per renter at most.
+pub const PHONES_PER_RENTER: usize = 10;
+
+/// A phone number as typed; the label may be empty.
+pub struct PhoneInput {
+  pub phone: String,
+  pub label: String,
+  /// Make it the primary number. `false` never takes that away: another number
+  /// has to become the primary one instead.
+  pub is_primary: bool,
+}
+
+impl PhoneInput {
+  fn validate(&self) -> Result<(String, Option<String>), String> {
+    let (phone, label) = labelled_phone(&self.phone, &self.label)?;
+    let phone = phone.ok_or_else(|| "Enter a phone number".to_owned())?;
+    Ok((phone, label))
+  }
+}
+
+/// An optional phone number with its optional label, which is dropped without one.
+fn labelled_phone(phone: &str, label: &str) -> Result<(Option<String>, Option<String>), String> {
+  let phone = optional_phone(phone)?;
+  let label = optional_text(label, LABEL_MAX, "Phone label")?;
+  let label = label.filter(|_| phone.is_some());
+  Ok((phone, label))
+}
+
+/// `98765 43210 (Wife)`
+pub fn phone_text(phone: &str, label: Option<&str>) -> String {
+  match label {
+    Some(label) => format!("{phone} ({label})"),
+    None => phone.to_owned(),
+  }
+}
+
+/// Matching phone numbers, primary ones first.
+async fn phones_where(
+  db: &impl ConnectionTrait,
+  filter: impl IntoCondition,
+) -> Result<Vec<renter_phones::Model>, String> {
+  renter_phones::Entity::find()
+    .filter(filter)
+    .order_by_desc(renter_phones::Column::IsPrimary)
+    .order_by_asc(renter_phones::Column::Id)
+    .all(db)
+    .await
+    .map_err(db_error("load phones"))
+}
+
+/// A renter's phone numbers, the primary one first.
+async fn phones_of(
+  db: &impl ConnectionTrait,
+  renter_id: i32,
+) -> Result<Vec<renter_phones::Model>, String> {
+  phones_where(db, renter_phones::Column::RenterId.eq(renter_id)).await
+}
+
+/// The renter, locked until the transaction ends. Everything that changes phone
+/// numbers takes this lock first, so two changes can't both set a primary one.
+async fn lock_renter(txn: &DatabaseTransaction, id: i32) -> Result<renters::Model, String> {
+  renters::Entity::find_by_id(id)
+    .lock_exclusive()
+    .one(txn)
+    .await
+    .map_err(db_error("load renter"))?
+    .ok_or_else(|| NO_RENTER.to_owned())
+}
+
+/// A phone number and its renter (locked). The number is read again after waiting
+/// for the lock: it may have changed or be gone by then.
+async fn lock_phone(
+  txn: &DatabaseTransaction,
+  id: i32,
+) -> Result<(renters::Model, renter_phones::Model), String> {
+  let found = by_id::<renter_phones::Entity>(txn, id, NO_PHONE).await?;
+  let renter = lock_renter(txn, found.renter_id).await?;
+  let phone = by_id::<renter_phones::Entity>(txn, id, NO_PHONE).await?;
+  Ok((renter, phone))
+}
+
+/// The number that is, or should become, the primary one: the earliest without one.
+fn primary_choice(phones: &[renter_phones::Model]) -> Option<&renter_phones::Model> {
+  phones
+    .iter()
+    .find(|p| p.is_primary)
+    .or_else(|| phones.iter().min_by_key(|p| p.id))
+}
+
+/// Call after any change to a renter's phone numbers: makes the earliest one
+/// primary if none is, and copies the primary number to `renters.phone`. Returns
+/// the renter and their numbers as they are now.
+async fn sync_primary_phone(
+  txn: &DatabaseTransaction,
+  renter_id: i32,
+) -> Result<(renters::Model, Vec<renter_phones::Model>), String> {
+  let renter = lock_renter(txn, renter_id).await?;
+  let mut phones = phones_of(txn, renter_id).await?;
+  if let Some(next) = primary_choice(&phones).filter(|p| !p.is_primary) {
+    promote(txn, next.clone()).await?;
+    phones = phones_of(txn, renter_id).await?;
+  }
+  let mut active: renters::ActiveModel = renter.into();
+  active.phone = Set(primary_choice(&phones).map(|p| p.phone.clone()));
+  active.updated_at = Set(now());
+  let renter = active
+    .update(txn)
+    .await
+    .map_err(db_error("update renter phone"))?;
+  Ok((renter, phones))
+}
+
+/// Leave the renter without a primary number, to make room for another one:
+/// there can never be two, not even within a transaction.
+async fn demote_primary(txn: &DatabaseTransaction, renter_id: i32) -> Result<(), String> {
+  renter_phones::Entity::update_many()
+    .set(renter_phones::ActiveModel {
+      is_primary: Set(false),
+      updated_at: Set(now()),
+      ..Default::default()
+    })
+    .filter(renter_phones::Column::RenterId.eq(renter_id))
+    .filter(renter_phones::Column::IsPrimary.eq(true))
+    .exec(txn)
+    .await
+    .map_err(db_error("demote primary phone"))?;
+  Ok(())
+}
+
+/// Make a number primary. The renter must have no primary one at this point.
+async fn promote(
+  txn: &DatabaseTransaction,
+  phone: renter_phones::Model,
+) -> Result<renter_phones::Model, String> {
+  let mut active: renter_phones::ActiveModel = phone.into();
+  active.is_primary = Set(true);
+  active.updated_at = Set(now());
+  active
+    .update(txn)
+    .await
+    .map_err(db_error("set primary phone"))
+}
+
+async fn insert_phone(
+  w: &Write<'_>,
+  renter_id: i32,
+  phone: String,
+  label: Option<String>,
+  is_primary: bool,
+) -> Result<renter_phones::Model, String> {
+  renter_phones::ActiveModel {
+    renter_id: Set(renter_id),
+    phone: Set(phone),
+    label: Set(label),
+    is_primary: Set(is_primary),
+    created_by: Set(w.actor.user_id.to_owned()),
+    created_at: Set(now()),
+    updated_at: Set(now()),
+    ..Default::default()
+  }
+  .insert(&w.txn)
+  .await
+  .map_err(db_error("insert phone"))
+}
+
+/// The primary number of a renter just added, if one was given.
+async fn first_phone(
+  w: &Write<'_>,
+  renter_id: i32,
+  phone: Option<String>,
+  label: Option<String>,
+) -> Result<Vec<renter_phones::Model>, String> {
+  Ok(match phone {
+    Some(phone) => vec![insert_phone(w, renter_id, phone, label, true).await?],
+    None => Vec::new(),
+  })
+}
+
+/// The primary number as edited in the renter's details: changed, added, or (when
+/// `phone` is empty) removed. [`sync_primary_phone`] has to follow.
+async fn set_primary_details(
+  w: &Write<'_>,
+  renter_id: i32,
+  primary: Option<renter_phones::Model>,
+  phone: Option<String>,
+  label: Option<String>,
+) -> Result<(), String> {
+  match (primary, phone) {
+    (Some(primary), Some(phone)) => {
+      if primary.phone != phone || primary.label != label {
+        let mut active: renter_phones::ActiveModel = primary.into();
+        active.phone = Set(phone);
+        active.label = Set(label);
+        active.updated_at = Set(now());
+        active
+          .update(&w.txn)
+          .await
+          .map_err(db_error("update phone"))?;
+      }
+    }
+    (None, Some(phone)) => {
+      insert_phone(w, renter_id, phone, label, true).await?;
+    }
+    (Some(primary), None) => {
+      renter_phones::Entity::delete_by_id(primary.id)
+        .exec(&w.txn)
+        .await
+        .map_err(db_error("delete phone"))?;
+    }
+    (None, None) => {}
+  }
+  Ok(())
+}
+
+/// Add a number. The first one is always the primary one.
+pub async fn add_phone(
+  db: &DatabaseConnection,
+  actor: Actor<'_>,
+  renter_id: i32,
+  input: &PhoneInput,
+) -> Result<String, String> {
+  let (phone, label) = input.validate()?;
+  let w = Write::begin(db, actor).await?;
+  let name = lock_renter(&w.txn, renter_id).await?.name;
+  let phones = phones_of(&w.txn, renter_id).await?;
+  if phones.len() >= PHONES_PER_RENTER {
+    return Err(format!(
+      "A renter can have at most {PHONES_PER_RENTER} phone numbers"
+    ));
+  }
+  let is_primary = input.is_primary || phones.is_empty();
+  if is_primary {
+    demote_primary(&w.txn, renter_id).await?;
+  }
+  let row = insert_phone(&w, renter_id, phone, label, is_primary).await?;
+  sync_primary_phone(&w.txn, renter_id).await?;
+  let summary = format!(
+    "Added {name}'s {} {}",
+    if is_primary { "primary phone" } else { "phone" },
+    phone_text(&row.phone, row.label.as_deref())
+  );
+  let details = json!({ "renter_name": name, "phone": phone_json(&row) });
+  w.audit("phone.add", row.id, &summary, details).await?;
+  w.finish("phone_add", summary, None, Some(renter_id)).await
+}
+
+pub async fn update_phone(
+  db: &DatabaseConnection,
+  actor: Actor<'_>,
+  id: i32,
+  input: &PhoneInput,
+) -> Result<String, String> {
+  let (phone, label) = input.validate()?;
+  let w = Write::begin(db, actor).await?;
+  let (renter, row) = lock_phone(&w.txn, id).await?;
+  let promoted = input.is_primary && !row.is_primary;
+  if row.phone == phone && row.label == label && !promoted {
+    return Ok("Nothing changed.".to_owned());
+  }
+  if promoted {
+    demote_primary(&w.txn, renter.id).await?;
+  }
+  let before = phone_json(&row);
+  let was = phone_text(&row.phone, row.label.as_deref());
+  let is_primary = row.is_primary || promoted;
+  let mut active: renter_phones::ActiveModel = row.into();
+  active.phone = Set(phone);
+  active.label = Set(label);
+  active.is_primary = Set(is_primary);
+  active.updated_at = Set(now());
+  let row = active
+    .update(&w.txn)
+    .await
+    .map_err(db_error("update phone"))?;
+  sync_primary_phone(&w.txn, renter.id).await?;
+  let text = phone_text(&row.phone, row.label.as_deref());
+  let mut summary = format!("Updated {}'s phone {text}", renter.name);
+  if was != text {
+    summary.push_str(&format!(", was {was}"));
+  }
+  if promoted {
+    summary.push_str(", now the primary number");
+  }
+  let mut details = diff(before, phone_json(&row));
+  details["renter_name"] = json!(renter.name);
+  w.audit("phone.update", id, &summary, details).await?;
+  w.finish("phone_update", summary, None, Some(renter.id))
+    .await
+}
+
+pub async fn set_primary_phone(
+  db: &DatabaseConnection,
+  actor: Actor<'_>,
+  id: i32,
+) -> Result<String, String> {
+  let w = Write::begin(db, actor).await?;
+  let (renter, row) = lock_phone(&w.txn, id).await?;
+  if row.is_primary {
+    return Ok("Already the primary number.".to_owned());
+  }
+  let phones = phones_of(&w.txn, renter.id).await?;
+  let previous = phones.iter().find(|p| p.is_primary).map(phone_json);
+  demote_primary(&w.txn, renter.id).await?;
+  let before = phone_json(&row);
+  let row = promote(&w.txn, row).await?;
+  sync_primary_phone(&w.txn, renter.id).await?;
+  let summary = format!(
+    "Set {}'s primary phone to {}",
+    renter.name,
+    phone_text(&row.phone, row.label.as_deref())
+  );
+  let mut details = diff(before, phone_json(&row));
+  details["renter_name"] = json!(renter.name);
+  details["previous_primary"] = json!(previous);
+  w.audit("phone.set_primary", id, &summary, details).await?;
+  w.finish("phone_primary", summary, None, Some(renter.id))
+    .await
+}
+
+/// Delete a number. If it was the primary one, the earliest left takes over.
+pub async fn delete_phone(
+  db: &DatabaseConnection,
+  actor: Actor<'_>,
+  id: i32,
+) -> Result<String, String> {
+  let w = Write::begin(db, actor).await?;
+  let (renter, row) = lock_phone(&w.txn, id).await?;
+  renter_phones::Entity::delete_by_id(id)
+    .exec(&w.txn)
+    .await
+    .map_err(db_error("delete phone"))?;
+  let (_, left) = sync_primary_phone(&w.txn, renter.id).await?;
+  let promoted = left.iter().find(|p| p.is_primary && row.is_primary);
+  let mut summary = format!(
+    "Removed {}'s phone {}",
+    renter.name,
+    phone_text(&row.phone, row.label.as_deref())
+  );
+  if let Some(next) = promoted {
+    summary.push_str(&format!(", {} is now the primary number", next.phone));
+  }
+  let details = json!({
+    "renter_name": renter.name,
+    "phone": phone_json(&row),
+    "new_primary": promoted.map(phone_json),
+  });
+  w.audit("phone.delete", id, &summary, details).await?;
+  w.finish("phone_delete", summary, None, Some(renter.id))
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -2267,6 +2672,7 @@ mod tests {
       "rate_change.set",
       "adjustment.create",
       "room.update",
+      "phone.set_primary",
     ] {
       let kind = entity_type(action);
       assert!(
@@ -2360,6 +2766,7 @@ mod tests {
     let input = RenterInput {
       name: " Ravi ".into(),
       phone: "".into(),
+      phone_label: " Wife ".into(),
       dob: "1990-01-01".into(),
       age: "40".into(),
       notes: "".into(),
@@ -2368,11 +2775,14 @@ mod tests {
     let valid = input.validate().unwrap();
     assert_eq!(valid.name, "Ravi");
     assert_eq!(valid.age, None);
+    // A label means nothing without a number.
+    assert_eq!((valid.phone, valid.phone_label), (None, None));
     assert_eq!(valid.opening_balance, -1500);
     assert!(
       RenterInput {
         name: " ".into(),
         phone: "".into(),
+        phone_label: "".into(),
         dob: "".into(),
         age: "".into(),
         notes: "".into(),
@@ -2381,5 +2791,64 @@ mod tests {
       .validate()
       .is_err()
     );
+  }
+
+  #[test]
+  fn phone_input() {
+    let input = |phone: &str, label: &str| {
+      PhoneInput {
+        phone: phone.into(),
+        label: label.into(),
+        is_primary: false,
+      }
+      .validate()
+    };
+    assert_eq!(
+      input(" 98765  43210 ", " Wife "),
+      Ok(("98765 43210".into(), Some("Wife".into())))
+    );
+    assert_eq!(input("9876543210", " "), Ok(("9876543210".into(), None)));
+    assert_eq!(input(" ", "Wife"), Err("Enter a phone number".to_owned()));
+    assert_eq!(
+      input("12ab", ""),
+      Err("Enter a valid phone number".to_owned())
+    );
+    // Characters, not bytes.
+    let longest = "प".repeat(LABEL_MAX);
+    assert_eq!(
+      input("9876543210", &longest),
+      Ok(("9876543210".into(), Some(longest.clone())))
+    );
+    assert_eq!(
+      input("9876543210", &format!("{longest}प")),
+      Err("Phone label is too long (at most 60 characters)".to_owned())
+    );
+  }
+
+  #[test]
+  fn phone_texts() {
+    assert_eq!(phone_text("98765 43210", None), "98765 43210");
+    assert_eq!(
+      phone_text("98765 43210", Some("Wife")),
+      "98765 43210 (Wife)"
+    );
+  }
+
+  #[test]
+  fn earliest_phone_becomes_primary() {
+    let phone = |id: i32, is_primary: bool| renter_phones::Model {
+      id,
+      renter_id: 1,
+      phone: "98765 43210".into(),
+      label: None,
+      is_primary,
+      created_by: "u".into(),
+      created_at: now(),
+      updated_at: now(),
+    };
+    let choice = |phones: &[renter_phones::Model]| primary_choice(phones).map(|p| p.id);
+    assert_eq!(choice(&[]), None);
+    assert_eq!(choice(&[phone(3, false), phone(2, false)]), Some(2));
+    assert_eq!(choice(&[phone(2, false), phone(3, true)]), Some(3));
   }
 }

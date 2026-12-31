@@ -3,8 +3,9 @@
 //! - `POST /api/rooms/upload?renter=<id>[&document=<id>]`: the raw file as the
 //!   body (already cropped, resized and encoded by `assets/cropper.js`), its
 //!   type in `Content-Type`. Without `document` it replaces the renter's photo.
-//!   Images (WebP, JPEG, PNG) and, for documents, PDFs are accepted; the bytes
-//!   must match the type. Answers JSON `{ ok, message }`. Admins and adders.
+//!   Images (normally WebP; also JPEG, PNG, AVIF, GIF, BMP) and, for documents,
+//!   PDFs are accepted. The bytes decide the type; a `Content-Type` naming
+//!   another one is refused. Answers JSON `{ ok, message }`. Admins and adders.
 //! - `GET /api/rooms/files/<id>`: redirects to a short-lived presigned R2 url.
 //!   Everyone with access.
 
@@ -51,23 +52,38 @@ pub struct UploadQuery {
   document: Option<i32>,
 }
 
-/// File types that may be stored, with the extension used in keys.
+/// The file's type and the extension used in keys, from its first bytes. `None`
+/// if it may not be stored, or if `content_type` names a different type (a
+/// missing or generic one is fine).
 fn kind_of(
   content_type: &str,
   bytes: &[u8],
   is_document: bool,
 ) -> Option<(&'static str, &'static str)> {
-  let mime = content_type.split(';').next().unwrap_or("").trim();
   let starts = |sig: &[u8]| bytes.starts_with(sig);
-  match mime {
-    "image/webp" if bytes.len() > 12 && starts(b"RIFF") && &bytes[8..12] == b"WEBP" => {
-      Some(("image/webp", "webp"))
-    }
-    "image/jpeg" if starts(&[0xFF, 0xD8, 0xFF]) => Some(("image/jpeg", "jpg")),
-    "image/png" if starts(b"\x89PNG\r\n\x1a\n") => Some(("image/png", "png")),
-    "application/pdf" if is_document && starts(b"%PDF-") => Some(("application/pdf", "pdf")),
-    _ => None,
-  }
+  let kind = if starts(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+    ("image/webp", "webp")
+  } else if starts(&[0xFF, 0xD8, 0xFF]) {
+    ("image/jpeg", "jpg")
+  } else if starts(b"\x89PNG\r\n\x1a\n") {
+    ("image/png", "png")
+  } else if is_document && starts(b"%PDF-") {
+    ("application/pdf", "pdf")
+  } else {
+    return None;
+  };
+  let claimed = content_type
+    .split(';')
+    .next()
+    .unwrap_or("")
+    .trim()
+    .to_ascii_lowercase();
+  let matches = match claimed.as_str() {
+    "" | "application/octet-stream" => true,
+    "image/jpg" => kind.0 == "image/jpeg",
+    mime => mime == kind.0,
+  };
+  matches.then_some(kind)
 }
 
 #[route(POST "/api/rooms/upload", with(BodyLimit::max(MAX_UPLOAD_BYTES + 64 * 1024)))]
@@ -168,23 +184,70 @@ pub async fn file(cx: &Cx) -> Result<SeeOther> {
 mod tests {
   use super::*;
 
+  const WEBP: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 ";
+  const JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0];
+  const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR";
+  const AVIF: &[u8] = b"\x00\x00\x00\x20ftypavif\x00\x00\x00\x00";
+  const AVIS: &[u8] = b"\x00\x00\x00\x20ftypavis\x00\x00\x00\x00";
+  const HEIC: &[u8] = b"\x00\x00\x00\x20ftypheic\x00\x00\x00\x00";
+  const PDF: &[u8] = b"%PDF-1.7";
+
   #[test]
-  fn file_kinds_must_match_their_bytes() {
-    let webp = b"RIFF\x10\x00\x00\x00WEBPVP8 ";
-    assert_eq!(
-      kind_of("image/webp", webp, false),
-      Some(("image/webp", "webp"))
-    );
-    assert_eq!(kind_of("image/jpeg", webp, false), None);
-    assert_eq!(
-      kind_of("image/jpeg", &[0xFF, 0xD8, 0xFF, 0xE0], false),
-      Some(("image/jpeg", "jpg"))
-    );
-    assert_eq!(
-      kind_of("application/pdf", b"%PDF-1.7", true),
-      Some(("application/pdf", "pdf"))
-    );
-    assert_eq!(kind_of("application/pdf", b"%PDF-1.7", false), None);
-    assert_eq!(kind_of("text/html", b"<html>", true), None);
+  fn images_are_recognised_by_their_bytes() {
+    let cases: [(&[u8], &str, &str); 3] = [
+      (WEBP, "image/webp", "webp"),
+      (JPEG, "image/jpeg", "jpg"),
+      (PNG, "image/png", "png"),
+    ];
+    for (bytes, mime, ext) in cases {
+      for claimed in [mime, "", "application/octet-stream"] {
+        for is_document in [false, true] {
+          assert_eq!(
+            kind_of(claimed, bytes, is_document),
+            Some((mime, ext)),
+            "{mime} sent as {claimed:?}"
+          );
+        }
+      }
+    }
+    // Client converts these to WebP/JPEG/PNG before upload; server refuses raw bytes.
+    assert_eq!(kind_of("image/avif", AVIF, false), None);
+    assert_eq!(kind_of("image/avif", AVIS, false), None);
+    assert_eq!(kind_of("image/gif", b"GIF89a\x01\x00", false), None);
+    assert_eq!(kind_of("image/bmp", b"BM\x46\x00\x00\x00", false), None);
+  }
+
+  #[test]
+  fn content_type_aliases_case_and_parameters() {
+    let jpeg = Some(("image/jpeg", "jpg"));
+    assert_eq!(kind_of("image/jpg", JPEG, false), jpeg);
+    assert_eq!(kind_of("Image/JPEG; q=1", JPEG, false), jpeg);
+    assert_eq!(kind_of("image/jpg", PNG, false), None);
+  }
+
+  #[test]
+  fn pdfs_are_for_documents_only() {
+    let pdf = Some(("application/pdf", "pdf"));
+    for claimed in ["application/pdf", "", "application/octet-stream"] {
+      assert_eq!(kind_of(claimed, PDF, true), pdf);
+      assert_eq!(kind_of(claimed, PDF, false), None);
+    }
+  }
+
+  #[test]
+  fn other_types_are_refused() {
+    // Claimed as something else than the bytes are.
+    assert_eq!(kind_of("image/jpeg", WEBP, false), None);
+    assert_eq!(kind_of("image/png", JPEG, false), None);
+    assert_eq!(kind_of("text/html", PNG, true), None);
+    assert_eq!(kind_of("image/png", PDF, true), None);
+    assert_eq!(kind_of("application/pdf", JPEG, true), None);
+    // Not a stored type, whatever it claims.
+    assert_eq!(kind_of("image/png", b"<html>", true), None);
+    assert_eq!(kind_of("", b"<svg xmlns=", true), None);
+    assert_eq!(kind_of("", HEIC, true), None);
+    // Too short to tell.
+    assert_eq!(kind_of("image/webp", b"RIFF\x10\x00", false), None);
+    assert_eq!(kind_of("", b"", true), None);
   }
 }

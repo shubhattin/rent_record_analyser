@@ -6,7 +6,8 @@
 //!   Pending (unapproved) payments are underlined, for admins only.
 //! - [`summary_tiles`]: occupancy, agreed rent and long-run totals (Trends tab)
 //!   and, for admins and viewers only, how much of this cycle's rent is in and
-//!   what is still owed ([`CollectionSummary`]).
+//!   what is still owed ([`CollectionSummary`]), and what collectors hold back
+//!   ([`HoldsSummary`]).
 //! - [`summary_strip`]: compact stats in the row above the tabs (beside the add
 //!   button).
 
@@ -27,6 +28,7 @@ use crate::components::button::{ButtonVariant, button};
 use crate::components::empty::empty;
 use crate::features::auth::{Access, require_access};
 use crate::features::billing::{self, RenterLedger};
+use crate::features::holds::{self, HoldsSummary};
 use crate::features::records::{
   self, DayGroup, MONTH_NAMES, MonthTotal, inr, month_label, ordinal, today,
 };
@@ -150,7 +152,8 @@ impl CollectionSummary {
       }
     }
     if sum.cycle_expected > 0 {
-      let pct = sum.cycle_collected as f64 / sum.cycle_expected as f64 * 100.0;
+      let covered = (sum.cycle_expected - sum.cycle_shortfall).max(0);
+      let pct = covered as f64 / sum.cycle_expected as f64 * 100.0;
       sum.cycle_pct = pct.round().clamp(0.0, 100.0) as u32;
     }
     sum
@@ -255,13 +258,18 @@ pub async fn summary_tiles(cx: &Cx, version: Signal<usize>) -> Result<impl View>
     Err(e) => error = Some(load_error(e)),
   }
 
-  // Adders must not see dues: for them the ledgers are not even loaded.
+  // Adders must not see dues or what others hold: for them neither is even loaded.
   let show_backlog = matches!(viewer.access, Access::Admin | Access::Viewer);
   let cycle_month = records::default_month(today());
   let mut collection = None;
+  let mut holds_summary = HoldsSummary::default();
   if show_backlog {
     match billing::all_renter_ledgers(db, &cycle_month).await {
       Ok(ledgers) => collection = Some(CollectionSummary::from_ledgers(&ledgers, &cycle_month)),
+      Err(e) => error = Some(e),
+    }
+    match holds::summary(db, None, &cycle_month).await {
+      Ok(summary) => holds_summary = summary,
       Err(e) => error = Some(e),
     }
   }
@@ -286,7 +294,11 @@ pub async fn summary_tiles(cx: &Cx, version: Signal<usize>) -> Result<impl View>
             }
         </section>
         if let Some(collection) = &collection {
-            collection_card(summary: collection, cycle_month: &cycle_month)
+            collection_card(
+                summary: collection,
+                holds: &holds_summary,
+                cycle_month: &cycle_month
+            )
         }
     </div>
 })
@@ -394,11 +406,44 @@ fn collection_figures(s: &CollectionSummary) -> Vec<Figure> {
   figures
 }
 
+/// What collectors hold back and what reached the owner this cycle. Empty when
+/// nothing is held.
+fn hold_figures(s: &CollectionSummary, holds: &HoldsSummary, cycle_month: &str) -> Vec<Figure> {
+  if holds.current_held <= 0 && holds.cycle_net_held <= 0 {
+    return Vec::new();
+  }
+  let holding = holds.holders.iter().filter(|h| h.current_held > 0).count();
+  let net = (s.cycle_collected - holds.cycle_net_held).max(0);
+  vec![
+    Figure {
+      label: "Held by collectors",
+      value: inr(holds.current_held),
+      hint: if holds.cycle_net_held > 0 {
+        format!(
+          "{} from {}",
+          inr(holds.cycle_net_held),
+          short_month_label(cycle_month)
+        )
+      } else {
+        format!("Across {}", count_of(holding, "collector"))
+      },
+      tone: "text-amber-700 dark:text-amber-400",
+    },
+    Figure {
+      label: "Net with owner",
+      value: inr(net),
+      hint: format!("Of {} expected", inr(s.cycle_expected)),
+      tone: "text-emerald-700 dark:text-emerald-400",
+    },
+  ]
+}
+
 /// This cycle's collection and all dues. Not for adders: see [`summary_tiles`].
 #[component]
 async fn collection_card(
   cx: &Cx,
   summary: &CollectionSummary,
+  holds: &HoldsSummary,
   cycle_month: &str,
 ) -> Result<impl View> {
   let month = month_label(cycle_month);
@@ -409,8 +454,9 @@ async fn collection_card(
     summary.cycle_pct
   );
   let progress_label = format!("Rent collected for {month}");
-  let figures = collection_figures(summary);
-  let grid = if figures.len() > 3 {
+  let mut figures = collection_figures(summary);
+  figures.extend(hold_figures(summary, holds, cycle_month));
+  let grid = if figures.len() == 4 {
     "grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-4"
   } else {
     "grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3"
@@ -938,7 +984,7 @@ mod tests {
       ledger(2, 0, 5_000, 2_000, 0),
     ]);
     assert_eq!((s.cycle_shortfall, s.cycle_unpaid_renters), (3_000, 1));
-    assert_eq!((s.cycle_collected, s.cycle_pct), (14_000, 100));
+    assert_eq!((s.cycle_collected, s.cycle_pct), (14_000, 70));
     assert_eq!((s.total_backlog, s.total_advance), (3_000, 7_000));
   }
 
@@ -947,6 +993,49 @@ mod tests {
     let s = summarize([ledger(1, 0, -2_000, 0, 0), ledger(2, 0, 4_000, 1_000, 0)]);
     assert_eq!((s.cycle_expected, s.cycle_shortfall), (4_000, 3_000));
     assert_eq!((s.cycle_pct, s.total_advance), (25, 2_000));
+  }
+
+  #[test]
+  fn withheld_rent_is_not_with_the_owner() {
+    let s = summarize([
+      ledger(1, 0, 10_000, 10_000, 0),
+      ledger(2, 0, 8_000, 6_000, 0),
+    ]);
+    let holds = |current_held, cycle_net_held| HoldsSummary {
+      current_held,
+      cycle_net_held,
+      holders: vec![holds::HolderBalance {
+        current_held,
+        cycle_net_held,
+        ..Default::default()
+      }],
+    };
+    let texts = |h: &HoldsSummary| {
+      hold_figures(&s, h, CYCLE)
+        .into_iter()
+        .map(|f| (f.value, f.hint))
+        .collect::<Vec<_>>()
+    };
+    let pair = |a: &str, b: &str| (a.to_owned(), b.to_owned());
+    assert_eq!(s.cycle_shortfall, 2_000);
+    assert_eq!(
+      texts(&holds(3_000, 3_000)),
+      [
+        pair("₹3,000", "₹3,000 from Dec 2026"),
+        pair("₹13,000", "Of ₹18,000 expected"),
+      ]
+    );
+    // Held from an earlier month only.
+    assert_eq!(
+      texts(&holds(500, 0)),
+      [
+        pair("₹500", "Across 1 collector"),
+        pair("₹16,000", "Of ₹18,000 expected"),
+      ]
+    );
+    // More held than was collected.
+    assert_eq!(texts(&holds(20_000, 20_000))[1].0, "₹0");
+    assert!(texts(&HoldsSummary::default()).is_empty());
   }
 
   #[test]

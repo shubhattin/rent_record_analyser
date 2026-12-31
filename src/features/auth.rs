@@ -7,8 +7,8 @@
 //!   `GET {auth}/api/auth/get-session` (memoized per request). Banned users count as signed out.
 //! - [`current_viewer`]: the user plus their access level here ([`Access`]): auth-server admins,
 //!   or a `user_permissions` row (`adder` / `viewer`). Everyone else has no access.
-//! - [`require_access`] / [`require_adder`] / [`require_admin`]: guards for every shard,
-//!   procedure and form route.
+//! - [`require_access`] / [`require_adder`] / [`require_withholder`] / [`require_admin`]: guards
+//!   for every shard, procedure and form route.
 //! - `POST /api/auth/sign-in` / `POST /api/auth/sign-out`: form posts relayed to the auth server;
 //!   its `Set-Cookie` headers are passed back to the browser. Errors come back as
 //!   `/login?error=<code>`.
@@ -150,6 +150,8 @@ impl Access {
 pub struct Viewer {
   pub user: User,
   pub access: Access,
+  /// May record collected rent kept back: every admin, and adders an admin allowed.
+  pub can_withhold: bool,
 }
 
 /// Who is looking at a page.
@@ -166,21 +168,24 @@ pub async fn current_viewer(cx: &Cx) -> Result<Option<Viewer>> {
   let Some(user) = current_user(cx).await?.as_ref() else {
     return Ok(None);
   };
-  let access = if is_admin(user) {
-    Some(Access::Admin)
-  } else {
-    user_permissions::Entity::find_by_id(user.id.clone())
-      .one(&state(cx).db)
-      .await
-      .map_err(|e| {
-        eprintln!("permission lookup failed: {e}");
-        internal_server_error(e)
-      })?
-      .and_then(|p| Access::parse(&p.role))
-  };
-  Ok(access.map(|access| Viewer {
+  let viewer = |access, can_withhold| Viewer {
     user: user.clone(),
     access,
+    can_withhold,
+  };
+  if is_admin(user) {
+    return Ok(Some(viewer(Access::Admin, true)));
+  }
+  let row = user_permissions::Entity::find_by_id(user.id.clone())
+    .one(&state(cx).db)
+    .await
+    .map_err(|e| {
+      eprintln!("permission lookup failed: {e}");
+      internal_server_error(e)
+    })?;
+  Ok(row.and_then(|row| {
+    let access = Access::parse(&row.role)?;
+    Some(viewer(access, access == Access::Adder && row.can_withhold))
   }))
 }
 
@@ -210,6 +215,16 @@ pub async fn require_access(cx: &Cx) -> Result<&Viewer> {
 pub async fn require_adder(cx: &Cx) -> Result<&Viewer> {
   let viewer = require_access(cx).await?;
   if !viewer.access.can_add() {
+    return Err(forbidden().into());
+  }
+  Ok(viewer)
+}
+
+/// Guard for recording collected rent kept back (admins, and adders allowed to).
+/// Adders may only see and add their own entries: the caller checks that.
+pub async fn require_withholder(cx: &Cx) -> Result<&Viewer> {
+  let viewer = require_access(cx).await?;
+  if !(viewer.access.is_admin() || (viewer.access == Access::Adder && viewer.can_withhold)) {
     return Err(forbidden().into());
   }
   Ok(viewer)

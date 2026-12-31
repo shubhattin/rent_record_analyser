@@ -21,9 +21,10 @@ use crate::components::button::{ButtonSize, ButtonVariant, button_variants};
 use crate::components::pwa_install::pwa_install;
 use crate::components::tabs::{tabs, tabs_content, tabs_list, tabs_trigger};
 use crate::components::toast::{Toast, toaster};
-use crate::features::auth::Viewer;
+use crate::features::auth::{Access, Viewer};
 use crate::views::add_record::add_record;
 use crate::views::charts::trends_panel;
+use crate::views::holds::holds_panel;
 use crate::views::overview::{overview_panel, summary_strip, summary_tiles};
 use crate::views::records_table::records_panel;
 
@@ -57,6 +58,8 @@ pub async fn home_view(
 ) -> Result<impl View> {
   let can_add = viewer.access.can_add();
   let is_admin = viewer.access.is_admin();
+  // The panel checks this itself; without it here an empty panel would leave a gap.
+  let show_holds = viewer.access != Access::Adder || viewer.can_withhold;
   let tab = signal(cx, || initial_tab.to_owned());
   let version = signal(cx, || 0usize);
   let toast = signal(cx, Toast::default);
@@ -134,6 +137,9 @@ pub async fn home_view(
                     attrs: attributes! { :hidden=$(tab.get() != "trends") },
                     <div class="flex flex-col gap-5">
                         summary_tiles(version: version.clone())
+                        if show_holds {
+                            holds_panel(version: version.clone(), toast: toast.clone())
+                        }
                         trends_panel(version: version.clone())
                     </div>
                 )

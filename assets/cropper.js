@@ -6,7 +6,9 @@
 // `#cropper` dialog when a file is picked:
 // - Images: crop (move / resize the box, aspect presets), rotate, then resize
 //   (photos ≤ 640 px, documents ≤ 2000 px on the long side) and encode as WebP
-//   (JPEG where the browser can't encode WebP).
+//   (JPEG, or else PNG, where the browser can't encode WebP). Every format the
+//   browser can decode is accepted and converted; the type is read from the
+//   file's first bytes because phones and file managers often report none.
 // - PDFs (documents only): uploaded as they are, up to 4 MB.
 // A `[data-camera-upload="<url>"]` button opens the same dialog on a live camera
 // picture; the captured frame then goes through the cropper like a picked image.
@@ -20,6 +22,7 @@
   const LIMITS = { photo: 640, doc: 2000 };
   const QUALITY = { photo: 0.82, doc: 0.8 };
   const MIN_BOX = 24; // px on screen
+  const MAX_SIDE = 4096; // px, of the image being cropped
 
   const $ = (id) => document.getElementById(id);
   let state = null;
@@ -61,25 +64,108 @@
     if (fallback) fallback.hidden = !(opts.chooseFile && state.fallbackInput);
   };
 
-  const loadImage = (file) =>
+  const IMAGE_NAME = /\.(jpe?g|jfif|png|webp|avif|gif|bmp|ico|svg|heic|heif|tiff?)$/i;
+
+  // What the file really is, from its first bytes; SVG (text) and unrecognised
+  // files fall back to the name and the reported type. `mime` is '' if unknown.
+  const detectKind = async (file) => {
+    let head = new Uint8Array();
+    try {
+      head = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+    } catch {
+      // Unreadable: decoding it reports the error.
+    }
+    const text = String.fromCharCode(...head);
+    const image = (mime, kind = 'image') => ({ mime, kind });
+    if (text.startsWith('%PDF-')) return image('application/pdf', 'pdf');
+    if (text.startsWith('\xff\xd8\xff')) return image('image/jpeg');
+    if (text.startsWith('\x89PNG\r\n\x1a\n')) return image('image/png');
+    if (text.startsWith('RIFF') && text.slice(8, 12) === 'WEBP') return image('image/webp');
+    if (text.startsWith('GIF87a') || text.startsWith('GIF89a')) return image('image/gif');
+    if (text.startsWith('BM')) return image('image/bmp');
+    if (text.startsWith('\0\0\x01\0')) return image('image/x-icon');
+    if (text.startsWith('II*\0') || text.startsWith('MM\0*')) return image('image/tiff', 'tiff');
+    if (text.slice(4, 8) === 'ftyp') {
+      const brand = text.slice(8, 12);
+      if (['avif', 'avis'].includes(brand)) return image('image/avif');
+      if (['heic', 'heix', 'heim', 'heis', 'hevc', 'hevx', 'mif1', 'msf1'].includes(brand)) return image('image/heic', 'heic');
+    }
+    const name = file.name || '';
+    if (/\.svg$/i.test(name) || file.type === 'image/svg+xml') return image('image/svg+xml');
+    if (/\.pdf$/i.test(name) || file.type === 'application/pdf') return image('application/pdf', 'pdf');
+    // A type the browser may know and we don't, or an image by its name only.
+    if (file.type.startsWith('image/') || file.type === '' || IMAGE_NAME.test(name)) return image('');
+    return image('', 'other');
+  };
+
+  const decodeError = (file, kind) => {
+    const name = file.name || '';
+    if (kind === 'heic' || /\.(heic|heif)$/i.test(name)) {
+      return 'HEIC/HEIF photos aren\u2019t supported by this browser. Use the Camera button, or export/share the photo as JPEG, PNG, or WebP.';
+    }
+    if (kind === 'tiff' || /\.tiff?$/i.test(name)) {
+      return 'TIFF images aren\u2019t supported by this browser. Convert to JPEG, PNG, or WebP first.';
+    }
+    return 'This image couldn\u2019t be opened here. Try a JPEG, PNG, WebP, AVIF, GIF, or BMP image.';
+  };
+
+  // Pixel size of an <img>, canvas or ImageBitmap.
+  const sizeOf = (img) => ({ w: img.naturalWidth || img.width, h: img.naturalHeight || img.height });
+
+  const loadElement = (blob) =>
     new Promise((resolve, reject) => {
-      const url = URL.createObjectURL(file);
+      const url = URL.createObjectURL(blob);
       const img = new Image();
-      img.onload = () => resolve({ img, url });
-      img.onerror = () => {
+      const fail = () => {
         URL.revokeObjectURL(url);
-        reject(new Error('This image format can\u2019t be opened here. Use a JPEG or PNG photo.'));
+        reject(new Error('decode'));
       };
+      // An SVG without a size of its own loads as 0 × 0 in some browsers.
+      img.onload = () => (img.naturalWidth && img.naturalHeight ? resolve({ img, url }) : fail());
+      img.onerror = fail;
       img.src = url;
     });
+
+  const loadBitmap = async (blob) => {
+    const bitmap = await createImageBitmap(blob);
+    try {
+      const { w, h } = sizeOf(bitmap);
+      const k = Math.min(1, MAX_SIDE / Math.max(w, h));
+      const c = document.createElement('canvas');
+      c.width = Math.max(1, Math.round(w * k));
+      c.height = Math.max(1, Math.round(h * k));
+      c.getContext('2d').drawImage(bitmap, 0, 0, c.width, c.height);
+      return { img: c, url: null };
+    } finally {
+      bitmap.close();
+    }
+  };
+
+  // Decodes the file to `{ img, url }`: an <img> and its object url, or a canvas.
+  const loadImage = async (file, detected) => {
+    // Some browsers won't decode a blob whose type is missing or wrong.
+    const { mime, kind } = detected;
+    const blob = mime && file.type !== mime ? new Blob([file], { type: mime }) : file;
+    try {
+      return await loadElement(blob);
+    } catch {
+      // Try the other decoder.
+    }
+    try {
+      if (typeof createImageBitmap === 'function') return await loadBitmap(blob);
+    } catch {
+      // Neither can open it.
+    }
+    throw new Error(decodeError(file, kind));
+  };
 
   // The image turned by `rot` quarter turns, capped so huge photos stay fast.
   const rotated = () => {
     const { img, rot } = state;
-    const cap = 4096 / Math.max(img.naturalWidth, img.naturalHeight);
-    const k = Math.min(1, cap);
-    const w = Math.round(img.naturalWidth * k);
-    const h = Math.round(img.naturalHeight * k);
+    const size = sizeOf(img);
+    const k = Math.min(1, MAX_SIDE / Math.max(size.w, size.h));
+    const w = Math.max(1, Math.round(size.w * k));
+    const h = Math.max(1, Math.round(size.h * k));
     const turn = ((rot % 4) + 4) % 4;
     const c = document.createElement('canvas');
     c.width = turn % 2 ? h : w;
@@ -235,6 +321,21 @@
   const encode = (canvas, type, quality) =>
     new Promise((resolve) => canvas.toBlob((blob) => resolve(blob), type, quality));
 
+  // WebP, else JPEG, else PNG: the first the browser really encodes. Browsers
+  // answer with a PNG for types they can't encode, so check what came back.
+  const encodeImage = async (canvas, quality) => {
+    const tries = [['image/jpeg', quality + 0.03], ['image/png', undefined]];
+    if (supportsWebp) tries.unshift(['image/webp', quality]);
+    for (const [type, q] of tries) {
+      const blob = await encode(canvas, type, q);
+      if (!blob || !blob.size) continue;
+      const mime = blob.type || (await detectKind(blob)).mime;
+      if (mime === type) return { blob, mime };
+    }
+    return null;
+  };
+
+  // The cropped image as `{ blob, mime }`.
   const exportImage = async () => {
     const { box, src, mode } = state;
     const out = outputSize();
@@ -243,24 +344,25 @@
     c.height = out.h;
     const g = c.getContext('2d');
     g.imageSmoothingQuality = 'high';
-    g.fillStyle = '#fff'; // PNG transparency → white for JPEG
+    g.fillStyle = '#fff'; // transparency → white, JPEG has none
     g.fillRect(0, 0, out.w, out.h);
     g.drawImage(src, box.x * src.width, box.y * src.height, box.w * src.width, box.h * src.height, 0, 0, out.w, out.h);
     let quality = QUALITY[mode];
     for (let i = 0; i < 4; i++) {
-      let blob = supportsWebp ? await encode(c, 'image/webp', quality) : null;
-      if (!blob || blob.type !== 'image/webp') blob = await encode(c, 'image/jpeg', quality + 0.03);
-      if (blob && blob.size <= MAX_BYTES) return blob;
+      const encoded = await encodeImage(c, quality);
+      if (!encoded) throw new Error('This browser couldn\u2019t convert the image. Try another browser.');
+      if (encoded.blob.size <= MAX_BYTES) return encoded;
+      if (encoded.mime === 'image/png') break; // PNG is lossless, so retrying won't shrink it
       quality -= 0.15;
     }
     throw new Error('The image is too large even after compressing it.');
   };
 
-  const upload = async (blob) => {
+  const upload = async (blob, mime) => {
     const response = await fetch(state.url, {
       method: 'POST',
       body: blob,
-      headers: { 'Content-Type': blob.type },
+      headers: { 'Content-Type': mime },
       credentials: 'same-origin',
     });
     if (response.status === 401 || response.status === 403) throw new Error('You can\u2019t upload here. Sign in again?');
@@ -303,8 +405,8 @@
     showError('');
     setBusy(true);
     try {
-      const blob = state.pdf ? state.pdf : await exportImage();
-      const message = await upload(blob);
+      const { blob, mime } = state.pdf ? { blob: state.pdf, mime: 'application/pdf' } : await exportImage();
+      const message = await upload(blob, mime);
       setBusy(false);
       close();
       const refresh = $('rooms-refresh');
@@ -346,13 +448,16 @@
     if (!dialog.open) dialog.showModal();
   };
 
-  // Loads a picked or captured image into the cropper.
-  const cropImage = async (file) => {
+  // Loads a picked or captured image (`detected` by `detectKind`) into the cropper.
+  const cropImage = async (file, detected) => {
     const session = state;
     showView('image');
     try {
-      const { img, url } = await loadImage(file);
-      if (state !== session) return URL.revokeObjectURL(url);
+      const { img, url } = await loadImage(file, detected);
+      if (state !== session) {
+        if (url) URL.revokeObjectURL(url);
+        return;
+      }
       state.img = img;
       state.objectUrl = url;
       state.src = rotated();
@@ -369,7 +474,8 @@
 
   const open = async (input, file) => {
     if (!$('cropper')) return;
-    const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name);
+    const detected = await detectKind(file);
+    const isPdf = detected.kind === 'pdf';
     begin(input, input.dataset.upload, isPdf ? 'pdf' : 'image');
     if (isPdf) {
       $('cropper-pdf-name').textContent = file.name;
@@ -379,8 +485,11 @@
       state.pdf = file.slice(0, file.size, 'application/pdf');
       return;
     }
-    if (!file.type.startsWith('image/') && file.type !== '') return showError('Pick a photo or a PDF.');
-    await cropImage(file);
+    if (detected.kind === 'other') {
+      showView(null);
+      return showError(state.mode === 'doc' ? 'Pick a photo or a PDF.' : 'Pick a photo.');
+    }
+    await cropImage(file, detected);
   };
 
   const requestCamera = async (facingMode) => {
@@ -468,7 +577,7 @@
     const request = state.request;
     const blob = await encode(c, 'image/jpeg', 0.95);
     if (state !== session || state.request !== request) return; // closed or flipped
-    if (blob) return cropImage(blob);
+    if (blob) return cropImage(blob, await detectKind(blob));
     showView(null);
     showError('The photo could not be taken. Try again.');
   };

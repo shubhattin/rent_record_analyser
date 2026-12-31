@@ -12,10 +12,11 @@ use crate::features::auth::{Access, Viewer};
 use crate::utils::db::{db_error, now};
 
 /// Entity types as (slug, label), for the filter; `all` means no filter.
-pub const ENTITY_TYPES: [(&str, &str); 10] = [
+pub const ENTITY_TYPES: [(&str, &str); 12] = [
   ("all", "All"),
   ("record", "Records"),
   ("renter", "Renters"),
+  ("phone", "Phones"),
   ("stay", "Stays"),
   ("room", "Rooms"),
   ("rate_change", "Rent changes"),
@@ -23,6 +24,7 @@ pub const ENTITY_TYPES: [(&str, &str); 10] = [
   ("document", "Documents"),
   ("file", "Files"),
   ("permission", "Permissions"),
+  ("hold", "Withheld funds"),
 ];
 
 /// Who made a change: auth-server user id and their role here at the time.
@@ -177,6 +179,7 @@ mod tests {
           banned: None,
         },
         access,
+        can_withhold: false,
       };
       let actor = Actor::from_viewer(&viewer);
       assert_eq!((actor.user_id, actor.role), ("u3", role));
