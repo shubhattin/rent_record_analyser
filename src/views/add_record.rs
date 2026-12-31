@@ -1,4 +1,4 @@
-//! "Add payment": an icon button beside the tabs (admins and adders) that opens a dialog with the
+//! "Add payment": a button beside the summary stats (admins and adders) that opens a dialog with the
 //! record form, then a confirmation step. The dialog itself ([`record_dialog`]) is
 //! shared with "Edit" on the Records tab.
 //!
@@ -294,7 +294,13 @@ async fn record_fields(
                     }
                     if renters.is_empty() {
                         <p class="px-2.5 py-1.5 text-xs text-muted-foreground">
-                            "Add a renter on /rooms first."
+                            "Add a renter on /rooms first. "
+                            <a
+                                href="/rooms?view=renters"
+                                class="font-medium text-primary underline underline-offset-4"
+                            >
+                                "Manage renters"
+                            </a>
                         </p>
                     } else {
                         <p
@@ -305,6 +311,17 @@ async fn record_fields(
                         </p>
                     }
                 </div>
+                if !renters.is_empty() {
+                    <div class="border-t px-3.5 py-1.5 text-xs text-muted-foreground">
+                        "Someone missing? "
+                        <a
+                            href="/rooms?view=renters"
+                            class="font-medium underline-offset-4 hover:text-foreground hover:underline"
+                        >
+                            "Manage renters"
+                        </a>
+                    </div>
+                }
             </div>
         </div>
         <div class="flex flex-col gap-2">
@@ -632,12 +649,12 @@ pub async fn add_record(
 
   Ok(view! {
     button(
-        size: ButtonSize::Icon,
+        size: ButtonSize::Md,
         attrs: attributes! {
             type="button"
             aria-label="Add payment"
             title="Add payment"
-            class="brand-gradient shrink-0 self-center rounded-lg border-0 shadow-sm transition-[filter,box-shadow] hover:shadow-lg hover:brightness-110"
+            class="brand-gradient self-center border-0 shadow-sm transition-[filter,box-shadow] hover:shadow-lg hover:brightness-110 max-sm:gap-1.5 max-sm:px-3"
             @click=$(|_e: Event| {
                 kind.set("rent".to_owned());
                 date.set(today_s.clone());
@@ -652,6 +669,8 @@ pub async fn add_record(
             })
         },
         icon(data: iconify_icon!("lucide:plus"), attrs: attributes! { class="size-4" })
+        <span class="sm:hidden">"Add"</span>
+        <span class="max-sm:hidden">"Add payment"</span>
     )
 
     let confirming = &confirming;

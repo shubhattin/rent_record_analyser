@@ -1,6 +1,6 @@
 //! The ledger page body (`/`): top bar, three tabs (Monthly, Records, Trends),
 //! and above them a row of compact stats with, for admins and adders, the add
-//! button.
+//! button. Beside the tabs, links to the plan and the renters on `/rooms`.
 //!
 //! Data flow: every section that shows records is a **shard** (rendered on the
 //! server, re-rendered on its own when the signals it reads change). They all
@@ -17,6 +17,7 @@ use topcoat::{
 };
 
 use crate::components::app_header::app_header;
+use crate::components::button::{ButtonSize, ButtonVariant, button_variants};
 use crate::components::pwa_install::pwa_install;
 use crate::components::tabs::{tabs, tabs_content, tabs_list, tabs_trigger};
 use crate::components::toast::{Toast, toaster};
@@ -35,6 +36,16 @@ pub const TABS: [(&str, &str, IconData); 3] = [
     iconify_icon!("lucide:table-properties"),
   ),
   ("trends", "Trends", iconify_icon!("lucide:chart-column-big")),
+];
+
+/// Links beside the tabs: address, label, icon.
+const QUICK_LINKS: [(&str, &str, IconData); 2] = [
+  ("/rooms?view=plan", "Rooms", iconify_icon!("lucide:map")),
+  (
+    "/rooms?view=renters",
+    "Renters",
+    iconify_icon!("lucide:users"),
+  ),
 ];
 
 #[component]
@@ -66,7 +77,7 @@ pub async fn home_view(
             </div>
             tabs(
                 attrs: attributes! { class="fade-in gap-5" },
-                <div class="flex items-center justify-between gap-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="overflow-x-auto">
                         tabs_list(
                             attrs: attributes! { class="bg-card/70 shadow-xs backdrop-blur" },
@@ -93,6 +104,23 @@ pub async fn home_view(
                             }
                         )
                     </div>
+                    <nav
+                        class="flex items-center gap-2 max-sm:w-full"
+                        aria-label="Rooms and renters"
+                    >
+                        for (href, text, glyph) in QUICK_LINKS {
+                            <a
+                                href=(href)
+                                class=(topcoat::view::class!(
+                                    button_variants(ButtonVariant::Outline, ButtonSize::Sm),
+                                    "bg-card/70 shadow-xs max-sm:flex-1",
+                                ))
+                            >
+                                icon(data: glyph, attrs: attributes! { class="size-4" })
+                                (text)
+                            </a>
+                        }
+                    </nav>
                 </div>
                 tabs_content(
                     attrs: attributes! { :hidden=$(tab.get() != "monthly") },

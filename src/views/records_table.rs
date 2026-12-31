@@ -369,8 +369,14 @@ pub async fn records_panel(
                                     )
                                     table_cell(
                                         <div class="flex max-w-32 flex-col sm:max-w-56">
-                                            if let Some(renter) = renter {
-                                                <span class="truncate" title=(renter)>(renter)</span>
+                                            if let (Some(rid), Some(renter)) = (row.renter_id, renter) {
+                                                <a
+                                                    href=(format!("/rooms?view=renters&renter={rid}"))
+                                                    class="truncate font-medium underline-offset-4 hover:underline"
+                                                    title="Open renter profile"
+                                                >
+                                                    (renter)
+                                                </a>
                                             } else if row.rent_type == RentType::Rent {
                                                 <span
                                                     class="text-muted-foreground"
