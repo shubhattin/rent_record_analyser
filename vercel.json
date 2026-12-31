@@ -7,6 +7,17 @@
   "regions": [
     "sin1"
   ],
+  "headers": [
+    {
+      "source": "/manifest.json",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=0, must-revalidate"
+        }
+      ]
+    }
+  ],
   "functions": {
     "api/vercel.rs": {
       "maxDuration": 30,
