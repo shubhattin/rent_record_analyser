@@ -532,6 +532,7 @@ mod tests {
         dob: None,
         age: None,
         age_on: None,
+        address: None,
         notes: None,
         opening_balance: self.opening,
         created_by: "u".into(),

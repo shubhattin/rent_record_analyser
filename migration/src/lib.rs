@@ -5,6 +5,7 @@ mod m20261224000000_rooms_renters;
 mod m20261231000000_billing_and_audit;
 mod m20261231000001_collector_holds;
 mod m20261231000002_renter_phones;
+mod m20261231000003_renter_address;
 
 pub struct Migrator;
 
@@ -17,6 +18,7 @@ impl MigratorTrait for Migrator {
       Box::new(m20261231000000_billing_and_audit::Migration),
       Box::new(m20261231000001_collector_holds::Migration),
       Box::new(m20261231000002_renter_phones::Migration),
+      Box::new(m20261231000003_renter_address::Migration),
     ]
   }
 }

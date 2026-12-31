@@ -19,7 +19,7 @@ use topcoat::{
   Result,
   context::{Cx, context},
   icon::{icon, iconify::iconify_icon},
-  runtime::{Event, Signal, procedure, shard, signal},
+  runtime::{Event, Signal, procedure, record, shard, signal},
   view::{View, ViewExt, attributes, component, element_id, view},
 };
 
@@ -48,9 +48,9 @@ use crate::features::rooms::{
 use crate::state::AppState;
 use crate::views::rooms::activity::activity_list;
 use crate::views::rooms::widgets::{
-  Answer, billing_label, date_value, money_field, notes_field, num_value, opening_balance_field,
-  phone_search_fields, phones_summary, rent_history, rent_text, select_field, squash, state_badge,
-  state_icon, terms_fields, text_field,
+  Answer, address_field, billing_label, date_value, money_field, notes_field, num_value,
+  opening_balance_field, phone_search_fields, phones_summary, rent_history, rent_text,
+  select_field, squash, state_badge, state_icon, terms_fields, text_field,
 };
 
 // ---------------------------------------------------------------------------
@@ -77,16 +77,23 @@ async fn update_room_proc(
   Ok(rooms::update_room(db, Actor::from_viewer(viewer), &code, &input).await)
 }
 
+#[record]
+#[derive(Clone, Debug, Default)]
+struct AssignNewRenter {
+  name: String,
+  phone: String,
+  phone_label: String,
+  address: String,
+  opening_balance: String,
+}
+
 #[procedure]
 #[allow(clippy::too_many_arguments)]
 async fn assign_proc(
   cx: &Cx,
   code: String,
   renter_id: String,
-  new_name: String,
-  new_phone: String,
-  new_phone_label: String,
-  new_opening_balance: String,
+  new_renter: AssignNewRenter,
   start: String,
   billing_start_month: String,
   rent: String,
@@ -103,10 +110,11 @@ async fn assign_proc(
   let input = AssignInput {
     room_code: code,
     renter_id: renter_id.trim().parse().unwrap_or(0).max(0),
-    new_name,
-    new_phone,
-    new_phone_label,
-    new_opening_balance,
+    new_name: new_renter.name,
+    new_phone: new_renter.phone,
+    new_phone_label: new_renter.phone_label,
+    new_address: new_renter.address,
+    new_opening_balance: new_renter.opening_balance,
     start,
     billing_start_month,
     terms: TermsInput {
@@ -542,6 +550,7 @@ pub async fn room_panel(
   let a_name = signal(cx, String::new);
   let a_phone = signal(cx, String::new);
   let a_phone_label = signal(cx, String::new);
+  let a_address = signal(cx, String::new);
   let a_opening = signal(cx, String::new);
   let a_start = signal(cx, String::new);
   let a_billing_start = signal(cx, String::new);
@@ -763,6 +772,7 @@ pub async fn room_panel(
                                     a_name.set("".to_owned());
                                     a_phone.set("".to_owned());
                                     a_phone_label.set("".to_owned());
+                                    a_address.set("".to_owned());
                                     a_opening.set("".to_owned());
                                     a_start.set("".to_owned());
                                     a_billing_start.set(billing_from.clone());
@@ -1241,10 +1251,13 @@ pub async fn room_panel(
                 assign_proc(
                     code_a.clone(),
                     if a_new.get() { "0".to_owned() } else { a_renter.get() },
-                    a_name.get(),
-                    a_phone.get(),
-                    a_phone_label.get(),
-                    a_opening.get(),
+                    AssignNewRenter {
+                        name: a_name.get(),
+                        phone: a_phone.get(),
+                        phone_label: a_phone_label.get(),
+                        address: a_address.get(),
+                        opening_balance: a_opening.get(),
+                    },
                     a_start.get(),
                     a_billing_start.get(),
                     a_rent.get(),
@@ -1310,6 +1323,9 @@ pub async fn room_panel(
                     value: &a_phone_label,
                     placeholder: Some("e.g. Self, Wife, WhatsApp")
                 )
+                <div class="sm:col-span-2">
+                    address_field(id: "assign-address", value: &a_address)
+                </div>
                 <div class="sm:col-span-2">
                     opening_balance_field(id: "assign-opening", value: &a_opening)
                 </div>
