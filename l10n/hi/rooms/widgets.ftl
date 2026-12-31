@@ -1,4 +1,4 @@
-### कक्ष-पृष्ठ के साझा प्रपत्र-क्षेत्र, किराया-पाठ और चित्र काटने / उपारोपण का संवाद
+### कक्ष-पृष्ठ के साझा प्रपत्र-क्षेत्र, भाड़ा-पाठ और चित्र काटने / उपारोपण का संवाद
 ### (`views/rooms/widgets.rs`, `assets/cropper.js`)।
 
 ## क्षेत्र।
@@ -17,18 +17,18 @@ field_primary = मुख्य क्रमांक
 field_dob = जन्मतिथि
 field_age = आयु
 field_age_hint = यदि जन्मतिथि ज्ञात न हो
-field_opening = आरंभिक शेष (बकाया)
-field_opening_hint = पहले का बकाया (+), अथवा अग्रिम राशि (−)। ₹0 के लिए रिक्त छोड़ें।
+field_opening = आरंभिक देय शेष
+field_opening_hint = पहले का देय शेष (+), अथवा अग्रिम राशि (−)। ₹0 के लिए रिक्त छोड़ें।
 
-## किराया और शेष।
+## भाड़ा और शेष।
 
 rent_per_month = { $amount }/मास
 rent_started = आरंभ में { rent_per_month }
 rent_from = { $month } से: { rent_per_month }
-rent_remove_change = किराया-परिवर्तन हटाएँ
+rent_remove_change = भाड़ा-परिवर्तन हटाएँ
 billed_from = { $start } से देय
 billed_between = { $start } – { $end } तक देय
-balance_due = { $amount } बकाया
+balance_due = { $amount } शेष
 balance_credit = { $amount } अग्रिम
 
 ## उपारोपण और चित्र काटने का संवाद।
@@ -53,14 +53,14 @@ cropper_aspect = { $aspect ->
    *[free] मुक्त
 }
 cropper_whole = पूरा चित्र
-cropper_crop_hint = खिसकाने के लिए चौखटा खींचें, आकार बदलने के लिए कोने। चित्र संपीड़ित WebP में सहेजा जाता है।
+cropper_crop_hint = खिसकाने के लिए चौखटा खींचें, आकार परिवर्तित करने के लिए कोने। चित्र संपीड़ित WebP में सहेजा जाता है।
 cropper_pdf_hint = PDF यथावत उपारोपित होते हैं (अधिकतम 4 MB)।
 cropper_resume = कैमरा पुनः चलाएँ
 cropper_choose_file = इसके स्थान पर संचिका चुनें
 cropper_err_heic = यह ब्राउज़र HEIC/HEIF चित्र नहीं खोल सकता। कैमरा बटन का प्रयोग करें, अथवा चित्र को JPEG, PNG अथवा WebP में भेजें।
-cropper_err_tiff = यह ब्राउज़र TIFF चित्र नहीं खोल सकता। पहले उसे JPEG, PNG अथवा WebP में बदलें।
+cropper_err_tiff = यह ब्राउज़र TIFF चित्र नहीं खोल सकता। पहले उसे JPEG, PNG अथवा WebP में रूपांतरित करें।
 cropper_err_decode = यह चित्र यहाँ नहीं खुल सका। JPEG, PNG, WebP, AVIF, GIF अथवा BMP चित्र चुनें।
-cropper_err_convert = यह ब्राउज़र चित्र को नहीं बदल सका। दूसरे ब्राउज़र में प्रयास करें।
+cropper_err_convert = यह ब्राउज़र चित्र को रूपांतरित नहीं कर सका। दूसरे ब्राउज़र में प्रयास करें।
 cropper_err_too_large = संपीड़न के पश्चात भी चित्र बहुत बड़ा है।
 cropper_err_denied = आप यहाँ उपारोपण नहीं कर सकते। पुनः प्रवेश करें?
 cropper_err_failed = उपारोपण विफल, पुनः प्रयास करें।

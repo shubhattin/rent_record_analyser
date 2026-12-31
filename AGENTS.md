@@ -157,9 +157,7 @@ sibling project `links_tool` uses the same stack and layout.
 - Stored text stays English: `room_activity` and `audit_logs` summaries use the
   English helpers in `features::records` (`month_label`, `date_label`, …); pages use
   the ones in `features::lang`.
-- Hindi: tatsam words, one word where it reads naturally; no Urdu-register words
-  (अथवा not या, पश्चात not बाद); everyday loanwords only without a natural
-  equivalent (बकाया, किराया). Latin digits, anusvara spelling, "Rent Record" as is.
+- Hindi: prefer pure tatsam-based Hindi and avoid Persian/Arabic words. Latin digits, anusvara spelling, "Rent Record" as is.
 - New `.ftl` files need `topcoat dev` or a touched source file to be picked up.
 
 ## Data flow

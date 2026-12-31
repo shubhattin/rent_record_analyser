@@ -5,7 +5,7 @@ home_tab = { $tab ->
     [records] प्रविष्टियाँ
    *[trends] प्रवृत्तियाँ
 }
-home_links = कक्ष और किरायेदार
+home_links = कक्ष और अधिवासी
 home_link = { $link ->
     [plan] कक्ष
    *[renters] { common_renters }

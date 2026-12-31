@@ -1,8 +1,8 @@
 /* Theme: tweakcn "Solar Dusk" (https://tweakcn.com/r/themes/solar-dusk.json) with
    `--radius` raised from 0.3rem to 0.5rem; the
    shadcn token set Topcoat UI components read. Hindi text falls through
-   Oxanium (no Devanagari) to Noto Serif Devanagari, monospace text to Noto
-   Sans Devanagari (both loaded in `app.rs`).
+   Oxanium (no Devanagari) and Fira Code to Noto Sans Devanagari (loaded in
+   `app.rs`).
 
    Compiled by `build.rs` (Topcoat's Tailwind integration); Tailwind scans the
    Rust sources for class names. */
@@ -26,7 +26,7 @@
 }
 
 :root {
-  --font-sans: Oxanium, "Noto Serif Devanagari", sans-serif;
+  --font-sans: Oxanium, "Noto Sans Devanagari", sans-serif;
   --font-mono: Fira Code, "Noto Sans Devanagari", monospace;
   --font-serif: Merriweather, serif;
   --radius: 0.5rem;
@@ -87,7 +87,7 @@
 
 /* Dark tokens exist twice: `.dark` and the System block below. Keep in sync. */
 .dark {
-  --font-sans: Oxanium, "Noto Serif Devanagari", sans-serif;
+  --font-sans: Oxanium, "Noto Sans Devanagari", sans-serif;
   --font-mono: Fira Code, "Noto Sans Devanagari", monospace;
   --font-serif: Merriweather, serif;
   --radius: 0.5rem;
@@ -147,7 +147,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not(.light) {
-    --font-sans: Oxanium, "Noto Serif Devanagari", sans-serif;
+    --font-sans: Oxanium, "Noto Sans Devanagari", sans-serif;
     --font-mono: Fira Code, "Noto Sans Devanagari", monospace;
     --font-serif: Merriweather, serif;
     --radius: 0.5rem;
@@ -243,9 +243,6 @@
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
   --font-serif: var(--font-serif);
-  /* Hindi in small or dense text (badges, chart axes): sans Devanagari reads
-     better than the serif there. `font-deva-sans`. */
-  --font-deva-sans: Oxanium, "Noto Sans Devanagari", sans-serif;
 
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);

@@ -207,7 +207,7 @@ async fn root(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
             <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
             <link
                 rel="stylesheet"
-                href="https://fonts.googleapis.com/css2?family=Oxanium:wght@400;500;600;700&family=Fira+Code:wght@400;500&family=Noto+Serif+Devanagari:wght@400..700&family=Noto+Sans+Devanagari:wght@400..600&display=swap"
+                href="https://fonts.googleapis.com/css2?family=Oxanium:wght@400;500;600;700&family=Fira+Code:wght@400;500&family=Noto+Sans+Devanagari:wght@400..700&display=swap"
             >
             <link rel="stylesheet" href=(tailwind::stylesheet!())>
             // PWA install prompt (Chromium `beforeinstallprompt`, iOS steps).
