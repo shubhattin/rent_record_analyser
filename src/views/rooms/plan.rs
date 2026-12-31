@@ -101,8 +101,8 @@ fn room_caption(info: &RoomInfo) -> String {
   }
 }
 
-// Clicking a room also scrolls the panel into view on narrow screens (it
-// sits below the plan there).
+// Clicking a room also puts it in the URL and scrolls the panel into view on
+// narrow screens (it sits below the plan there).
 
 #[shard]
 pub async fn rooms_plan(
@@ -226,7 +226,7 @@ pub async fn rooms_plan(
                                         @click=$(|_e: Event| {
                                             room_sel.set(code.clone());
                                             let _js = raw!(
-                                                "(() => { if (window.innerWidth < 1024) document.getElementById('room-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); })()",
+                                                "(() => { window.history.replaceState(null, '', '/rooms?view=plan&room=' + encodeURIComponent(${code}.toString())); if (window.innerWidth < 1024) document.getElementById('room-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); })()",
                                                 (),
                                             );
                                         })
@@ -283,7 +283,13 @@ pub async fn rooms_plan(
                     <button
                         type="button"
                         class="cursor-pointer rounded-md border px-2 py-0.5 tabular-nums hover:bg-muted"
-                        @click=$(|_e: Event| room_sel.set(code.clone()))
+                        @click=$(|_e: Event| {
+                            room_sel.set(code.clone());
+                            let _js = raw!(
+                                "window.history.replaceState(null, '', '/rooms?view=plan&room=' + encodeURIComponent(${code}.toString()))",
+                                (),
+                            );
+                        })
                     >
                         (&info.room.code)
                     </button>
@@ -379,6 +385,9 @@ pub async fn rooms_table(
                                             ),
                                     );
                                 let rent = rent_text(info.rent());
+                                let default_rent = rent_text(
+                                    info.room.default_rent.map(i64::from),
+                                );
                                 table_row(
                                     attrs: attributes! {
                                         class="cursor-pointer aria-selected:bg-primary/5"
@@ -390,7 +399,7 @@ pub async fn rooms_table(
                                         @click=$(|_e: Event| {
                                             room_sel.set(code.clone());
                                             let _js = raw!(
-                                                "(() => { if (window.innerWidth < 1024) document.getElementById('room-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); })()",
+                                                "(() => { window.history.replaceState(null, '', '/rooms?view=rooms&room=' + encodeURIComponent(${code}.toString())); if (window.innerWidth < 1024) document.getElementById('room-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' }); })()",
                                                 (),
                                             );
                                         })
@@ -440,7 +449,15 @@ pub async fn rooms_table(
                                     )
                                     table_cell(
                                         attrs: attributes! { class="text-right whitespace-nowrap tabular-nums" },
-                                        (rent.as_deref().unwrap_or("—"))
+                                        if let Some(rent) = &rent {
+                                            (rent)
+                                        } else if let Some(rent) = &default_rent {
+                                            <span class="text-muted-foreground" title="Default rent">
+                                                (rent)
+                                            </span>
+                                        } else {
+                                            "—"
+                                        }
                                     )
                                 )
                             }

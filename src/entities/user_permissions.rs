@@ -10,6 +10,8 @@ pub struct Model {
   pub user_id: String,
   #[sea_orm(column_type = "Text")]
   pub role: String,
+  /// An adder may record rent they collected and kept back (`collector_holds`).
+  pub can_withhold: bool,
   pub created_at: DateTimeWithTimeZone,
 }
 

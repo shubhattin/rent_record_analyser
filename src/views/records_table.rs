@@ -1,11 +1,13 @@
 //! Records tab: every payment in a table, newest first, with type and approval
 //! filters and "Load more". Admins get a per-row menu: approve (pending rows; alert
 //! dialog), edit (dialog with a confirmation step; Save only enabled after a
-//! change) and delete (alert dialog). Adders get Edit on rent rows; editing an
-//! approved row sends it back for approval (the dialog warns).
+//! change) and delete (alert dialog). Adders get Edit on rent rows linked to a
+//! renter; editing an approved row sends it back for approval (the dialog warns).
 //!
 //! The table is a shard: the filters, the row limit and `version` are signals it
 //! reads on the server, so changing any of them re-renders it there.
+
+use std::collections::HashMap;
 
 use topcoat::{
   Result,
@@ -30,12 +32,13 @@ use crate::components::table::{
 };
 use crate::components::toast::Toast;
 use crate::entities::rent_data::RentType;
+use crate::features::audit::Actor;
 use crate::features::auth::{require_access, require_adder, require_admin, user_names};
 use crate::features::records::{
   self, MONTH_NAMES, RecordInput, Status, date_label, inr, month_label,
 };
 use crate::state::AppState;
-use crate::views::add_record::record_dialog;
+use crate::views::add_record::{BARE_VALUE, record_dialog, renter_choices};
 use crate::views::overview::PENDING_MARK;
 
 /// Rows shown at first, and added by each "Load more".
@@ -59,6 +62,7 @@ const STATUS_FILTERS: [(&str, &str); 3] = [
 // Procedures (each has its own endpoint: always re-check access)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 #[procedure]
 async fn update_record(
   cx: &Cx,
@@ -67,6 +71,8 @@ async fn update_record(
   date: String,
   month: String,
   amount: String,
+  renter_id: String,
+  notes: String,
 ) -> Result<std::result::Result<String, String>> {
   let viewer = require_adder(cx).await?;
   let is_admin = viewer.access.is_admin();
@@ -76,22 +82,25 @@ async fn update_record(
     date,
     month,
     amount,
+    renter_id,
+    notes,
   };
-  Ok(records::update(&state.db, id, is_admin, &input).await)
+  let actor = Actor::from_viewer(viewer);
+  Ok(records::update(&state.db, id, actor, is_admin, &input).await)
 }
 
 #[procedure]
 async fn delete_record(cx: &Cx, id: i32) -> Result<std::result::Result<String, String>> {
-  require_admin(cx).await?;
+  let viewer = require_admin(cx).await?;
   let state = context::<AppState>(cx);
-  Ok(records::delete(&state.db, id).await)
+  Ok(records::delete(&state.db, id, Actor::from_viewer(viewer)).await)
 }
 
 #[procedure]
 async fn approve_record(cx: &Cx, id: i32) -> Result<std::result::Result<String, String>> {
-  require_admin(cx).await?;
+  let viewer = require_admin(cx).await?;
   let state = context::<AppState>(cx);
-  Ok(records::approve(&state.db, id).await)
+  Ok(records::approve(&state.db, id, Actor::from_viewer(viewer)).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -133,6 +142,22 @@ pub async fn records_panel(
   });
   let ids: Vec<&str> = rows.iter().map(|r| r.user_id.as_str()).collect();
   let names = user_names(cx, &ids).await;
+  let renter_names = records::renter_names(db, rows.iter().filter_map(|r| r.renter_id))
+    .await
+    .unwrap_or_else(|e| {
+      eprintln!("loading renter names failed: {e}");
+      HashMap::new()
+    });
+  // Only the edit dialog needs these.
+  let renters = if can_edit {
+    records::renter_options(db).await.unwrap_or_else(|e| {
+      eprintln!("loading renters failed: {e}");
+      Vec::new()
+    })
+  } else {
+    Vec::new()
+  };
+  let renters = renter_choices(&renters);
   let remaining = (total as usize).saturating_sub(rows.len());
 
   // Edit dialog: current values and the originals they are compared with.
@@ -145,12 +170,17 @@ pub async fn records_panel(
   let e_date = signal(cx, String::new);
   let e_month = signal(cx, String::new);
   let e_amount = signal(cx, String::new);
+  let e_renter_id = signal(cx, String::new);
+  let e_renter_search = signal(cx, String::new);
+  let e_notes = signal(cx, String::new);
   let e_added_by = signal(cx, String::new);
   let e_pending = signal(cx, || false);
   let o_kind = signal(cx, String::new);
   let o_date = signal(cx, String::new);
   let o_month = signal(cx, String::new);
   let o_amount = signal(cx, String::new);
+  let o_renter_id = signal(cx, String::new);
+  let o_notes = signal(cx, String::new);
 
   // Delete confirmation.
   let delete_open = signal(cx, || false);
@@ -226,6 +256,7 @@ pub async fn records_panel(
                                     "For month"
                                 )
                                 table_head("Type")
+                                table_head("Renter")
                                 table_head(
                                     attrs: attributes! { class="text-right" },
                                     "Amount"
@@ -250,14 +281,26 @@ pub async fn records_panel(
                                 let date_s = row.date.format("%Y-%m-%d").to_string();
                                 let month_s = row.month.clone();
                                 let amount_s = row.amount.to_string();
+                                let renter_id_s = match (row.rent_type, row.renter_id) {
+                                    (_, Some(id)) => id.to_string(),
+                                    (RentType::Rent, None) => BARE_VALUE.to_owned(),
+                                    (RentType::Electricity, None) => String::new(),
+                                };
+                                let notes_s = row.notes.clone().unwrap_or_default();
+                                let renter = row.renter_id.map(
+                                    |id| {
+                                        renter_names.get(&id).map_or("Unknown", String::as_str)
+                                    },
+                                );
                                 let summary = format!(
-                                    "{} {} for {}, paid on {}",
+                                    "{} {}{} for {}, paid on {}",
                                     inr(row.amount.into()),
                                     if row.rent_type == RentType::Rent {
                                         "rent"
                                     } else {
                                         "electricity"
                                     },
+                                    renter.map(|r| format!(" from {r}")).unwrap_or_default(),
                                     month_label(&row.month),
                                     date_label(row.date),
                                 );
@@ -271,10 +314,11 @@ pub async fn records_panel(
                                     .unwrap_or("Unknown")
                                     .to_owned();
                                 let pending = row.pending;
+                                // Unlinked payments are admin only, like electricity.
                                 let editable = if is_admin {
                                     true
                                 } else {
-                                    row.rent_type == RentType::Rent
+                                    row.rent_type == RentType::Rent && row.renter_id.is_some()
                                 };
                                 let menu = element_id(cx);
                                 table_row(
@@ -320,6 +364,34 @@ pub async fn records_panel(
                                                     )
                                                     "Electricity"
                                                 )
+                                            }
+                                        </div>
+                                    )
+                                    table_cell(
+                                        <div class="flex max-w-32 flex-col sm:max-w-56">
+                                            if let (Some(rid), Some(renter)) = (row.renter_id, renter) {
+                                                <a
+                                                    href=(format!("/rooms?view=renters&renter={rid}"))
+                                                    class="truncate font-medium underline-offset-4 hover:underline"
+                                                    title="Open renter profile"
+                                                >
+                                                    (renter)
+                                                </a>
+                                            } else if row.rent_type == RentType::Rent {
+                                                <span
+                                                    class="text-muted-foreground"
+                                                    title="Not linked to a renter"
+                                                >
+                                                    "—"
+                                                </span>
+                                            }
+                                            if let Some(notes) = &row.notes {
+                                                <span
+                                                    class="truncate text-xs text-muted-foreground"
+                                                    title=(notes)
+                                                >
+                                                    (notes)
+                                                </span>
                                             }
                                         </div>
                                     )
@@ -392,12 +464,17 @@ pub async fn records_panel(
                                                                     e_date.set(date_s.clone());
                                                                     e_month.set(month_s.clone());
                                                                     e_amount.set(amount_s.clone());
+                                                                    e_renter_id.set(renter_id_s.clone());
+                                                                    e_renter_search.set("".to_owned());
+                                                                    e_notes.set(notes_s.clone());
                                                                     e_added_by.set(added_by.clone());
                                                                     e_pending.set(pending);
                                                                     o_kind.set(kind_s.clone());
                                                                     o_date.set(date_s.clone());
                                                                     o_month.set(month_s.clone());
                                                                     o_amount.set(amount_s.clone());
+                                                                    o_renter_id.set(renter_id_s.clone());
+                                                                    o_notes.set(notes_s.clone());
                                                                     edit_error.set("".to_owned());
                                                                     edit_confirming.set(false);
                                                                     edit_open.set(true);
@@ -471,6 +548,11 @@ pub async fn records_panel(
         date: &e_date,
         month: &e_month,
         amount: &e_amount,
+        renter_id: &e_renter_id,
+        renter_search: &e_renter_search,
+        notes: &e_notes,
+        renters: &renters,
+        allow_bare: is_admin,
         show_kind: is_admin,
         header: view! {
             dialog_title(
@@ -499,6 +581,10 @@ pub async fn records_panel(
                 false
             } else if e_kind.get() != o_kind.get() {
                 false
+            } else if e_renter_id.get() != o_renter_id.get() {
+                false
+            } else if e_notes.get().trim() != o_notes.get().trim() {
+                false
             } else {
                 true
             })
@@ -507,7 +593,19 @@ pub async fn records_panel(
         submit: attributes! {
             @click=(submit!(
                   (edit_open, edit_saving, toast, version)
-                  update_record(e_id.get(), e_kind.get(), e_date.get(), e_month.get(), e_amount.get());
+                  update_record(
+                      e_id.get(),
+                      e_kind.get(),
+                      e_date.get(),
+                      e_month.get(),
+                      e_amount.get(),
+                      if e_renter_id.get() == BARE_VALUE {
+                          "".to_owned()
+                      } else {
+                          e_renter_id.get()
+                      },
+                      e_notes.get()
+                  );
                   ok "Record updated";
                   error edit_error;
                   always { edit_confirming.set(false); }

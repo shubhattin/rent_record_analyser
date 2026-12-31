@@ -1,5 +1,5 @@
 //! Sticky top bar: brand, Ledger / Rooms links, theme menu, account popover (admins
-//! also get "Manage users").
+//! also get "Manage users" and "Audit logs").
 //!
 //! Theme changes and sign-out are plain form POSTs (no client code).
 
@@ -129,9 +129,9 @@ pub async fn app_header(
   let path = original_uri(cx).path().to_owned();
   let nav_link = |href: &str| {
     if path == href {
-      "inline-flex h-9 items-center gap-2 rounded-lg bg-muted px-2.5 text-sm font-medium text-foreground"
+      "inline-flex h-9 items-center gap-1.5 rounded-lg bg-muted px-2 text-sm font-medium text-foreground sm:gap-2 sm:px-2.5"
     } else {
-      "inline-flex h-9 items-center gap-2 rounded-lg px-2.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground"
+      "inline-flex h-9 items-center gap-1.5 rounded-lg px-2 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted/60 hover:text-foreground sm:gap-2 sm:px-2.5"
     }
   };
   let ledger_class = nav_link("/");
@@ -145,14 +145,23 @@ pub async fn app_header(
     >
         <div
             class=(if wide {
-                "mx-auto flex h-14 max-w-6xl items-center gap-3 px-4"
+                "mx-auto flex h-14 max-w-6xl items-center gap-2 px-4 sm:gap-3"
             } else {
-                "mx-auto flex h-14 max-w-5xl items-center gap-3 px-4"
+                "mx-auto flex h-14 max-w-5xl items-center gap-2 px-4 sm:gap-3"
             })
         >
-            <a href="/" class="flex items-center gap-2.5 font-semibold tracking-tight">
+            <a
+                href="/"
+                class="flex items-center gap-2 font-semibold tracking-tight sm:gap-2.5"
+                aria-label="Rent Record"
+            >
                 brand_mark()
-                <span>"Rent Record"</span>
+                // Two short lines on phones, so the labelled links fit beside it.
+                <span
+                    class="max-[479px]:w-min max-[479px]:text-xs max-[479px]:leading-tight max-[389px]:hidden"
+                >
+                    "Rent Record"
+                </span>
             </a>
 
             <div class="flex-1"></div>
@@ -163,14 +172,14 @@ pub async fn app_header(
                         data: iconify_icon!("lucide:receipt-indian-rupee"),
                         attrs: attributes! { class="size-4" }
                     )
-                    <span class="max-sm:hidden">"Ledger"</span>
+                    <span>"Ledger"</span>
                 </a>
                 <a href="/rooms" class=(rooms_class) aria-label="Rooms" title="Rooms">
                     icon(
                         data: iconify_icon!("lucide:house"),
                         attrs: attributes! { class="size-4" }
                     )
-                    <span class="max-sm:hidden">"Rooms"</span>
+                    <span>"Rooms"</span>
                 </a>
                 theme_menu()
                 popover(
@@ -214,7 +223,7 @@ pub async fn app_header(
                             </div>
                             separator()
                             if viewer.access.is_admin() {
-                                <div class="p-2 pb-0">
+                                <div class="flex flex-col gap-0.5 p-2 pb-0">
                                     <a
                                         href="/users"
                                         class=(topcoat::view::class!(
@@ -227,6 +236,19 @@ pub async fn app_header(
                                             attrs: attributes! { class="size-4" }
                                         )
                                         "Manage users"
+                                    </a>
+                                    <a
+                                        href="/audit"
+                                        class=(topcoat::view::class!(
+                                            button_variants(ButtonVariant::Ghost, ButtonSize::Md),
+                                            "w-full justify-start gap-2",
+                                        ))
+                                    >
+                                        icon(
+                                            data: iconify_icon!("lucide:scroll-text"),
+                                            attrs: attributes! { class="size-4" }
+                                        )
+                                        "Audit logs"
                                     </a>
                                 </div>
                             }

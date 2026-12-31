@@ -13,7 +13,9 @@ use topcoat::{
 use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
 use crate::components::input::input;
 use crate::components::label::label;
-use crate::features::rooms::{MONEY_MAX, OCCUPANTS_MAX, RoomState};
+use crate::entities::{renter_phones, tenancies, tenancy_rent_changes};
+use crate::features::records::{MONTH_NAMES, inr, parse_month};
+use crate::features::rooms::{MONEY_MAX, OCCUPANTS_MAX, RoomState, phone_text};
 
 /// What the page's procedures return: a toast text, or the message to show.
 pub type Answer = std::result::Result<String, String>;
@@ -94,6 +96,61 @@ pub async fn text_field(
 })
 }
 
+/// A labelled ₹ amount bound to `value`. A `signed` one can be negative; it is a
+/// text input, because binding the value of a number input erases a typed `-` (the
+/// browser reports an empty value until a digit follows).
+#[component]
+pub async fn money_field(
+  cx: &Cx,
+  id: &str,
+  title: &str,
+  value: &Signal<String>,
+  #[default] hint: Option<&str>,
+  #[default] required: bool,
+  #[default] signed: bool,
+) -> Result<impl View> {
+  let money_max = MONEY_MAX.to_string();
+  Ok(view! {
+    <div class="flex min-w-0 flex-col gap-1.5">
+        label(
+            attrs: attributes! { for=(id) },
+            (title)
+            if !required {
+                <span class="font-normal text-muted-foreground">" (optional)"</span>
+            }
+        )
+        <div class="relative">
+            <span
+                class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm text-muted-foreground"
+            >
+                "₹"
+            </span>
+            input(
+                attrs: attributes! {
+                    id=(id)
+                    if signed {
+                        type="text"
+                        inputmode="text"
+                    } else {
+                        type="number"
+                        inputmode="numeric"
+                        min="0"
+                        max=(&money_max)
+                    }
+                    autocomplete="off"
+                    class="pl-7 tabular-nums"
+                    :value=$(value.get())
+                    @input=$(|e: Event| value.set(e.target.value))
+                }
+            )
+        </div>
+        if let Some(hint) = hint {
+            <p class="text-xs text-muted-foreground">(hint)</p>
+        }
+    </div>
+})
+}
+
 /// A labelled textarea bound to `value`.
 #[component]
 pub async fn notes_field(
@@ -147,7 +204,7 @@ pub async fn select_field(
 })
 }
 
-/// Rent, deposit, occupants and notes of a stay.
+/// Rent (required), deposit, occupants and notes of a stay.
 #[component]
 pub async fn terms_fields(
   cx: &Cx,
@@ -156,46 +213,24 @@ pub async fn terms_fields(
   deposit: &Signal<String>,
   occupants: &Signal<String>,
   notes: &Signal<String>,
+  #[default("Monthly rent")] rent_title: &str,
+  #[default] rent_hint: Option<&str>,
 ) -> Result<impl View> {
   let rent_id = format!("{prefix}-rent");
   let deposit_id = format!("{prefix}-deposit");
   let occupants_id = format!("{prefix}-occupants");
   let notes_id = format!("{prefix}-notes");
-  let money_max = MONEY_MAX.to_string();
   let occupants_max = OCCUPANTS_MAX.to_string();
   Ok(view! {
     <div class="grid grid-cols-2 gap-3">
-        for (id, title, value) in [
-            (&rent_id, "Monthly rent", rent),
-            (&deposit_id, "Deposit", deposit),
-        ] {
-            <div class="flex min-w-0 flex-col gap-1.5">
-                label(
-                    attrs: attributes! { for=(id) },
-                    (title)
-                    <span class="font-normal text-muted-foreground">" (optional)"</span>
-                )
-                <div class="relative">
-                    <span
-                        class="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-sm text-muted-foreground"
-                    >
-                        "₹"
-                    </span>
-                    input(
-                        attrs: attributes! {
-                            id=(id)
-                            type="number"
-                            inputmode="numeric"
-                            min="0"
-                            max=(&money_max)
-                            class="pl-7 tabular-nums"
-                            :value=$(value.get())
-                            @input=$(|e: Event| value.set(e.target.value))
-                        }
-                    )
-                </div>
-            </div>
-        }
+        money_field(
+            id: &rent_id,
+            title: rent_title,
+            value: rent,
+            hint: rent_hint,
+            required: true
+        )
+        money_field(id: &deposit_id, title: "Deposit", value: deposit)
         <div class="col-span-2 flex min-w-0 flex-col gap-1.5 sm:col-span-1">
             label(
                 attrs: attributes! { for=(&occupants_id) },
@@ -220,15 +255,18 @@ pub async fn terms_fields(
 })
 }
 
-/// Name, phone, date of birth, age and notes of a renter.
+/// Name, primary phone and its label, date of birth, age, opening balance and notes
+/// of a renter.
 #[component]
 pub async fn renter_fields(
   cx: &Cx,
   prefix: &str,
   name: &Signal<String>,
   phone: &Signal<String>,
+  phone_label: &Signal<String>,
   dob: &Signal<String>,
   age: &Signal<String>,
+  opening_balance: &Signal<String>,
   notes: &Signal<String>,
   /// Example values in the empty name and phone.
   #[default]
@@ -236,23 +274,33 @@ pub async fn renter_fields(
 ) -> Result<impl View> {
   let id = |field: &str| format!("{prefix}-{field}");
   let (name_id, phone_id, dob_id) = (id("name"), id("phone"), id("dob"));
+  let phone_label_id = id("phone-label");
   let (age_id, notes_id) = (id("age"), id("notes"));
+  let opening_id = id("opening");
   Ok(view! {
     <div class="flex flex-col gap-4">
         <div class="grid gap-3 sm:grid-cols-2">
-            text_field(
-                id: &name_id,
-                title: "Name",
-                value: name,
-                required: true,
-                placeholder: examples.then_some("Full name")
-            )
+            <div class="sm:col-span-2">
+                text_field(
+                    id: &name_id,
+                    title: "Name",
+                    value: name,
+                    required: true,
+                    placeholder: examples.then_some("Full name")
+                )
+            </div>
             text_field(
                 id: &phone_id,
                 title: "Phone",
                 value: phone,
                 kind: Some("tel"),
                 placeholder: examples.then_some("98765 43210")
+            )
+            text_field(
+                id: &phone_label_id,
+                title: "Phone label",
+                value: phone_label,
+                placeholder: Some("e.g. Self, Wife, WhatsApp")
             )
             text_field(
                 id: &dob_id,
@@ -268,13 +316,169 @@ pub async fn renter_fields(
                 hint: Some("If the date of birth isn't known")
             )
         </div>
+        opening_balance_field(id: &opening_id, value: opening_balance)
         notes_field(id: &notes_id, value: notes)
     </div>
 })
 }
 
-/// A file picker styled as a button. `assets/cropper.js` handles the chosen
-/// file: crop and resize photos, then upload them to `url`.
+/// Number, label and "Set as primary" of one of a renter's phones.
+#[component]
+pub async fn phone_fields(
+  cx: &Cx,
+  prefix: &str,
+  phone: &Signal<String>,
+  label_text: &Signal<String>,
+  primary: &Signal<bool>,
+  /// It is the primary number (or their first one): there is nothing to choose.
+  always_primary: &Signal<bool>,
+) -> Result<impl View> {
+  let phone_id = format!("{prefix}-number");
+  let label_id = format!("{prefix}-label");
+  Ok(view! {
+    <div class="flex flex-col gap-4">
+        text_field(
+            id: &phone_id,
+            title: "Phone number",
+            value: phone,
+            kind: Some("tel"),
+            placeholder: Some("98765 43210"),
+            required: true
+        )
+        text_field(
+            id: &label_id,
+            title: "Label / note",
+            value: label_text,
+            placeholder: Some("e.g. Wife, Son, WhatsApp, Work")
+        )
+        <label
+            class="flex w-fit cursor-pointer items-center gap-2 text-sm font-medium"
+            :hidden=$(always_primary.get())
+        >
+            <input
+                type="checkbox"
+                class="size-4 cursor-pointer accent-primary"
+                :checked=$(primary.get())
+                @change=$(|e: Event| primary.set(e.target.checked))
+            >
+            "Set as primary"
+        </label>
+        <p class="text-xs text-muted-foreground" :hidden=$(!always_primary.get())>
+            "This is their primary number."
+        </p>
+    </div>
+})
+}
+
+/// The star that marks a renter's primary number.
+#[component]
+pub async fn primary_star(cx: &Cx) -> Result<impl View> {
+  Ok(view! {
+    <span
+        role="img"
+        aria-label="Primary number"
+        title="Primary number"
+        class="inline-flex shrink-0 text-amber-500 [&_*]:fill-current"
+    >
+        icon(
+            data: iconify_icon!("lucide:star"),
+            attrs: attributes! { class="size-3.5" }
+        )
+    </span>
+})
+}
+
+/// Whose or what a phone is (`Wife`, `WhatsApp`).
+#[component]
+pub async fn phone_label_tag(cx: &Cx, text: &str) -> Result<impl View> {
+  Ok(view! {
+    <span
+        class="max-w-full rounded-md border bg-muted px-1.5 py-0.5 text-xs break-words text-muted-foreground"
+    >
+        (text)
+    </span>
+})
+}
+
+/// What a renter owed (or had paid ahead) before billing started here.
+#[component]
+pub async fn opening_balance_field(cx: &Cx, id: &str, value: &Signal<String>) -> Result<impl View> {
+  Ok(view! {
+    money_field(
+        id: id,
+        title: "Opening balance (बकाया)",
+        value: value,
+        signed: true,
+        hint: Some(
+            "Old dues owed before tracking (+), or advance credit (−). Leave empty for ₹0.",
+        )
+    )
+})
+}
+
+/// The signals of a "Remove this rent change?" dialog: which one, its
+/// description, and whether it is open.
+pub type DeleteChange<'a> = (&'a Signal<i32>, &'a Signal<String>, &'a Signal<bool>);
+
+/// The rent a stay started with and its changes (nothing if it never changed),
+/// with delete buttons when `delete` is given.
+#[component]
+pub async fn rent_history(
+  cx: &Cx,
+  start_rent: i32,
+  changes: &[tenancy_rent_changes::Model],
+  #[default] delete: Option<DeleteChange<'_>>,
+) -> Result<impl View> {
+  let started = format!("Started at {}/mo", inr(start_rent.into()));
+  Ok(view! {
+    if !changes.is_empty() {
+        <ul class="flex flex-col gap-0.5 text-xs text-muted-foreground tabular-nums">
+            <li>(&started)</li>
+            #[key(change.id)]
+            for change in changes {
+                let id = change.id;
+                let line = format!(
+                    "From {}: {}/mo",
+                    month_short(&change.effective_month),
+                    inr(change.monthly_rent.into()),
+                );
+                let title = line.clone();
+                <li class="flex items-center gap-1">
+                    <span class="min-w-0">
+                        (&line)
+                        if let Some(reason) = &change.reason {
+                            " · "
+                            (reason)
+                        }
+                    </span>
+                    if let Some((delete_id, delete_title, delete_open)) = delete {
+                        <button
+                            type="button"
+                            aria-label="Remove rent change"
+                            title="Remove rent change"
+                            class="inline-flex size-5 shrink-0 cursor-pointer items-center justify-center rounded-md outline-none hover:text-destructive focus-visible:ring-[3px] focus-visible:ring-ring/50"
+                            @click=$(|_e: Event| {
+                                delete_id.set(id);
+                                delete_title.set(title.clone());
+                                delete_open.set(true);
+                            })
+                        >
+                            icon(
+                                data: iconify_icon!("lucide:x"),
+                                attrs: attributes! { class="size-3" }
+                            )
+                        </button>
+                    }
+                </li>
+            }
+        </ul>
+    }
+})
+}
+
+/// A file picker styled as a button, and a "Camera" button next to it.
+/// `assets/cropper.js` handles the chosen file or the photo taken: crop and resize
+/// it, then upload it to `url`.
 #[component]
 pub async fn upload_button(
   cx: &Cx,
@@ -286,47 +490,81 @@ pub async fn upload_button(
   text: &str,
   #[default] small: bool,
 ) -> Result<impl View> {
+  // Extensions too: some systems don't know newer formats as `image/*`.
+  // Omit `.heic,.heif` so iOS Safari auto-converts HEIC photos to JPEG on pick;
+  // cropper.js still detects raw HEIC files via magic bytes if picked elsewhere.
   let accept = if mode == "doc" {
-    "image/*,application/pdf"
+    "image/*,.jpg,.jpeg,.jfif,.png,.webp,.avif,.gif,.bmp,application/pdf,.pdf"
   } else {
-    "image/*"
+    "image/*,.jpg,.jpeg,.jfif,.png,.webp,.avif,.gif,.bmp"
+  };
+  let size = if small {
+    ButtonSize::Sm
+  } else {
+    ButtonSize::Md
   };
   let classes = topcoat::view::class!(
-    button_variants(
-      ButtonVariant::Outline,
-      if small {
-        ButtonSize::Sm
-      } else {
-        ButtonSize::Md
-      }
-    ),
+    button_variants(ButtonVariant::Outline, size),
     "relative cursor-pointer gap-1.5 focus-within:border-ring focus-within:ring-[3px] focus-within:ring-ring/50",
   );
   Ok(view! {
-    <label class=(classes)>
-        icon(
-            data: if mode == "doc" {
-                iconify_icon!("lucide:file-up")
-            } else {
-                iconify_icon!("lucide:camera")
+    <div class="relative flex flex-wrap items-center gap-1.5">
+        <label class=(classes)>
+            icon(
+                data: if mode == "doc" {
+                    iconify_icon!("lucide:file-up")
+                } else {
+                    iconify_icon!("lucide:image-up")
+                },
+                attrs: attributes! { class="size-4" }
+            )
+            (text)
+            <input
+                type="file"
+                class="sr-only"
+                accept=(accept)
+                data-upload=(url)
+                data-mode=(mode)
+                data-title=(title)
+            >
+        </label>
+        button(
+            variant: ButtonVariant::Outline,
+            size: size,
+            attrs: attributes! {
+                type="button"
+                class="gap-1.5"
+                title="Take a photo with camera"
+                data-camera-upload=(url)
+                data-mode=(mode)
+                data-title=(title)
             },
-            attrs: attributes! { class="size-4" }
+            icon(
+                data: iconify_icon!("lucide:camera"),
+                attrs: attributes! { class="size-4" }
+            )
+            "Camera"
         )
-        (text)
+        // Clicked by cropper.js where the page can't open the camera itself: phones
+        // then open their own camera app.
         <input
             type="file"
             class="sr-only"
-            accept=(accept)
+            tabindex="-1"
+            aria-hidden="true"
+            accept="image/*"
+            capture=(if mode == "doc" { "environment" } else { "user" })
             data-upload=(url)
             data-mode=(mode)
             data-title=(title)
+            data-camera-fallback=""
         >
-    </label>
+    </div>
 })
 }
 
 /// The crop / upload dialog, opened by `assets/cropper.js` when a file is
-/// picked. A native modal `<dialog>` (top layer), so it is safe anywhere.
+/// picked or the camera is used. A native modal `<dialog>` (top layer), so it is safe anywhere.
 #[component]
 pub async fn cropper_dialog(
   cx: &Cx,
@@ -379,8 +617,56 @@ pub async fn cropper_dialog(
                     ></p>
                 </div>
             </div>
+            <div id="cropper-camera" hidden="" class="flex flex-col gap-3">
+                <div
+                    class="flex min-h-48 items-center justify-center overflow-hidden rounded-lg bg-black"
+                >
+                    <video
+                        id="cropper-video"
+                        autoplay=""
+                        playsinline=""
+                        muted=""
+                        class="max-h-[55vh] w-full object-contain"
+                    ></video>
+                </div>
+                <div class="flex flex-wrap items-center justify-center gap-2">
+                    button(
+                        variant: ButtonVariant::Outline,
+                        attrs: attributes! { id="cropper-flip" type="button" class="gap-2" },
+                        icon(
+                            data: iconify_icon!("lucide:switch-camera"),
+                            attrs: attributes! { class="size-4" }
+                        )
+                        "Flip camera"
+                    )
+                    button(
+                        attrs: attributes! { id="cropper-snap" type="button" class="gap-2" },
+                        icon(
+                            data: iconify_icon!("lucide:camera"),
+                            attrs: attributes! { class="size-4" }
+                        )
+                        "Capture photo"
+                    )
+                </div>
+                <p class="text-center text-xs text-muted-foreground">
+                    "Position the subject and tap Capture, then crop and upload."
+                </p>
+            </div>
             <div id="cropper-image" class="flex flex-col gap-3">
                 <div class="flex flex-wrap items-center gap-1.5">
+                    <button
+                        id="cropper-retake"
+                        type="button"
+                        hidden=""
+                        class=(tool)
+                        title="Take the photo again"
+                    >
+                        icon(
+                            data: iconify_icon!("lucide:camera"),
+                            attrs: attributes! { class="size-3.5" }
+                        )
+                        "Retake"
+                    </button>
                     <button
                         type="button"
                         class=(tool)
@@ -514,6 +800,29 @@ pub async fn cropper_dialog(
                     "Cancel"
                 )
                 button(
+                    variant: ButtonVariant::Outline,
+                    attrs: attributes! { id="cropper-retry" type="button" hidden="" class="gap-2" },
+                    icon(
+                        data: iconify_icon!("lucide:camera"),
+                        attrs: attributes! { class="size-4" }
+                    )
+                    "Resume camera"
+                )
+                button(
+                    variant: ButtonVariant::Outline,
+                    attrs: attributes! {
+                        id="cropper-choose-file"
+                        type="button"
+                        hidden=""
+                        class="gap-2"
+                    },
+                    icon(
+                        data: iconify_icon!("lucide:file-up"),
+                        attrs: attributes! { class="size-4" }
+                    )
+                    "Choose file instead"
+                )
+                button(
                     attrs: attributes! { id="cropper-save" type="button" class="gap-2" },
                     <span id="cropper-spin" hidden="" class="contents">
                         icon(
@@ -535,7 +844,73 @@ pub async fn cropper_dialog(
 
 /// `₹5,000/mo` style rent text.
 pub fn rent_text(rent: Option<i64>) -> Option<String> {
-  rent.map(|r| format!("{}/mo", crate::features::records::inr(r)))
+  rent.map(|r| format!("{}/mo", inr(r)))
+}
+
+/// The `tel:` link of a phone number.
+pub fn tel_href(phone: &str) -> String {
+  let digits = phone.chars().filter(|c| c.is_ascii_digit() || *c == '+');
+  format!("tel:{}", digits.collect::<String>())
+}
+
+/// Longest label shown next to a number in lists.
+const SHORT_LABEL: usize = 12;
+
+/// A renter's numbers (primary first) in one line: `98765 43210 (+2)` when there
+/// are more, else `98765 43210 (Wife)` if the label is short.
+pub fn phones_summary(phones: &[renter_phones::Model]) -> Option<String> {
+  let (first, rest) = phones.split_first()?;
+  if !rest.is_empty() {
+    return Some(format!("{} (+{})", first.phone, rest.len()));
+  }
+  let label = first.label.as_deref();
+  let label = label.filter(|l| l.chars().count() <= SHORT_LABEL);
+  Some(phone_text(&first.phone, label))
+}
+
+/// Text without any spaces and in lowercase, so that a phone number is found however
+/// it is grouped.
+pub fn squash(text: &str) -> String {
+  text.split_whitespace().collect::<String>().to_lowercase()
+}
+
+/// What a search looks in for a renter's phones: every number and label.
+pub fn phone_search_fields(phones: &[renter_phones::Model]) -> impl Iterator<Item = &str> {
+  phones
+    .iter()
+    .flat_map(|p| std::iter::once(p.phone.as_str()).chain(p.label.as_deref()))
+}
+
+/// `2028-01` → `Jan 2028` (the input unchanged if it is not a month).
+pub fn month_short(raw: &str) -> String {
+  match parse_month(raw) {
+    Some((year, month)) => format!("{} {year}", &MONTH_NAMES[month as usize - 1][..3]),
+    None => raw.to_owned(),
+  }
+}
+
+/// `Billed from Dec 2026`, `Billed Dec 2026 – Mar 2027`.
+pub fn billing_label(stay: &tenancies::Model) -> String {
+  let start = month_short(&stay.billing_start_month);
+  match &stay.billing_end_month {
+    None => format!("Billed from {start}"),
+    Some(end) => format!("Billed {start} – {}", month_short(end)),
+  }
+}
+
+/// Badge text and colours for a renter's balance; `None` when it is settled.
+pub fn balance_badge(balance: i64) -> Option<(String, &'static str)> {
+  match balance {
+    0 => None,
+    due if due > 0 => Some((
+      format!("{} due", inr(due)),
+      "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300",
+    )),
+    credit => Some((
+      format!("{} credit", inr(-credit)),
+      "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+    )),
+  }
 }
 
 /// `2026-03-05` for date inputs (empty for `None`).
@@ -548,4 +923,50 @@ pub fn date_value(date: Option<chrono::NaiveDate>) -> String {
 /// Number for inputs (empty for `None`).
 pub fn num_value<T: ToString>(value: Option<T>) -> String {
   value.map(|v| v.to_string()).unwrap_or_default()
+}
+
+#[cfg(test)]
+pub mod tests {
+  use super::*;
+  use crate::utils::db::now;
+
+  /// A renter's numbers from `(phone, label)`; the first one is primary.
+  pub fn phones(rows: &[(&str, Option<&str>)]) -> Vec<renter_phones::Model> {
+    let phone = |(i, (phone, label)): (usize, &(&str, Option<&str>))| renter_phones::Model {
+      id: i as i32 + 1,
+      renter_id: 1,
+      phone: (*phone).to_owned(),
+      label: label.map(str::to_owned),
+      is_primary: i == 0,
+      created_by: "u".to_owned(),
+      created_at: now(),
+      updated_at: now(),
+    };
+    rows.iter().enumerate().map(phone).collect()
+  }
+
+  #[test]
+  fn phone_lines() {
+    let line = |rows: &[(&str, Option<&str>)]| phones_summary(&phones(rows));
+    let first = ("98765 43210", Some("Self"));
+    assert_eq!(line(&[]), None);
+    assert_eq!(line(&[("98765 43210", None)]).unwrap(), "98765 43210");
+    assert_eq!(line(&[first]).unwrap(), "98765 43210 (Self)");
+    assert_eq!(
+      line(&[("98765 43210", Some("Brother-in-law, office"))]).unwrap(),
+      "98765 43210"
+    );
+    let more = ("91234 56789", Some("Wife"));
+    assert_eq!(line(&[first, more, more]).unwrap(), "98765 43210 (+2)");
+    assert_eq!(tel_href("+91-98765 (43210)"), "tel:+919876543210");
+  }
+
+  #[test]
+  fn month_and_balance_text() {
+    assert_eq!(month_short("2028-01 "), "Jan 2028");
+    assert_eq!(month_short("junk"), "junk");
+    assert_eq!(balance_badge(0), None);
+    assert_eq!(balance_badge(1500).unwrap().0, "₹1,500 due");
+    assert_eq!(balance_badge(-500).unwrap().0, "₹500 credit");
+  }
 }

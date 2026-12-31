@@ -1,6 +1,7 @@
 //! Users page (`/users`, admins only; linked from the account menu): every user with a `user_permissions` row, their access
 //! level, and a per-row menu to change it (Adder / Viewer / No access) or remove the
-//! row. "Add user" opens a dialog that searches the auth server's users (admins and
+//! row; adders can also be allowed to record rent they kept back (`can_withhold`).
+//! "Add user" opens a dialog that searches the auth server's users (admins and
 //! users already listed are left out); picking one asks for the access level.
 //! Every change goes through a confirmation dialog.
 //!
@@ -32,7 +33,10 @@ use crate::components::table::{
   table, table_body, table_cell, table_head, table_header, table_row,
 };
 use crate::components::toast::{Toast, toaster};
-use crate::features::auth::{UserSearch, Viewer, require_admin, search_users, user_profiles};
+use crate::features::audit::Actor;
+use crate::features::auth::{
+  UserSearch, Viewer, require_admin, search_users, user_names, user_profiles,
+};
 use crate::features::permissions::{self, GRANTABLE, ROLES, role_label};
 use crate::features::records::date_label;
 use crate::state::AppState;
@@ -74,9 +78,42 @@ async fn set_user_access(
   user_id: String,
   role: String,
 ) -> Result<std::result::Result<String, String>> {
-  require_admin(cx).await?;
+  let viewer = require_admin(cx).await?;
   let state = context::<AppState>(cx);
-  Ok(permissions::set_role(&state.db, &user_id, &role).await)
+  let names = user_names(cx, &[user_id.as_str()]).await;
+  let target_name = names.get(&user_id).map(String::as_str);
+  Ok(
+    permissions::set_role(
+      &state.db,
+      Actor::from_viewer(viewer),
+      &user_id,
+      target_name,
+      &role,
+    )
+    .await,
+  )
+}
+
+#[procedure]
+async fn set_user_withhold(
+  cx: &Cx,
+  user_id: String,
+  can_withhold: bool,
+) -> Result<std::result::Result<String, String>> {
+  let viewer = require_admin(cx).await?;
+  let state = context::<AppState>(cx);
+  let names = user_names(cx, &[user_id.as_str()]).await;
+  let target_name = names.get(&user_id).map(String::as_str);
+  Ok(
+    permissions::set_can_withhold(
+      &state.db,
+      Actor::from_viewer(viewer),
+      &user_id,
+      target_name,
+      can_withhold,
+    )
+    .await,
+  )
 }
 
 #[procedure]
@@ -85,7 +122,7 @@ async fn add_user_access(
   user_id: String,
   role: String,
 ) -> Result<std::result::Result<String, String>> {
-  require_admin(cx).await?;
+  let viewer = require_admin(cx).await?;
   let state = context::<AppState>(cx);
   // Only real, non-admin, non-banned auth-server users can be added.
   let ids = [user_id.as_str()];
@@ -101,10 +138,19 @@ async fn add_user_access(
   )
   .await;
   Ok(match found {
-    Ok(page) if page.users.iter().any(|u| u.id == user_id) => {
-      permissions::add(&state.db, &user_id, &role).await
-    }
-    Ok(_) => Err("This user can't be added.".to_owned()),
+    Ok(page) => match page.users.iter().find(|u| u.id == user_id) {
+      Some(user) => {
+        permissions::add(
+          &state.db,
+          Actor::from_viewer(viewer),
+          &user_id,
+          Some(user.name.as_str()),
+          &role,
+        )
+        .await
+      }
+      None => Err("This user can't be added.".to_owned()),
+    },
     Err(e) => Err(e),
   })
 }
@@ -114,9 +160,11 @@ async fn remove_user_access(
   cx: &Cx,
   user_id: String,
 ) -> Result<std::result::Result<String, String>> {
-  require_admin(cx).await?;
+  let viewer = require_admin(cx).await?;
   let state = context::<AppState>(cx);
-  Ok(permissions::remove(&state.db, &user_id).await)
+  let names = user_names(cx, &[user_id.as_str()]).await;
+  let target_name = names.get(&user_id).map(String::as_str);
+  Ok(permissions::remove(&state.db, Actor::from_viewer(viewer), &user_id, target_name).await)
 }
 
 /// The user picked in the add dialog.
@@ -322,6 +370,13 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
   let c_role = signal(cx, String::new);
   let c_label = signal(cx, String::new);
 
+  // Withholding confirmation (`w_allow`: allow or revoke).
+  let w_open = signal(cx, || false);
+  let w_saving = signal(cx, || false);
+  let w_id = signal(cx, String::new);
+  let w_name = signal(cx, String::new);
+  let w_allow = signal(cx, || false);
+
   // Remove confirmation.
   let r_open = signal(cx, || false);
   let removing = signal(cx, || false);
@@ -342,7 +397,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
     <div class="flex flex-col gap-4">
         <div class="flex flex-wrap items-center justify-between gap-3">
             <p class="text-sm text-muted-foreground">
-                "Access for people who aren't admins. Adders can add rent (admins approve it); viewers can only look."
+                "Access for people who aren't admins. Adders can add rent (admins approve it); viewers can only look. You can also let individual adders record rent they withheld."
             </p>
             <div class="flex items-center gap-3">
                 <p class="text-xs text-muted-foreground">
@@ -433,17 +488,32 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                     table_cell(
                                         match current.as_str() {
                                             "adder" => {
-                                                badge(
-                                                    variant: BadgeVariant::Outline,
-                                                    attrs: attributes! {
-                                                        class="gap-1 border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                                                    },
-                                                    icon(
-                                                        data: iconify_icon!("lucide:circle-plus"),
-                                                        attrs: attributes! { class="size-3" }
+                                                <div class="flex flex-wrap items-center gap-1.5">
+                                                    badge(
+                                                        variant: BadgeVariant::Outline,
+                                                        attrs: attributes! {
+                                                            class="gap-1 border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                                                        },
+                                                        icon(
+                                                            data: iconify_icon!("lucide:circle-plus"),
+                                                            attrs: attributes! { class="size-3" }
+                                                        )
+                                                        "Adder"
                                                     )
-                                                    "Adder"
-                                                )
+                                                    if row.can_withhold {
+                                                        badge(
+                                                            variant: BadgeVariant::Outline,
+                                                            attrs: attributes! {
+                                                                class="gap-1 border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300"
+                                                            },
+                                                            icon(
+                                                                data: iconify_icon!("lucide:hand-coins"),
+                                                                attrs: attributes! { class="size-3" }
+                                                            )
+                                                            "Can withhold"
+                                                        )
+                                                    }
+                                                </div>
                                             }
                                             "viewer" => {
                                                 badge(
@@ -541,6 +611,35 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                                         }
                                                     )
                                                 }
+                                                if current == "adder" {
+                                                    let withhold_id = row.user_id.clone();
+                                                    let withhold_name = name.clone();
+                                                    let allow = !row.can_withhold;
+                                                    dropdown_menu_separator()
+                                                    dropdown_menu_item(
+                                                        close: Some(&menu),
+                                                        attrs: attributes! {
+                                                            class=(if row.can_withhold {
+                                                                "text-amber-800 dark:text-amber-300"
+                                                            } else {
+                                                                ""
+                                                            })
+                                                            @click=$(|_e: Event| {
+                                                                w_id.set(withhold_id.clone());
+                                                                w_name.set(withhold_name.clone());
+                                                                w_allow.set(allow);
+                                                                w_open.set(true);
+                                                            })
+                                                        },
+                                                        if row.can_withhold {
+                                                            icon(data: iconify_icon!("lucide:ban"))
+                                                            "Revoke withholding"
+                                                        } else {
+                                                            icon(data: iconify_icon!("lucide:hand-coins"))
+                                                            "Allow withholding"
+                                                        }
+                                                    )
+                                                }
                                                 dropdown_menu_separator()
                                                 dropdown_menu_item(
                                                     close: Some(&menu),
@@ -570,6 +669,7 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
     // ---------------- Change access ----------------
     // Borrowed: the nested `view!`s would move them.
     let (c_name, c_label, r_name, pick) = (&c_name, &c_label, &r_name, &pick);
+    let (w_name, w_allow) = (&w_name, &w_allow);
     form_dialog(
         id: "user-access-dialog",
         open: &open,
@@ -591,6 +691,39 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                   set_user_access(c_id.get(), c_role.get());
                   ok "Access updated";
                   failed "Could not change access"
+              ))
+        }
+    )
+
+    // ---------------- Withholding ----------------
+    form_dialog(
+        id: "user-withhold-dialog",
+        open: &w_open,
+        saving: &w_saving,
+        alert: true,
+        badge: Some(iconify_icon!("lucide:hand-coins")),
+        title: view! {
+            <span :hidden=$(!w_allow.get())>"Allow withholding?"</span>
+            <span :hidden=$(w_allow.get())>"Revoke withholding?"</span>
+        },
+        description: view! {
+            <span :hidden=$(!w_allow.get())>
+                <span class="font-medium text-foreground">$(w_name.get())</span>
+                " will be able to record collected rent they kept back and see their own held balance (admins record handovers)."
+            </span>
+            <span :hidden=$(w_allow.get())>
+                <span class="font-medium text-foreground">$(w_name.get())</span>
+                " will no longer be able to record withheld rent or see their own held balance. They stay an adder, and existing entries are kept."
+            </span>
+            " It takes effect immediately (their page updates on reload)."
+        },
+        submit_text: "Confirm",
+        submit: attributes! {
+            @click=(submit!(
+                  (w_open, w_saving, toast, refresh)
+                  set_user_withhold(w_id.get(), w_allow.get());
+                  ok "Withholding updated";
+                  failed "Could not change withholding"
               ))
         }
     )

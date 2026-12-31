@@ -1,33 +1,35 @@
 //! The ledger page body (`/`): top bar, three tabs (Monthly, Records, Trends),
 //! and above them a row of compact stats with, for admins and adders, the add
-//! button.
+//! button. Beside the tabs, links to the plan and the renters on `/rooms`.
 //!
 //! Data flow: every section that shows records is a **shard** (rendered on the
 //! server, re-rendered on its own when the signals it reads change). They all
 //! read `version`; after a write succeeds the browser bumps it, so each shard
-//! re-renders with fresh data. Tab switching is a browser-only signal.
+//! re-renders with fresh data. Tab switching is a browser-only signal, mirrored
+//! in the URL (`?tab=`) so a refresh stays on the tab.
 
 use topcoat::{
   Result,
   context::Cx,
   icon::{IconData, icon, iconify::iconify_icon},
-  router::query_params,
   runtime::{Event, signal},
   view::{View, attributes, component, view},
 };
 
 use crate::components::app_header::app_header;
+use crate::components::button::{ButtonSize, ButtonVariant, button_variants};
 use crate::components::pwa_install::pwa_install;
 use crate::components::tabs::{tabs, tabs_content, tabs_list, tabs_trigger};
 use crate::components::toast::{Toast, toaster};
-use crate::features::auth::Viewer;
+use crate::features::auth::{Access, Viewer};
 use crate::views::add_record::add_record;
 use crate::views::charts::trends_panel;
+use crate::views::holds::holds_panel;
 use crate::views::overview::{overview_panel, summary_strip, summary_tiles};
 use crate::views::records_table::records_panel;
 
 /// The tabs: query value, label, icon.
-const TABS: [(&str, &str, IconData); 3] = [
+pub const TABS: [(&str, &str, IconData); 3] = [
   ("monthly", "Monthly", iconify_icon!("lucide:calendar-days")),
   (
     "records",
@@ -37,26 +39,28 @@ const TABS: [(&str, &str, IconData); 3] = [
   ("trends", "Trends", iconify_icon!("lucide:chart-column-big")),
 ];
 
-#[query_params]
-pub struct HomeQuery {
-  /// Initially selected tab (`monthly`, `records`, `trends`).
-  tab: Option<String>,
-}
+/// Links beside the tabs: address, label, icon.
+const QUICK_LINKS: [(&str, &str, IconData); 2] = [
+  ("/rooms?view=plan", "Rooms", iconify_icon!("lucide:map")),
+  (
+    "/rooms?view=renters",
+    "Renters",
+    iconify_icon!("lucide:users"),
+  ),
+];
 
 #[component]
-pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
+pub async fn home_view(
+  cx: &Cx,
+  viewer: &Viewer,
+  /// One of [`TABS`].
+  initial_tab: &str,
+) -> Result<impl View> {
   let can_add = viewer.access.can_add();
   let is_admin = viewer.access.is_admin();
-  let initial_tab = match query_params::<HomeQuery>(cx) {
-    Ok(q) => q
-      .tab
-      .as_deref()
-      .filter(|t| TABS.iter().any(|(v, _, _)| v == t))
-      .unwrap_or("monthly")
-      .to_owned(),
-    Err(_) => "monthly".to_owned(),
-  };
-  let tab = signal(cx, move || initial_tab);
+  // The panel checks this itself; without it here an empty panel would leave a gap.
+  let show_holds = viewer.access != Access::Adder || viewer.can_withhold;
+  let tab = signal(cx, || initial_tab.to_owned());
   let version = signal(cx, || 0usize);
   let toast = signal(cx, Toast::default);
 
@@ -76,7 +80,7 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
             </div>
             tabs(
                 attrs: attributes! { class="fade-in gap-5" },
-                <div class="flex items-center justify-between gap-3">
+                <div class="flex flex-wrap items-center justify-between gap-2">
                     <div class="overflow-x-auto">
                         tabs_list(
                             attrs: attributes! { class="bg-card/70 shadow-xs backdrop-blur" },
@@ -91,6 +95,10 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                                         @click=$(|e: Event| {
                                             e.prevent_default();
                                             tab.set(target.clone());
+                                            let _js = raw!(
+                                                "window.history.replaceState(null, '', '/?tab=' + encodeURIComponent(${target}.toString()))",
+                                                (),
+                                            );
                                         })
                                     },
                                     icon(data: glyph, attrs: attributes! { class="size-4" })
@@ -99,6 +107,23 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                             }
                         )
                     </div>
+                    <nav
+                        class="flex items-center gap-2 max-sm:w-full"
+                        aria-label="Rooms and renters"
+                    >
+                        for (href, text, glyph) in QUICK_LINKS {
+                            <a
+                                href=(href)
+                                class=(topcoat::view::class!(
+                                    button_variants(ButtonVariant::Outline, ButtonSize::Sm),
+                                    "bg-card/70 shadow-xs max-sm:flex-1",
+                                ))
+                            >
+                                icon(data: glyph, attrs: attributes! { class="size-4" })
+                                (text)
+                            </a>
+                        }
+                    </nav>
                 </div>
                 tabs_content(
                     attrs: attributes! { :hidden=$(tab.get() != "monthly") },
@@ -112,6 +137,9 @@ pub async fn home_view(cx: &Cx, viewer: &Viewer) -> Result<impl View> {
                     attrs: attributes! { :hidden=$(tab.get() != "trends") },
                     <div class="flex flex-col gap-5">
                         summary_tiles(version: version.clone())
+                        if show_holds {
+                            holds_panel(version: version.clone(), toast: toast.clone())
+                        }
                         trends_panel(version: version.clone())
                     </div>
                 )

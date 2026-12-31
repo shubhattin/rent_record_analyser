@@ -1,4 +1,4 @@
-//! "Add payment": an icon button beside the tabs (admins and adders) that opens a dialog with the
+//! "Add payment": a button beside the summary stats (admins and adders) that opens a dialog with the
 //! record form, then a confirmation step. The dialog itself ([`record_dialog`]) is
 //! shared with "Edit" on the Records tab.
 //!
@@ -19,8 +19,11 @@ use crate::components::form_dialog::{busy_icon, dialog_frame, form_error, submit
 use crate::components::input::input;
 use crate::components::label::label;
 use crate::components::toast::Toast;
+use crate::features::audit::Actor;
 use crate::features::auth::require_adder;
-use crate::features::records::{self, AMOUNT_MAX, RecordInput, default_month, today};
+use crate::features::records::{
+  self, AMOUNT_MAX, NOTES_MAX, RecordInput, RenterOption, default_month, today,
+};
 use crate::state::AppState;
 
 /// Add a record as the signed-in user. `Ok(Ok(summary))` on success,
@@ -32,6 +35,8 @@ async fn add_record_proc(
   date: String,
   month: String,
   amount: String,
+  renter_id: String,
+  notes: String,
 ) -> Result<std::result::Result<String, String>> {
   let viewer = require_adder(cx).await?;
   let state = context::<AppState>(cx);
@@ -40,8 +45,11 @@ async fn add_record_proc(
     date,
     month,
     amount,
+    renter_id,
+    notes,
   };
-  Ok(records::create(&state.db, &viewer.user.id, viewer.access.is_admin(), &input).await)
+  let actor = Actor::from_viewer(viewer);
+  Ok(records::create(&state.db, actor, viewer.access.is_admin(), &input).await)
 }
 
 /// Segmented choice button classes (rent / electricity).
@@ -50,6 +58,27 @@ const KIND_BUTTON: &str = "flex flex-1 cursor-pointer items-center justify-cente
   outline-none hover:text-foreground focus-visible:border-ring focus-visible:ring-[3px] \
   focus-visible:ring-ring/50 aria-pressed:border-border aria-pressed:bg-background \
   aria-pressed:text-foreground aria-pressed:shadow-xs";
+
+/// One row of the renter picker.
+const RENTER_ROW: &str = "group flex w-full cursor-pointer items-center justify-between gap-2 \
+  rounded-md px-2.5 py-1.5 text-left text-sm transition-colors outline-none hover:bg-muted \
+  focus-visible:ring-[3px] focus-visible:ring-ring/50 aria-pressed:bg-primary/10 \
+  aria-pressed:font-medium";
+
+/// Label of the choice without a renter (admins).
+const BARE: &str = "Unlinked (bare payment)";
+
+/// Explicit picker sentinel for an unlinked rent payment so admins can't create
+/// one accidentally without clicking the option.
+pub const BARE_VALUE: &str = "bare";
+
+/// `(id, label)` pairs for [`record_dialog`]'s renter picker.
+pub fn renter_choices(renters: &[RenterOption]) -> Vec<(String, String)> {
+  renters
+    .iter()
+    .map(|r| (r.id.to_string(), r.label()))
+    .collect()
+}
 
 /// `2026-03` → `March 2026` in the browser (Rust fallback for the server render).
 pub fn month_text(month: &Signal<String>) -> topcoat::runtime::Expr<String> {
@@ -62,7 +91,65 @@ pub fn month_text(month: &Signal<String>) -> topcoat::runtime::Expr<String> {
   })
 }
 
-/// Type, payment date, month and amount inputs bound to the given signals.
+/// Whether nothing in `text` (lowercase) contains what is typed in `search`.
+fn no_match(search: &Signal<String>, text: String) -> topcoat::runtime::Expr<bool> {
+  topcoat::runtime::expr!({
+    let typed = search.get();
+    let wanted = raw!(
+      "new (${typed}.constructor)(${typed}.toString().trim().toLowerCase())",
+      typed.trim().to_lowercase()
+    );
+    !text.contains(wanted.trim())
+  })
+}
+
+/// The opposite of [`no_match`].
+fn any_match(search: &Signal<String>, text: String) -> topcoat::runtime::Expr<bool> {
+  let none = no_match(search, text);
+  topcoat::runtime::expr!(!none)
+}
+
+/// Picks `id` in the renter picker, pressed while it is the picked one.
+#[component]
+async fn renter_row(
+  cx: &Cx,
+  id: &str,
+  text: &str,
+  renter_id: &Signal<String>,
+  search: &Signal<String>,
+) -> Result<impl View> {
+  let id = id.to_owned();
+  let hidden = no_match(search, text.to_lowercase());
+  Ok(view! {
+    <button
+        type="button"
+        class=(RENTER_ROW)
+        :hidden=(hidden)
+        :aria-pressed=$(if renter_id.get() == id { "true" } else { "false" })
+        @click=$(|_e: Event| {
+            // Clears the search (it would still be there the next time the dialog
+            // opens) and keeps the row in sight in the full list.
+            renter_id.set(id.clone());
+            search.set("".to_owned());
+            let _js = raw!(
+                "(() => { const row = ${_e}.inner.currentTarget; requestAnimationFrame(() => row.scrollIntoView({ block: 'nearest' })); })()",
+                (),
+            );
+        })
+    >
+        <span class="min-w-0 truncate">(text)</span>
+        icon(
+            data: iconify_icon!("lucide:check"),
+            attrs: attributes! {
+                class="invisible size-4 shrink-0 text-primary group-aria-pressed:visible"
+            }
+        )
+    </button>
+})
+}
+
+/// Type, renter, amount, month, payment date and notes inputs bound to the given
+/// signals. The renter picker is only shown for rent.
 /// `prefix` keeps element ids unique between the add and edit dialogs.
 #[component]
 async fn record_fields(
@@ -72,12 +159,28 @@ async fn record_fields(
   date: &Signal<String>,
   month: &Signal<String>,
   amount: &Signal<String>,
+  renter_id: &Signal<String>,
+  renter_search: &Signal<String>,
+  notes: &Signal<String>,
+  /// `(id, label)` of each renter.
+  renters: &[(String, String)],
+  /// Whether a payment may stay without a renter.
+  allow_bare: bool,
   show_kind: bool,
 ) -> Result<impl View> {
   let date_id = format!("{prefix}-date");
   let month_id = format!("{prefix}-month");
   let amount_id = format!("{prefix}-amount");
+  let renter_field_id = format!("{prefix}-renter");
+  let notes_id = format!("{prefix}-notes");
   let amount_max = AMOUNT_MAX.to_string();
+  let notes_max = NOTES_MAX.to_string();
+  // Every row's text, one per line: the search matches one of them or none.
+  let mut all_rows: Vec<String> = renters.iter().map(|(_, t)| t.to_lowercase()).collect();
+  if allow_bare {
+    all_rows.push(BARE.to_lowercase());
+  }
+  let some_match = any_match(renter_search, all_rows.join("\n"));
 
   Ok(view! {
     <div class="flex flex-col gap-4">
@@ -113,7 +216,10 @@ async fn record_fields(
                         } else {
                             "false"
                         })
-                        @click=$(|_e: Event| kind.set("electricity".to_owned()))
+                        @click=$(|_e: Event| {
+                            kind.set("electricity".to_owned());
+                            renter_id.set("".to_owned());
+                        })
                     >
                         icon(
                             data: iconify_icon!("lucide:zap"),
@@ -124,6 +230,100 @@ async fn record_fields(
                 </div>
             </div>
         }
+        // Nothing here is `required`: it would block the form for electricity. The
+        // dialog checks it.
+        <div class="flex flex-col gap-2" :hidden=$(kind.get() != "rent")>
+            <div class="flex items-baseline justify-between gap-3">
+                label(attrs: attributes! { for=(&renter_field_id) }, "Renter")
+                // The picked one, also when the search hides its row.
+                <span class="min-w-0 truncate text-xs text-muted-foreground">
+                    if allow_bare {
+                        <span :hidden=$(renter_id.get() != BARE_VALUE)>(BARE)</span>
+                    }
+                    for (option, text) in renters {
+                        let option = option.clone();
+                        <span :hidden=$(renter_id.get() != option)>(text)</span>
+                    }
+                </span>
+            </div>
+            <div
+                class="overflow-hidden rounded-lg border border-input bg-card shadow-xs dark:bg-input/30"
+            >
+                <div class="relative border-b">
+                    icon(
+                        data: iconify_icon!("lucide:search"),
+                        attrs: attributes! {
+                            class="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+                        }
+                    )
+                    // Enter is swallowed: it would submit the form.
+                    <input
+                        id=(&renter_field_id)
+                        type="search"
+                        class="h-9 w-full min-w-0 rounded-t-lg bg-transparent pr-2.5 pl-8 text-sm outline-none placeholder:text-muted-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:ring-inset"
+                        placeholder="Search name or room"
+                        autocomplete="off"
+                        :value=$(renter_search.get())
+                        @input=$(|e: Event| renter_search.set(e.target.value))
+                        @keydown=$(|e: Event| if e.key == "Enter" {
+                            e.prevent_default();
+                        })
+                    >
+                </div>
+                <div
+                    class="flex max-h-40 flex-col gap-0.5 overflow-y-auto p-1"
+                    role="group"
+                    aria-label="Renters"
+                >
+                    if allow_bare {
+                        renter_row(
+                            id: BARE_VALUE,
+                            text: BARE,
+                            renter_id: renter_id,
+                            search: renter_search
+                        )
+                    }
+                    #[key(option.clone())]
+                    for (option, text) in renters {
+                        renter_row(
+                            id: option,
+                            text: text,
+                            renter_id: renter_id,
+                            search: renter_search
+                        )
+                    }
+                    if renters.is_empty() {
+                        <p class="px-2.5 py-1.5 text-xs text-muted-foreground">
+                            "Add a renter on /rooms first. "
+                            <a
+                                href="/rooms?view=renters"
+                                class="font-medium text-primary underline underline-offset-4"
+                            >
+                                "Manage renters"
+                            </a>
+                        </p>
+                    } else {
+                        <p
+                            class="px-2.5 py-1.5 text-xs text-muted-foreground"
+                            :hidden=(some_match)
+                        >
+                            "No renters match"
+                        </p>
+                    }
+                </div>
+                if !renters.is_empty() {
+                    <div class="border-t px-3.5 py-1.5 text-xs text-muted-foreground">
+                        "Someone missing? "
+                        <a
+                            href="/rooms?view=renters"
+                            class="font-medium underline-offset-4 hover:text-foreground hover:underline"
+                        >
+                            "Manage renters"
+                        </a>
+                    </div>
+                }
+            </div>
+        </div>
         <div class="flex flex-col gap-2">
             label(attrs: attributes! { for=(&amount_id) }, "Amount")
             <div class="relative">
@@ -156,6 +356,7 @@ async fn record_fields(
                     attrs: attributes! {
                         id=(&month_id)
                         type="month"
+                        placeholder="YYYY-MM"
                         required=""
                         class="h-10"
                         :value=$(month.get())
@@ -177,6 +378,25 @@ async fn record_fields(
                 )
             </div>
         </div>
+        <div class="flex flex-col gap-2">
+            label(
+                attrs: attributes! { for=(&notes_id) },
+                "Notes"
+                <span class="font-normal text-muted-foreground">" (optional)"</span>
+            )
+            input(
+                attrs: attributes! {
+                    id=(&notes_id)
+                    type="text"
+                    maxlength=(&notes_max)
+                    placeholder="Optional note (e.g. partial, UPI, old bakaya)"
+                    autocomplete="off"
+                    class="h-10"
+                    :value=$(notes.get())
+                    @input=$(|e: Event| notes.set(e.target.value))
+                }
+            )
+        </div>
     </div>
 })
 }
@@ -189,6 +409,9 @@ async fn record_summary(
   date: &Signal<String>,
   month: &Signal<String>,
   amount: &Signal<String>,
+  renter_id: &Signal<String>,
+  notes: &Signal<String>,
+  renters: &[(String, String)],
 ) -> Result<impl View> {
   let month_label = month_text(month);
   Ok(view! {
@@ -224,6 +447,32 @@ async fn record_summary(
                 <span class="text-xs text-muted-foreground">"Paid on"</span>
                 <span class="font-medium tabular-nums">$(date.get())</span>
             </div>
+            <div
+                class="col-span-2 flex flex-col gap-0.5"
+                :hidden=$(kind.get() != "rent")
+            >
+                <span class="text-xs text-muted-foreground">"Renter"</span>
+                <span
+                    class="text-muted-foreground"
+                    :hidden=$(renter_id.get() != BARE_VALUE)
+                >
+                    "Unlinked (bare)"
+                </span>
+                // One per renter, all but the selected one hidden.
+                for (option, text) in renters {
+                    let option = option.clone();
+                    <span class="font-medium" :hidden=$(renter_id.get() != option)>
+                        (text)
+                    </span>
+                }
+            </div>
+            <div
+                class="col-span-2 flex min-w-0 flex-col gap-0.5"
+                :hidden=$(notes.get().trim().is_empty())
+            >
+                <span class="text-xs text-muted-foreground">"Notes"</span>
+                <span class="break-words">$(notes.get())</span>
+            </div>
         </div>
     </div>
 })
@@ -244,6 +493,13 @@ pub async fn record_dialog(
   date: &Signal<String>,
   month: &Signal<String>,
   amount: &Signal<String>,
+  renter_id: &Signal<String>,
+  renter_search: &Signal<String>,
+  notes: &Signal<String>,
+  /// `(id, label)` of each renter that can be picked (see [`renter_choices`]).
+  renters: &[(String, String)],
+  /// Whether a payment may stay without a renter (admins).
+  allow_bare: bool,
   show_kind: bool,
   #[into] header: Child<'_>,
   /// Content of the button that leads to the second step, and its attributes.
@@ -270,8 +526,23 @@ pub async fn record_dialog(
             :hidden=$(confirming.get())
             @submit=$(|e: Event| {
                 e.prevent_default();
-                error.set("".to_owned());
-                confirming.set(true);
+                let missing = if kind.get() == "rent" {
+                    renter_id.get().is_empty()
+                } else {
+                    false
+                };
+                if missing {
+                    error.set(
+                        if allow_bare {
+                            "Pick a renter or choose Unlinked (bare payment)".to_owned()
+                        } else {
+                            "Pick the renter for this payment".to_owned()
+                        },
+                    );
+                } else {
+                    error.set("".to_owned());
+                    confirming.set(true);
+                }
             })
         >
             record_fields(
@@ -280,11 +551,24 @@ pub async fn record_dialog(
                 date: date,
                 month: month,
                 amount: amount,
+                renter_id: renter_id,
+                renter_search: renter_search,
+                notes: notes,
+                renters: renters,
+                allow_bare: allow_bare,
                 show_kind: show_kind
             )
         </form>
         <div :hidden=$(!confirming.get())>
-            record_summary(kind: kind, date: date, month: month, amount: amount)
+            record_summary(
+                kind: kind,
+                date: date,
+                month: month,
+                amount: amount,
+                renter_id: renter_id,
+                notes: notes,
+                renters: renters
+            )
         </div>
         (child)
         form_error(error: error)
@@ -337,6 +621,13 @@ pub async fn add_record(
   let today = today();
   let today_s = today.format("%Y-%m-%d").to_string();
   let month_s = default_month(today);
+  let renters = records::renter_options(&context::<AppState>(cx).db)
+    .await
+    .unwrap_or_else(|e| {
+      eprintln!("loading renters failed: {e}");
+      Vec::new()
+    });
+  let renters = renter_choices(&renters);
 
   let open = signal(cx, || false);
   let confirming = signal(cx, || false);
@@ -352,26 +643,34 @@ pub async fn add_record(
     signal(cx, move || m)
   };
   let amount = signal(cx, String::new);
+  let renter_id = signal(cx, String::new);
+  let renter_search = signal(cx, String::new);
+  let notes = signal(cx, String::new);
 
   Ok(view! {
     button(
-        size: ButtonSize::Icon,
+        size: ButtonSize::Md,
         attrs: attributes! {
             type="button"
             aria-label="Add payment"
             title="Add payment"
-            class="brand-gradient shrink-0 self-center rounded-lg border-0 shadow-sm transition-[filter,box-shadow] hover:shadow-lg hover:brightness-110"
+            class="brand-gradient self-center border-0 shadow-sm transition-[filter,box-shadow] hover:shadow-lg hover:brightness-110 max-sm:gap-1.5 max-sm:px-3"
             @click=$(|_e: Event| {
                 kind.set("rent".to_owned());
                 date.set(today_s.clone());
                 month.set(month_s.clone());
                 amount.set("".to_owned());
+                renter_id.set("".to_owned());
+                renter_search.set("".to_owned());
+                notes.set("".to_owned());
                 error.set("".to_owned());
                 confirming.set(false);
                 open.set(true);
             })
         },
         icon(data: iconify_icon!("lucide:plus"), attrs: attributes! { class="size-4" })
+        <span class="sm:hidden">"Add"</span>
+        <span class="max-sm:hidden">"Add payment"</span>
     )
 
     let confirming = &confirming;
@@ -385,6 +684,11 @@ pub async fn add_record(
         date: &date,
         month: &month,
         amount: &amount,
+        renter_id: &renter_id,
+        renter_search: &renter_search,
+        notes: &notes,
+        renters: &renters,
+        allow_bare: is_admin,
         show_kind: is_admin,
         header: view! {
             <div class="flex items-center gap-3">
@@ -415,7 +719,18 @@ pub async fn add_record(
         submit: attributes! {
             @click=(submit!(
                   (open, saving, toast, version)
-                  add_record_proc(kind.get(), date.get(), month.get(), amount.get());
+                  add_record_proc(
+                      kind.get(),
+                      date.get(),
+                      month.get(),
+                      amount.get(),
+                      if renter_id.get() == BARE_VALUE {
+                          "".to_owned()
+                      } else {
+                          renter_id.get()
+                      },
+                      notes.get()
+                  );
                   ok "Payment added";
                   error error;
                   always { confirming.set(false); }

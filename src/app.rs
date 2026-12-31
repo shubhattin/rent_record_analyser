@@ -4,10 +4,12 @@
 //! - `/login`: sign-in / no-access screen ([`login`])
 //! - `/rooms`: rooms, renters and documents ([`rooms`])
 //! - `/users`: manage user access, admins only ([`users`])
+//! - `/audit`: who changed what, admins only ([`audit`])
 //!
 //! Form routes (`/api/auth/*`, `/api/theme`), shards and procedures live in
 //! [`crate::features`] / [`crate::views`] and are registered by `.discover()`.
 
+pub mod audit;
 pub mod login;
 pub mod rooms;
 pub mod users;
@@ -20,7 +22,10 @@ use topcoat::{
   asset::{AssetBundle, RouterBuilderAssetExt, asset},
   context::Cx,
   cookie::CookieLayer,
-  router::{Router, RouterBuilderDiscoverExt, Slot, error::redirect, layout, module_router, page},
+  router::{
+    Router, RouterBuilderDiscoverExt, Slot, error::redirect, layout, module_router, page,
+    query_params,
+  },
   runtime::RuntimeLayer,
   tailwind,
   view::{View, view},
@@ -30,7 +35,7 @@ use crate::features::auth::{Gate, gate};
 use crate::features::theme::theme;
 use crate::state::AppState;
 use crate::utils::config::EnvConfig;
-use crate::views::home::home_view;
+use crate::views::home::{TABS, home_view};
 
 /// Where the Topcoat asset bundle (CSS, runtime script) lives at runtime.
 pub enum AssetSource {
@@ -131,11 +136,25 @@ async fn root(cx: &Cx, slot: Slot<'_>) -> Result<impl View> {
 })
 }
 
-/// `/`: the ledger. Without access it sends the browser to `/login`.
+#[query_params]
+pub struct HomeQuery {
+  /// Initially selected tab, one of [`TABS`].
+  tab: Option<String>,
+}
+
+/// `/`: the ledger. Without access it sends the browser to `/login`; an unknown
+/// `tab` goes to the first one.
 #[page]
 pub async fn home(cx: &Cx) -> Result<impl View> {
   let Gate::Allowed(viewer) = gate(cx).await? else {
     return Err(redirect("/login").into());
   };
-  Ok(view! { home_view(viewer: viewer) })
+  let tab = match query_params::<HomeQuery>(cx) {
+    Ok(q) => q.tab.as_deref().unwrap_or("monthly"),
+    Err(_) => return Err(redirect("/?tab=monthly").into()),
+  };
+  if !TABS.iter().any(|(value, _, _)| *value == tab) {
+    return Err(redirect("/?tab=monthly").into());
+  }
+  Ok(view! { home_view(viewer: viewer, initial_tab: tab) })
 }

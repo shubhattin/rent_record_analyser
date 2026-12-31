@@ -50,6 +50,10 @@ pub struct Model {
   #[sea_orm(column_type = "Text")]
   pub user_id: String,
   pub rent_type: RentType,
+  /// Who paid (`None`: not linked to a renter; always `None` for electricity).
+  pub renter_id: Option<i32>,
+  #[sea_orm(column_type = "Text", nullable)]
+  pub notes: Option<String>,
   pub created_at: DateTimeWithTimeZone,
   pub updated_at: DateTimeWithTimeZone,
 }
