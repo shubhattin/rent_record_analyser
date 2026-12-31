@@ -10,6 +10,7 @@ use sea_orm::{
   QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
   sea_query::{Expr, ExprTrait, Query},
 };
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::entities::rent_data::{self, RentType};
@@ -47,11 +48,29 @@ pub struct Record {
   pub month: String,
   pub rent_type: RentType,
   pub user_id: String,
-  /// Added by a non-admin and not approved yet.
+  /// Added or edited by a non-admin and not approved yet.
   pub pending: bool,
+  /// What the pending review is about (`None` once approved).
+  pub review: Option<Review>,
+  /// Changes whenever the record does (see [`stamp`]): approve and reject send
+  /// it back so they act on the values the admin saw.
+  pub stamp: String,
   /// Who paid; `None` for electricity and for payments not linked to a renter.
   pub renter_id: Option<i32>,
   pub notes: Option<String>,
+}
+
+/// A pending review of a record: a new payment, or an edit of an approved one.
+#[derive(Clone, Debug)]
+pub struct Review {
+  /// An adder changed an approved payment (`previous` holds the approved values).
+  pub edit: bool,
+  /// Who added or edited it (`None` on requests from before this was tracked).
+  pub requested_by: Option<String>,
+  /// The approved values an edit replaced.
+  pub previous: Option<Snapshot>,
+  /// See [`rejectable`].
+  pub rejectable: bool,
 }
 
 impl Record {
@@ -147,22 +166,32 @@ async fn with_pending(
   rows: Vec<rent_data::Model>,
 ) -> Result<Vec<Record>, DbErr> {
   let ids: Vec<i32> = rows.iter().map(|r| r.id).collect();
-  let pending: HashSet<i32> = if ids.is_empty() {
-    HashSet::new()
+  let mut reviews: HashMap<i32, Review> = if ids.is_empty() {
+    HashMap::new()
   } else {
     verification_requests::Entity::find()
       .filter(verification_requests::Column::Id.is_in(ids))
       .all(db)
       .await?
       .into_iter()
-      .map(|v| v.id)
+      .map(|v| {
+        let review = Review {
+          rejectable: rejectable(&v),
+          edit: v.kind == verification_requests::KIND_EDIT,
+          requested_by: v.requested_by,
+          previous: v.previous.and_then(|p| serde_json::from_value(p).ok()),
+        };
+        (v.id, review)
+      })
       .collect()
   };
   Ok(
     rows
       .into_iter()
       .map(|r| Record {
-        pending: pending.contains(&r.id),
+        review: reviews.remove(&r.id),
+        pending: false,
+        stamp: stamp(&r),
         id: r.id,
         amount: r.amount,
         date: r.date,
@@ -171,6 +200,10 @@ async fn with_pending(
         user_id: r.user_id,
         renter_id: r.renter_id,
         notes: r.notes,
+      })
+      .map(|mut r| {
+        r.pending = r.review.is_some();
+        r
       })
       .collect(),
   )
@@ -576,7 +609,8 @@ impl RecordInput {
     if rent_type == RentType::Electricity && renter_id.is_some() {
       return Err("Electricity records cannot be linked to a renter".to_owned());
     }
-    let notes = self.notes.trim();
+    // One line: a note is shown inline (and in the approval comparison).
+    let notes = self.notes.split_whitespace().collect::<Vec<_>>().join(" ");
     if notes.chars().count() > NOTES_MAX {
       return Err(format!("Notes can be at most {NOTES_MAX} characters"));
     }
@@ -586,12 +620,32 @@ impl RecordInput {
       month: format!("{year:04}-{month:02}"),
       amount,
       renter_id,
-      notes: (!notes.is_empty()).then(|| notes.to_owned()),
+      notes: (!notes.is_empty()).then_some(notes),
     })
   }
 }
 
 const MISSING: &str = "This record no longer exists";
+const NOT_OWN: &str = "You can only edit payments you added";
+const NOT_PENDING: &str = "This payment is not awaiting approval";
+const CHANGED: &str = "This payment changed since you opened it; review it again";
+
+/// A record's change token: its `updated_at`, in microseconds.
+pub fn stamp(row: &rent_data::Model) -> String {
+  row.updated_at.timestamp_micros().to_string()
+}
+
+/// Record `id`, locked until the transaction ends. Every write locks the record
+/// before its verification request, so concurrent ones queue up (no deadlocks,
+/// and none acts on values another is changing).
+async fn locked(db: &impl ConnectionTrait, id: i32) -> Result<rent_data::Model, String> {
+  rent_data::Entity::find_by_id(id)
+    .lock_exclusive()
+    .one(db)
+    .await
+    .map_err(db_error("find record"))?
+    .ok_or_else(|| MISSING.to_owned())
+}
 const RENTER_MISSING: &str = "Selected renter no longer exists";
 const RENTER_REQUIRED: &str = "Pick the renter for this payment";
 
@@ -623,17 +677,120 @@ fn audit_summary(verb: &str, row: &rent_data::Model, renter: Option<&str>) -> St
   )
 }
 
-/// The fields of a record that users enter, for the audit log.
+/// The fields of a record that users enter: in the audit log, and the approved
+/// values an adder's edit replaced (`verification_requests.previous`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Snapshot {
+  pub amount: i32,
+  /// `YYYY-MM-DD`.
+  pub date: String,
+  /// `YYYY-MM`.
+  pub month: String,
+  /// `rent` / `electricity`.
+  pub rent_type: String,
+  pub renter_id: Option<i32>,
+  /// The renter's name when the snapshot was taken.
+  pub renter_name: Option<String>,
+  pub notes: Option<String>,
+}
+
+impl Snapshot {
+  fn of(row: &rent_data::Model, renter: Option<&str>) -> Self {
+    Self {
+      amount: row.amount,
+      date: row.date.to_string(),
+      month: row.month.trim().to_owned(),
+      rent_type: row.rent_type.slug().to_owned(),
+      renter_id: row.renter_id,
+      renter_name: renter.map(str::to_owned),
+      notes: row.notes.clone(),
+    }
+  }
+
+  fn json(&self) -> Value {
+    serde_json::to_value(self).unwrap_or(Value::Null)
+  }
+}
+
 fn snapshot(row: &rent_data::Model, renter: Option<&str>) -> Value {
-  json!({
-    "amount": row.amount,
-    "date": row.date.to_string(),
-    "month": row.month.trim(),
-    "rent_type": row.rent_type.slug(),
-    "renter_id": row.renter_id,
-    "renter_name": renter,
-    "notes": row.notes,
-  })
+  Snapshot::of(row, renter).json()
+}
+
+/// One field an edit changed, as the admin compares them: `(field, before, after)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+  pub field: &'static str,
+  pub before: String,
+  pub after: String,
+}
+
+/// The fields of `current` that differ from the approved `previous` values, in
+/// display form. `renter_before` / `renter_now` are the renters' current names
+/// (the snapshot's name is used when the earlier renter's is not given).
+pub fn review_changes(
+  previous: &Snapshot,
+  current: &Record,
+  renter_before: Option<&str>,
+  renter_now: Option<&str>,
+) -> Vec<Change> {
+  let kind = |slug: &str| match slug {
+    "electricity" => "Electricity".to_owned(),
+    "rent" => "Rent".to_owned(),
+    other => other.to_owned(),
+  };
+  let day = |raw: &str| {
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+      .map(date_label)
+      .unwrap_or_else(|_| raw.to_owned())
+  };
+  let text = |value: Option<&str>| value.map_or_else(|| "—".to_owned(), str::to_owned);
+  let renter_label = |id: Option<i32>, name: Option<&str>| match id {
+    None => "—".to_owned(),
+    Some(_) => name.unwrap_or("Unknown").to_owned(),
+  };
+  let mut changes = Vec::new();
+  let mut push = |field, before: String, after: String| {
+    if before != after {
+      changes.push(Change {
+        field,
+        before,
+        after,
+      });
+    }
+  };
+  push(
+    "Type",
+    kind(&previous.rent_type),
+    kind(current.rent_type.slug()),
+  );
+  push(
+    "Amount",
+    inr(previous.amount.into()),
+    inr(current.amount.into()),
+  );
+  push("Paid on", day(&previous.date), date_label(current.date));
+  push(
+    "For month",
+    month_label(&previous.month),
+    month_label(&current.month),
+  );
+  if previous.renter_id != current.renter_id {
+    push(
+      "Renter",
+      renter_label(
+        previous.renter_id,
+        renter_before.or(previous.renter_name.as_deref()),
+      ),
+      renter_label(current.renter_id, renter_now),
+    );
+  }
+  push(
+    "Notes",
+    text(previous.notes.as_deref()),
+    text(current.notes.as_deref()),
+  );
+  changes
 }
 
 /// Name of the renter `id`, who must exist.
@@ -708,6 +865,10 @@ pub async fn create(
   if !is_admin {
     verification_requests::ActiveModel {
       id: Set(created.id),
+      kind: Set(verification_requests::KIND_NEW.to_owned()),
+      requested_by: Set(Some(actor.user_id.to_owned())),
+      previous: Set(None),
+      requested_at: Set(now()),
     }
     .insert(&txn)
     .await
@@ -722,9 +883,11 @@ pub async fn create(
 }
 
 /// Update every field of record `id`. Admins edit anything and the approval
-/// status is kept. Adders edit rent records linked to a renter only; an approved
-/// record they change goes back to awaiting approval. Saving without a change
-/// does nothing. Returns a short description for the toast.
+/// status is kept. Adders edit only rent records they added that are linked to a
+/// renter; an approved record they change goes back to awaiting approval, with
+/// its approved values kept for the admin to compare (or put back with
+/// [`reject`]). Saving without a change does nothing. Returns a short
+/// description for the toast.
 pub async fn update(
   db: &DatabaseConnection,
   id: i32,
@@ -734,8 +897,11 @@ pub async fn update(
 ) -> Result<String, String> {
   let valid = input.validate()?;
   let txn = db.begin().await.map_err(db_error("begin"))?;
-  let existing = by_id::<rent_data::Entity>(&txn, id, MISSING).await?;
+  let existing = locked(&txn, id).await?;
   if !is_admin {
+    if existing.user_id != actor.user_id {
+      return Err(NOT_OWN.to_owned());
+    }
     if existing.rent_type != RentType::Rent {
       return Err("Only admins can edit electricity records".to_owned());
     }
@@ -763,7 +929,7 @@ pub async fn update(
   }
   let before = {
     let renter = renter_name(&txn, existing.renter_id).await?;
-    snapshot(&existing, renter.as_deref())
+    Snapshot::of(&existing, renter.as_deref())
   };
   let mut active: rent_data::ActiveModel = existing.into();
   active.amount = Set(valid.amount);
@@ -784,15 +950,21 @@ pub async fn update(
       .await
       .map_err(db_error("find verification request"))?;
     if pending.is_none() {
-      verification_requests::ActiveModel { id: Set(id) }
-        .insert(&txn)
-        .await
-        .map_err(db_error("insert verification request"))?;
+      verification_requests::ActiveModel {
+        id: Set(id),
+        kind: Set(verification_requests::KIND_EDIT.to_owned()),
+        requested_by: Set(Some(actor.user_id.to_owned())),
+        previous: Set(Some(before.json())),
+        requested_at: Set(now()),
+      }
+      .insert(&txn)
+      .await
+      .map_err(db_error("insert verification request"))?;
       reopened = true;
     }
   }
   let details = json!({
-    "before": before,
+    "before": before.json(),
     "after": snapshot(&updated, renter),
     "reopened_verification": reopened,
   });
@@ -809,7 +981,7 @@ pub async fn update(
 /// Delete record `id` (its verification request goes with it).
 pub async fn delete(db: &DatabaseConnection, id: i32, actor: Actor<'_>) -> Result<String, String> {
   let txn = db.begin().await.map_err(db_error("begin"))?;
-  let existing = by_id::<rent_data::Entity>(&txn, id, MISSING).await?;
+  let existing = locked(&txn, id).await?;
   let renter = renter_name(&txn, existing.renter_id).await?;
   let renter = renter.as_deref();
   let deleted = rent_data::Entity::delete_by_id(id)
@@ -829,30 +1001,169 @@ pub async fn delete(db: &DatabaseConnection, id: i32, actor: Actor<'_>) -> Resul
   Ok(describe(existing.amount, &existing.month, renter))
 }
 
-/// Approve record `id` (remove its verification request). Nothing is logged if
-/// it was approved already.
-pub async fn approve(db: &DatabaseConnection, id: i32, actor: Actor<'_>) -> Result<String, String> {
+/// Approve record `id` (remove its verification request), as long as it is
+/// unchanged since the admin saw it (`seen` = its [`stamp`] then). Nothing is
+/// logged if it was approved already.
+pub async fn approve(
+  db: &DatabaseConnection,
+  id: i32,
+  seen: &str,
+  actor: Actor<'_>,
+) -> Result<String, String> {
   let txn = db.begin().await.map_err(db_error("begin"))?;
-  let existing = by_id::<rent_data::Entity>(&txn, id, MISSING).await?;
+  let existing = locked(&txn, id).await?;
+  if stamp(&existing) != seen {
+    return Err(CHANGED.to_owned());
+  }
   let renter = renter_name(&txn, existing.renter_id).await?;
   let renter = renter.as_deref();
+  let request = verification_requests::Entity::find_by_id(id)
+    .lock_exclusive()
+    .one(&txn)
+    .await
+    .map_err(db_error("find verification request"))?;
   let approved = verification_requests::Entity::delete_by_id(id)
     .exec(&txn)
     .await
     .map_err(db_error("approve record"))?;
-  if approved.rows_affected > 0 {
+  if let (true, Some(request)) = (approved.rows_affected > 0, request) {
     let details = json!({
       "amount": existing.amount,
       "month": existing.month.trim(),
       "date": existing.date.to_string(),
       "renter_id": existing.renter_id,
       "renter_name": renter,
+      "kind": request.kind,
+      "requested_by": request.requested_by,
+      "previous": request.previous,
     });
     let logged = audit_summary("Approved", &existing, renter);
     log(&txn, actor, "record.approve", id, &logged, details).await?;
   }
   txn.commit().await.map_err(db_error("commit"))?;
   Ok(describe(existing.amount, &existing.month, renter))
+}
+
+const UNTRACKED: &str = "This request is from before edits were tracked, so it may be an edit \
+                         of an approved payment. Use Edit or Delete instead";
+
+/// Whether [`reject`] can handle this request: an edit with its approved values,
+/// or a new payment known to be one (requests from before kinds were tracked
+/// default to `new` without `requested_by`, though some were edits).
+pub fn rejectable(request: &verification_requests::Model) -> bool {
+  if request.kind == verification_requests::KIND_EDIT {
+    request.previous.is_some()
+  } else {
+    request.requested_by.is_some()
+  }
+}
+
+/// Turn down the pending review of record `id`. A new payment is deleted; an
+/// edit is undone: the approved values it replaced are put back and the record
+/// counts as approved again. Like [`approve`], only while the record is
+/// unchanged since the admin saw it (`seen`). Requests from before kinds were
+/// tracked (`requested_by` unset) may be edits, so they are never deleted here.
+/// Returns a short description for the toast.
+pub async fn reject(
+  db: &DatabaseConnection,
+  id: i32,
+  seen: &str,
+  actor: Actor<'_>,
+) -> Result<String, String> {
+  let txn = db.begin().await.map_err(db_error("begin"))?;
+  let existing = locked(&txn, id).await?;
+  if stamp(&existing) != seen {
+    return Err(CHANGED.to_owned());
+  }
+  let request = verification_requests::Entity::find_by_id(id)
+    .lock_exclusive()
+    .one(&txn)
+    .await
+    .map_err(db_error("find verification request"))?
+    .ok_or_else(|| NOT_PENDING.to_owned())?;
+  let edit = request.kind == verification_requests::KIND_EDIT;
+  if !rejectable(&request) {
+    return Err(UNTRACKED.to_owned());
+  }
+  let renter = renter_name(&txn, existing.renter_id).await?;
+  let current = Snapshot::of(&existing, renter.as_deref());
+  if !edit {
+    rent_data::Entity::delete_by_id(id)
+      .exec(&txn)
+      .await
+      .map_err(db_error("delete record"))?;
+    let details = json!({
+      "kind": request.kind,
+      "requested_by": request.requested_by,
+      "deleted": current.json(),
+    });
+    let logged = audit_summary("Rejected new", &existing, renter.as_deref());
+    log(&txn, actor, "record.reject", id, &logged, details).await?;
+    txn.commit().await.map_err(db_error("commit"))?;
+    return Ok(format!(
+      "Deleted {}",
+      describe(existing.amount, &existing.month, renter.as_deref())
+    ));
+  }
+  let corrupt = || {
+    "The approved values of this payment are missing; edit the payment, then approve it".to_owned()
+  };
+  let previous: Snapshot = request
+    .previous
+    .clone()
+    .and_then(|p| serde_json::from_value(p).ok())
+    .ok_or_else(corrupt)?;
+  let rent_type = RentType::parse(&previous.rent_type).ok_or_else(corrupt)?;
+  let date = NaiveDate::parse_from_str(&previous.date, "%Y-%m-%d").map_err(|_| corrupt())?;
+  parse_month(&previous.month).ok_or_else(corrupt)?;
+  let renter_before = match previous.renter_id {
+    Some(rid) => Some(
+      renters::Entity::find_by_id(rid)
+        .one(&txn)
+        .await
+        .map_err(db_error("find renter"))?
+        .ok_or_else(|| {
+          "The renter this payment was linked to before no longer exists; edit the payment, \
+           then approve it"
+            .to_owned()
+        })?
+        .name,
+    ),
+    None => None,
+  };
+  let mut active: rent_data::ActiveModel = existing.into();
+  active.amount = Set(previous.amount);
+  active.date = Set(date);
+  active.month = Set(previous.month.clone());
+  active.rent_type = Set(rent_type);
+  active.renter_id = Set(previous.renter_id);
+  active.notes = Set(previous.notes.clone());
+  active.updated_at = Set(now());
+  let restored = active
+    .update(&txn)
+    .await
+    .map_err(db_error("restore record"))?;
+  verification_requests::Entity::delete_by_id(id)
+    .exec(&txn)
+    .await
+    .map_err(db_error("delete verification request"))?;
+  let details = json!({
+    "kind": request.kind,
+    "requested_by": request.requested_by,
+    "before": current.json(),
+    "after": snapshot(&restored, renter_before.as_deref()),
+  });
+  let logged = audit_summary(
+    "Rejected edit, restored",
+    &restored,
+    renter_before.as_deref(),
+  );
+  log(&txn, actor, "record.reject", id, &logged, details).await?;
+  txn.commit().await.map_err(db_error("commit"))?;
+  Ok(format!(
+    "Put back {}",
+    describe(restored.amount, &restored.month, renter_before.as_deref())
+  ))
 }
 
 #[cfg(test)]
@@ -1056,6 +1367,110 @@ mod tests {
     );
   }
 
+  fn record(amount: i32, month: &str, renter_id: Option<i32>, notes: Option<&str>) -> Record {
+    Record {
+      id: 1,
+      amount,
+      date: NaiveDate::from_ymd_opt(2027, 1, 5).unwrap(),
+      month: month.into(),
+      rent_type: RentType::Rent,
+      user_id: "u".into(),
+      pending: true,
+      review: None,
+      stamp: String::new(),
+      renter_id,
+      notes: notes.map(str::to_owned),
+    }
+  }
+
+  fn approved() -> Snapshot {
+    Snapshot {
+      amount: 5000,
+      date: "2027-01-05".into(),
+      month: "2026-12".into(),
+      rent_type: "rent".into(),
+      renter_id: Some(7),
+      renter_name: Some("Ravi".into()),
+      notes: None,
+    }
+  }
+
+  #[test]
+  fn review_changes_lists_only_what_changed() {
+    let same = record(5000, "2026-12", Some(7), None);
+    assert!(review_changes(&approved(), &same, Some("Ravi"), Some("Ravi")).is_empty());
+
+    let edited = record(4500, "2026-11", Some(8), Some("partial"));
+    let changes = review_changes(&approved(), &edited, None, Some("Sita"));
+    let fields: Vec<_> = changes.iter().map(|c| c.field).collect();
+    assert_eq!(fields, ["Amount", "For month", "Renter", "Notes"]);
+    assert_eq!(
+      changes[0],
+      Change {
+        field: "Amount",
+        before: "₹5,000".into(),
+        after: "₹4,500".into(),
+      }
+    );
+    assert_eq!(changes[1].before, "December 2026");
+    // The snapshot's name stands in when the earlier renter's isn't given.
+    assert_eq!(
+      (changes[2].before.as_str(), changes[2].after.as_str()),
+      ("Ravi", "Sita")
+    );
+    assert_eq!(
+      (changes[3].before.as_str(), changes[3].after.as_str()),
+      ("—", "partial")
+    );
+  }
+
+  #[test]
+  fn only_tracked_requests_are_rejectable() {
+    let request =
+      |kind: &str, by: Option<&str>, previous: Option<Value>| verification_requests::Model {
+        id: 1,
+        kind: kind.into(),
+        requested_by: by.map(str::to_owned),
+        previous,
+        requested_at: now(),
+      };
+    assert!(rejectable(&request("new", Some("u"), None)));
+    assert!(rejectable(&request(
+      "edit",
+      Some("u"),
+      Some(approved().json())
+    )));
+    // From before kinds were tracked: may be an edit, so never deleted.
+    assert!(!rejectable(&request("new", None, None)));
+    assert!(!rejectable(&request("edit", Some("u"), None)));
+  }
+
+  #[test]
+  fn notes_are_kept_on_one_line() {
+    let input = RecordInput {
+      rent_type: "rent".into(),
+      date: "2027-01-05".into(),
+      month: "2026-12".into(),
+      amount: "5000".into(),
+      renter_id: "7".into(),
+      notes: "  part\nAmount: ₹5,000 →\t ₹5,000 ".into(),
+    };
+    assert_eq!(
+      input.validate().unwrap().notes.as_deref(),
+      Some("part Amount: ₹5,000 → ₹5,000")
+    );
+  }
+
+  #[test]
+  fn snapshot_round_trips_and_keeps_the_audit_shape() {
+    let value = approved().json();
+    assert_eq!(value["amount"], 5000);
+    assert_eq!(value["rent_type"], "rent");
+    assert_eq!(value["renter_name"], "Ravi");
+    let back: Snapshot = serde_json::from_value(value).unwrap();
+    assert_eq!(back, approved());
+  }
+
   #[test]
   fn parses_status() {
     assert_eq!(Status::parse("approved"), Status::Approved);
@@ -1074,6 +1489,8 @@ mod tests {
       rent_type: kind,
       user_id: "u".into(),
       pending: false,
+      review: None,
+      stamp: String::new(),
       renter_id: None,
       notes: None,
     };
