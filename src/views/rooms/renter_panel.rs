@@ -14,34 +14,40 @@ use topcoat::{
   view::{View, ViewExt, attributes, element_id, view},
 };
 
-use crate::components::alert_dialog::alert_dialog;
+use crate::components::app_header::initials;
 use crate::components::button::{ButtonSize, ButtonVariant, button, button_variants};
-use crate::components::dialog::{
-  dialog, dialog_content, dialog_description, dialog_footer, dialog_header, dialog_title,
-};
 use crate::components::dropdown_menu::{
   dropdown_menu, dropdown_menu_content, dropdown_menu_item, dropdown_menu_separator,
   dropdown_menu_trigger,
 };
 use crate::components::empty::empty;
 use crate::components::floating::FloatingAlign;
-use crate::components::label::label;
+use crate::components::form_dialog::{Tone, form_dialog, submit};
 use crate::components::toast::Toast;
 use crate::entities::renter_documents::DocumentType;
 use crate::features::auth::{require_access, require_adder, user_names};
-use crate::features::records::{inr, today};
+use crate::features::records::{date_label, inr, today};
 use crate::features::rooms::{
-  self, ActivityScope, DocumentInput, RenterInput, current_age, date_label, document_title,
-  period_label,
+  self, ActivityScope, DocumentInput, RenterInput, current_age, document_title, period_label,
 };
 use crate::state::AppState;
 use crate::views::rooms::activity::activity_list;
 use crate::views::rooms::widgets::{
-  SELECT, busy_icon, date_value, form_error, initials, notes_field, num_value, text_field,
-  upload_button,
+  Answer, date_value, num_value, renter_fields, select_field, text_field, upload_button,
 };
 
-type Answer = std::result::Result<String, String>;
+/// After a delete: remove the files it left behind from storage.
+async fn delete_files(
+  cx: &Cx,
+  deleted: std::result::Result<(String, Vec<String>), String>,
+) -> Answer {
+  let (summary, keys) = deleted?;
+  let state = context::<AppState>(cx);
+  if let Some(storage) = &state.config.storage {
+    storage.delete_all(&state.http, &keys).await;
+  }
+  Ok(summary)
+}
 
 #[procedure]
 async fn update_renter_proc(
@@ -68,18 +74,9 @@ async fn update_renter_proc(
 #[procedure]
 async fn delete_renter_proc(cx: &Cx, id: i32) -> Result<Answer> {
   let viewer = require_adder(cx).await?;
-  let state = context::<AppState>(cx);
-  Ok(
-    match rooms::delete_renter(&state.db, &viewer.user.id, id).await {
-      Ok((summary, keys)) => {
-        if let Some(storage) = &state.config.storage {
-          storage.delete_all(&state.http, &keys).await;
-        }
-        Ok(summary)
-      }
-      Err(e) => Err(e),
-    },
-  )
+  let db = &context::<AppState>(cx).db;
+  let deleted = rooms::delete_renter(db, &viewer.user.id, id).await;
+  Ok(delete_files(cx, deleted).await)
 }
 
 #[procedure]
@@ -100,42 +97,24 @@ async fn add_document_proc(
   Ok(
     rooms::add_document(db, &viewer.user.id, renter_id, &input)
       .await
-      .map(|(_, summary)| format!("{summary}. Now add its photos or PDF.")),
+      .map(|summary| format!("{summary}. Now add its photos or PDF.")),
   )
 }
 
 #[procedure]
 async fn delete_document_proc(cx: &Cx, id: i32) -> Result<Answer> {
   let viewer = require_adder(cx).await?;
-  let state = context::<AppState>(cx);
-  Ok(
-    match rooms::delete_document(&state.db, &viewer.user.id, id).await {
-      Ok((summary, keys)) => {
-        if let Some(storage) = &state.config.storage {
-          storage.delete_all(&state.http, &keys).await;
-        }
-        Ok(summary)
-      }
-      Err(e) => Err(e),
-    },
-  )
+  let db = &context::<AppState>(cx).db;
+  let deleted = rooms::delete_document(db, &viewer.user.id, id).await;
+  Ok(delete_files(cx, deleted).await)
 }
 
 #[procedure]
 async fn delete_file_proc(cx: &Cx, id: i32) -> Result<Answer> {
   let viewer = require_adder(cx).await?;
-  let state = context::<AppState>(cx);
-  Ok(
-    match rooms::delete_file(&state.db, &viewer.user.id, id).await {
-      Ok((summary, key)) => {
-        if let Some(storage) = &state.config.storage {
-          storage.delete_all(&state.http, &[key]).await;
-        }
-        Ok(summary)
-      }
-      Err(e) => Err(e),
-    },
-  )
+  let db = &context::<AppState>(cx).db;
+  let deleted = rooms::delete_file(db, &viewer.user.id, id).await;
+  Ok(delete_files(cx, deleted).await)
 }
 
 fn name_of(names: &HashMap<String, String>, user_id: &str) -> String {
@@ -315,9 +294,9 @@ pub async fn renter_panel(
   let notes_v = renter.notes.clone().unwrap_or_default();
   let delete_name = renter.name.clone();
   let menu = element_id(cx);
-  let doc_types: Vec<(String, &str)> = DocumentType::ALL
+  let doc_types: Vec<(String, String)> = DocumentType::ALL
     .iter()
-    .map(|t| (t.slug().to_owned(), t.label()))
+    .map(|t| (t.slug().to_owned(), t.label().to_owned()))
     .collect();
 
   Ok(view! {
@@ -697,447 +676,172 @@ pub async fn renter_panel(
         </section>
     </div>
 
+    // Borrowed: the nested `view!`s would move them.
+    let (dd_title, df_title) = (&dd_title, &df_title);
+
     // ---------------- Edit details ----------------
-    dialog(
-        open: $(e_open.get()),
-        attrs: attributes! {
-            id="renter-edit-dialog"
-            aria-labelledby="renter-edit-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !e_saving.get() {
-                    e_open.set(false);
-                }
-            })
-            @click=$(|e: Event| if e.target.id == "renter-edit-dialog" {
-                if !e_saving.get() {
-                    e_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "renter-edit-dialog",
+        open: &e_open,
+        saving: &e_saving,
+        error: Some(&e_error),
+        wide: true,
+        title: view! { "Edit details" },
+        description: view! {
+            "Only the name is needed. With a date of birth the age is worked out from it."
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-lg" },
-            dialog_header(
-                dialog_title(
-                    attrs: attributes! { id="renter-edit-title" },
-                    "Edit details"
-                )
-                dialog_description(
-                    "Only the name is needed. With a date of birth the age is worked out from it."
-                )
-            )
-            <div class="flex flex-col gap-4">
-                <div class="grid gap-3 sm:grid-cols-2">
-                    text_field(
-                        id: "renter-edit-name",
-                        title: "Name",
-                        value: &e_name,
-                        required: true
-                    )
-                    text_field(
-                        id: "renter-edit-phone",
-                        title: "Phone",
-                        value: &e_phone,
-                        kind: Some("tel")
-                    )
-                    text_field(
-                        id: "renter-edit-dob",
-                        title: "Date of birth",
-                        value: &e_dob,
-                        kind: Some("date")
-                    )
-                    text_field(
-                        id: "renter-edit-age",
-                        title: "Age",
-                        value: &e_age,
-                        kind: Some("number"),
-                        hint: Some("If the date of birth isn't known")
-                    )
-                </div>
-                notes_field(id: "renter-edit-notes", value: &e_notes)
-            </div>
-            form_error(error: &e_error)
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(e_saving.get())
-                        @click=$(|_e: Event| e_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(e_saving.get())
-                        @click=$(async |_e: Event| {
-                            e_saving.set(true);
-                            let result = update_renter_proc(
-                                id,
-                                e_name.get(),
-                                e_phone.get(),
-                                e_dob.get(),
-                                e_age.get(),
-                                e_notes.get(),
-                            ).await;
-                            e_saving.set(false);
-                            if result.is_ok() {
-                                e_open.set(false);
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "Renter updated".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                version.increment();
-                            } else {
-                                e_error.set(result.unwrap_err());
-                            }
-                        })
-                    },
-                    busy_icon(busy: &e_saving, glyph: iconify_icon!("lucide:check"))
-                    "Save"
-                )
-            )
+        submit_text: "Save",
+        glyph: Some(iconify_icon!("lucide:check")),
+        submit: attributes! {
+            @click=(submit!(
+                (e_open, e_saving, toast, version)
+                update_renter_proc(
+                    id,
+                    e_name.get(),
+                    e_phone.get(),
+                    e_dob.get(),
+                    e_age.get(),
+                    e_notes.get()
+                );
+                ok "Renter updated";
+                error e_error
+            ))
+        },
+        renter_fields(
+            prefix: "renter-edit",
+            name: &e_name,
+            phone: &e_phone,
+            dob: &e_dob,
+            age: &e_age,
+            notes: &e_notes
         )
     )
 
     // ---------------- Add document ----------------
-    dialog(
-        open: $(doc_open.get()),
-        attrs: attributes! {
-            id="document-dialog"
-            aria-labelledby="document-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !doc_saving.get() {
-                    doc_open.set(false);
-                }
-            })
-            @click=$(|e: Event| if e.target.id == "document-dialog" {
-                if !doc_saving.get() {
-                    doc_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "document-dialog",
+        open: &doc_open,
+        saving: &doc_saving,
+        error: Some(&doc_error),
+        title: view! { "Add a document" },
+        description: view! {
+            "Add it first, then upload its photos (front and back) or a PDF."
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-md" },
-            dialog_header(
-                dialog_title(
-                    attrs: attributes! { id="document-title" },
-                    "Add a document"
-                )
-                dialog_description(
-                    "Add it first, then upload its photos (front and back) or a PDF."
-                )
+        submit_text: "Add",
+        glyph: Some(iconify_icon!("lucide:check")),
+        submit: attributes! {
+            @click=(submit!(
+                (doc_open, doc_saving, toast, version)
+                add_document_proc(
+                    id,
+                    doc_type.get(),
+                    if doc_type.get() == "other" { doc_label.get() } else { "".to_owned() },
+                    doc_number.get()
+                );
+                ok "Document added";
+                error doc_error
+            ))
+        },
+        <div class="flex flex-col gap-4">
+            select_field(
+                id: "document-type",
+                title: "Type",
+                value: &doc_type,
+                options: &doc_types
             )
-            <div class="flex flex-col gap-4">
-                <div class="flex flex-col gap-1.5">
-                    label(attrs: attributes! { for="document-type" }, "Type")
-                    <select
-                        id="document-type"
-                        class=(SELECT)
-                        :value=$(doc_type.get())
-                        @change=$(|e: Event| doc_type.set(e.target.value))
-                    >
-                        for (value, text) in &doc_types {
-                            <option value=(value)>(*text)</option>
-                        }
-                    </select>
-                </div>
-                <div :hidden=$(doc_type.get() != "other")>
-                    text_field(
-                        id: "document-label",
-                        title: "Name of the document",
-                        value: &doc_label,
-                        required: true,
-                        placeholder: Some("e.g. Driving licence")
-                    )
-                </div>
+            <div :hidden=$(doc_type.get() != "other")>
                 text_field(
-                    id: "document-number",
-                    title: "Number",
-                    value: &doc_number,
-                    placeholder: Some("As printed on it")
+                    id: "document-label",
+                    title: "Name of the document",
+                    value: &doc_label,
+                    required: true,
+                    placeholder: Some("e.g. Driving licence")
                 )
             </div>
-            form_error(error: &doc_error)
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(doc_saving.get())
-                        @click=$(|_e: Event| doc_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(doc_saving.get())
-                        @click=$(async |_e: Event| {
-                            doc_saving.set(true);
-                            let result = add_document_proc(
-                                id,
-                                doc_type.get(),
-                                if doc_type.get() == "other" {
-                                    doc_label.get()
-                                } else {
-                                    "".to_owned()
-                                },
-                                doc_number.get(),
-                            ).await;
-                            doc_saving.set(false);
-                            if result.is_ok() {
-                                doc_open.set(false);
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "Document added".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                version.increment();
-                            } else {
-                                doc_error.set(result.unwrap_err());
-                            }
-                        })
-                    },
-                    busy_icon(busy: &doc_saving, glyph: iconify_icon!("lucide:check"))
-                    "Add"
-                )
+            text_field(
+                id: "document-number",
+                title: "Number",
+                value: &doc_number,
+                placeholder: Some("As printed on it")
             )
-        )
+        </div>
     )
 
     // ---------------- Delete document ----------------
-    alert_dialog(
-        open: $(dd_open.get()),
-        attrs: attributes! {
-            id="document-delete-dialog"
-            aria-labelledby="document-delete-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !dd_saving.get() {
-                    dd_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "document-delete-dialog",
+        open: &dd_open,
+        saving: &dd_saving,
+        alert: true,
+        tone: Tone::Danger,
+        title: view! { "Delete this document?" },
+        description: view! {
+            <span class="font-medium text-foreground">$(dd_title.get())</span>
+            " and all its files are deleted for good."
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-md" },
-            dialog_header(
-                dialog_title(
-                    attrs: attributes! { id="document-delete-title" },
-                    "Delete this document?"
-                )
-                dialog_description(
-                    <span class="font-medium text-foreground">$(dd_title.get())</span>
-                    " and all its files are deleted for good."
-                )
-            )
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(dd_saving.get())
-                        @click=$(|_e: Event| dd_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    variant: ButtonVariant::Destructive,
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(dd_saving.get())
-                        @click=$(async |_e: Event| {
-                            dd_saving.set(true);
-                            let result = delete_document_proc(dd_id.get()).await;
-                            dd_saving.set(false);
-                            dd_open.set(false);
-                            if result.is_ok() {
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "Document deleted".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                version.increment();
-                            } else {
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "error".to_owned(),
-                                        title: "Could not delete".to_owned(),
-                                        description: result.unwrap_err(),
-                                    },
-                                );
-                            }
-                        })
-                    },
-                    busy_icon(busy: &dd_saving, glyph: iconify_icon!("lucide:trash-2"))
-                    "Delete"
-                )
-            )
-        )
+        submit_text: "Delete",
+        glyph: Some(iconify_icon!("lucide:trash-2")),
+        submit: attributes! {
+            @click=(submit!(
+                (dd_open, dd_saving, toast, version)
+                delete_document_proc(dd_id.get());
+                ok "Document deleted";
+                failed "Could not delete"
+            ))
+        }
     )
 
     // ---------------- Delete file / photo ----------------
-    alert_dialog(
-        open: $(df_open.get()),
-        attrs: attributes! {
-            id="file-delete-dialog"
-            aria-labelledby="file-delete-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !df_saving.get() {
-                    df_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "file-delete-dialog",
+        open: &df_open,
+        saving: &df_saving,
+        alert: true,
+        tone: Tone::Danger,
+        title: view! { "Remove this file?" },
+        description: view! {
+            "Remove "
+            <span class="font-medium text-foreground">$(df_title.get())</span>
+            ". It is deleted for good."
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-md" },
-            dialog_header(
-                dialog_title(
-                    attrs: attributes! { id="file-delete-title" },
-                    "Remove this file?"
-                )
-                dialog_description(
-                    "Remove "
-                    <span class="font-medium text-foreground">$(df_title.get())</span>
-                    ". It is deleted for good."
-                )
-            )
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(df_saving.get())
-                        @click=$(|_e: Event| df_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    variant: ButtonVariant::Destructive,
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(df_saving.get())
-                        @click=$(async |_e: Event| {
-                            df_saving.set(true);
-                            let result = delete_file_proc(df_id.get()).await;
-                            df_saving.set(false);
-                            df_open.set(false);
-                            if result.is_ok() {
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "File removed".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                version.increment();
-                            } else {
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "error".to_owned(),
-                                        title: "Could not remove".to_owned(),
-                                        description: result.unwrap_err(),
-                                    },
-                                );
-                            }
-                        })
-                    },
-                    busy_icon(busy: &df_saving, glyph: iconify_icon!("lucide:trash-2"))
-                    "Remove"
-                )
-            )
-        )
+        submit_text: "Remove",
+        glyph: Some(iconify_icon!("lucide:trash-2")),
+        submit: attributes! {
+            @click=(submit!(
+                (df_open, df_saving, toast, version)
+                delete_file_proc(df_id.get());
+                ok "File removed";
+                failed "Could not remove"
+            ))
+        }
     )
 
     // ---------------- Delete renter ----------------
-    alert_dialog(
-        open: $(x_open.get()),
-        attrs: attributes! {
-            id="renter-delete-dialog"
-            aria-labelledby="renter-delete-title"
-            @keydown=$(|e: Event| if e.key == "Escape" {
-                if !x_saving.get() {
-                    x_open.set(false);
-                }
-            })
+    form_dialog(
+        id: "renter-delete-dialog",
+        open: &x_open,
+        saving: &x_saving,
+        alert: true,
+        tone: Tone::Danger,
+        title: view! {
+            "Delete "
+            (&delete_name)
+            "?"
         },
-        dialog_content(
-            attrs: attributes! { class="sm:max-w-md" },
-            dialog_header(
-                dialog_title(
-                    attrs: attributes! { id="renter-delete-title" },
-                    "Delete "
-                    (&delete_name)
-                    "?"
-                )
-                dialog_description(
-                    "Their stays, documents and files are deleted for good. To record that they left, use Move out on their room instead."
-                )
-            )
-            dialog_footer(
-                button(
-                    variant: ButtonVariant::Outline,
-                    attrs: attributes! {
-                        type="button"
-                        :disabled=$(x_saving.get())
-                        @click=$(|_e: Event| x_open.set(false))
-                    },
-                    "Cancel"
-                )
-                button(
-                    variant: ButtonVariant::Destructive,
-                    attrs: attributes! {
-                        type="button"
-                        class="gap-2"
-                        :disabled=$(x_saving.get())
-                        @click=$(async |_e: Event| {
-                            x_saving.set(true);
-                            let result = delete_renter_proc(id).await;
-                            x_saving.set(false);
-                            x_open.set(false);
-                            if result.is_ok() {
-                                renter_sel.set(0i32);
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "success".to_owned(),
-                                        title: "Renter deleted".to_owned(),
-                                        description: result.unwrap(),
-                                    },
-                                );
-                                version.increment();
-                            } else {
-                                toast.set(
-                                    Toast {
-                                        seq: toast.get().seq + 1,
-                                        kind: "error".to_owned(),
-                                        title: "Could not delete".to_owned(),
-                                        description: result.unwrap_err(),
-                                    },
-                                );
-                            }
-                        })
-                    },
-                    busy_icon(busy: &x_saving, glyph: iconify_icon!("lucide:trash-2"))
-                    "Delete"
-                )
-            )
-        )
+        description: view! {
+            "Their stays, documents and files are deleted for good. To record that they left, use Move out on their room instead."
+        },
+        submit_text: "Delete",
+        glyph: Some(iconify_icon!("lucide:trash-2")),
+        submit: attributes! {
+            @click=(submit!(
+                (x_open, x_saving, toast, version)
+                delete_renter_proc(id);
+                ok "Renter deleted";
+                failed "Could not delete";
+                then { renter_sel.set(0i32); }
+            ))
+        }
     )
 }
 .boxed())

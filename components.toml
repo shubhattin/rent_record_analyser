@@ -12,10 +12,6 @@ file = "styles.css"
 hash = "sha256:00b753177b534cc2c5f7bd8b59c37e7a01a7de8f2a4362139e7c8d7195a05830"
 file = "src/components/accordion.rs"
 
-[registries.topcoat.components.alert_dialog]
-hash = "sha256:be90ad14acb6273ca0cc0ee23882da225ee6bc6c3ad0fa9a83e4e87a633fb978"
-file = "src/components/alert_dialog.rs"
-
 [registries.topcoat.components.badge]
 hash = "sha256:4d9c160f211e8a29a0fcad069f104229a5b4629bf9774fd2f490b747175f90d8"
 file = "src/components/badge.rs"

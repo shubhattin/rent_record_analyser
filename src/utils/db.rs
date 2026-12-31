@@ -1,5 +1,9 @@
-use sea_orm::{ConnectOptions, Database, DatabaseConnection, DbErr};
 use std::env;
+
+use sea_orm::{
+  ConnectOptions, ConnectionTrait, Database, DatabaseConnection, DbErr, EntityTrait,
+  PrimaryKeyTrait, prelude::DateTimeWithTimeZone,
+};
 
 pub type DbPool = DatabaseConnection;
 
@@ -17,4 +21,28 @@ pub async fn connect(database_url: &str) -> Result<DbPool, DbErr> {
     }
     None => Database::connect(database_url).await,
   }
+}
+
+pub fn now() -> DateTimeWithTimeZone {
+  chrono::Utc::now().fixed_offset()
+}
+
+/// Logs a failed query as `action`; the user only sees a generic message.
+pub fn db_error(action: &str) -> impl Fn(DbErr) -> String {
+  move |e| {
+    eprintln!("{action} failed: {e}");
+    "Database error, try again.".to_owned()
+  }
+}
+
+/// The row with primary key `id`, or the message `missing`.
+pub async fn by_id<E: EntityTrait>(
+  db: &impl ConnectionTrait,
+  id: impl Into<<E::PrimaryKey as PrimaryKeyTrait>::ValueType>,
+  missing: &str,
+) -> Result<E::Model, String> {
+  let row = E::find_by_id(id).one(db).await;
+  row
+    .map_err(db_error("load by id"))?
+    .ok_or_else(|| missing.to_owned())
 }

@@ -8,6 +8,9 @@
 use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, QueryOrder, Set};
 
 use crate::entities::user_permissions;
+use crate::utils::db::{by_id, db_error, now};
+
+const MISSING: &str = "This user is no longer listed.";
 
 /// Roles a newly added user can get.
 pub const GRANTABLE: [&str; 2] = ["adder", "viewer"];
@@ -31,10 +34,7 @@ pub async fn list(db: &DatabaseConnection) -> Result<Vec<user_permissions::Model
     .order_by_asc(user_permissions::Column::UserId)
     .all(db)
     .await
-    .map_err(|e| {
-      eprintln!("loading permissions failed: {e}");
-      "Database error, try again.".to_owned()
-    })
+    .map_err(db_error("load permissions"))
 }
 
 /// Set an existing row's role. Only users already listed can be changed. Returns a
@@ -47,26 +47,16 @@ pub async fn set_role(
   if !ROLES.contains(&role) {
     return Err("Unknown access level.".to_owned());
   }
-  let db_error = |e: sea_orm::DbErr| {
-    eprintln!("updating permission failed: {e}");
-    "Database error, try again.".to_owned()
-  };
-  let existing = user_permissions::Entity::find_by_id(user_id.to_owned())
-    .one(db)
-    .await
-    .map_err(db_error)?
-    .ok_or_else(|| "This user is no longer listed.".to_owned())?;
+  let existing = by_id::<user_permissions::Entity>(db, user_id, MISSING).await?;
   if existing.role != role {
     let mut active: user_permissions::ActiveModel = existing.into();
     active.role = Set(role.to_owned());
-    active.update(db).await.map_err(db_error)?;
+    active
+      .update(db)
+      .await
+      .map_err(db_error("change permission"))?;
   }
   Ok(format!("Access set to {}.", role_label(role)))
-}
-
-fn db_error(e: sea_orm::DbErr) -> String {
-  eprintln!("permission change failed: {e}");
-  "Database error, try again.".to_owned()
 }
 
 /// Add `user_id` with `role` (`adder` / `viewer`). The caller checks that the user exists
@@ -78,18 +68,18 @@ pub async fn add(db: &DatabaseConnection, user_id: &str, role: &str) -> Result<S
   let existing = user_permissions::Entity::find_by_id(user_id.to_owned())
     .one(db)
     .await
-    .map_err(db_error)?;
+    .map_err(db_error("change permission"))?;
   if existing.is_some() {
     return Err("This user is already listed.".to_owned());
   }
   user_permissions::ActiveModel {
     user_id: Set(user_id.to_owned()),
     role: Set(role.to_owned()),
-    created_at: Set(chrono::Utc::now().fixed_offset()),
+    created_at: Set(now()),
   }
   .insert(db)
   .await
-  .map_err(db_error)?;
+  .map_err(db_error("change permission"))?;
   Ok(format!("Added as {}.", role_label(role)))
 }
 
@@ -98,9 +88,9 @@ pub async fn remove(db: &DatabaseConnection, user_id: &str) -> Result<String, St
   let deleted = user_permissions::Entity::delete_by_id(user_id.to_owned())
     .exec(db)
     .await
-    .map_err(db_error)?;
+    .map_err(db_error("change permission"))?;
   if deleted.rows_affected == 0 {
-    return Err("This user is no longer listed.".to_owned());
+    return Err(MISSING.to_owned());
   }
   Ok("Removed from the list.".to_owned())
 }

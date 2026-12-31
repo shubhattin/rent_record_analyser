@@ -6,13 +6,14 @@ use std::collections::{BTreeMap, HashSet};
 
 use chrono::{Datelike, FixedOffset, NaiveDate, Utc};
 use sea_orm::{
-  ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseConnection, DbErr, EntityTrait,
-  QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+  ActiveModelTrait, ColumnTrait, DatabaseConnection, DbErr, EntityTrait, QueryFilter, QueryOrder,
+  QuerySelect, Set, TransactionTrait,
   sea_query::{Expr, ExprTrait, Query},
 };
 
 use crate::entities::rent_data::{self, RentType};
 use crate::entities::verification_requests;
+use crate::utils::db::{by_id, db_error, now};
 
 pub const MONTH_NAMES: [&str; 12] = [
   "January",
@@ -86,6 +87,11 @@ pub fn month_label(raw: &str) -> String {
     Some((year, month)) => format!("{} {year}", MONTH_NAMES[month as usize - 1]),
     None => raw.to_owned(),
   }
+}
+
+/// `5 Mar 2026`.
+pub fn date_label(date: NaiveDate) -> String {
+  date.format("%-d %b %Y").to_string()
 }
 
 /// `₹12,34,567` (Indian digit grouping). Negative values get a leading minus.
@@ -444,13 +450,11 @@ impl RecordInput {
   }
 }
 
-fn now() -> chrono::DateTime<FixedOffset> {
-  Utc::now().fixed_offset()
-}
+const MISSING: &str = "This record no longer exists";
 
-fn db_error(action: &str, e: DbErr) -> String {
-  eprintln!("{action} failed: {e}");
-  "Database error, try again.".to_owned()
+/// `₹5,000 for March 2026`, for toasts.
+fn describe(amount: i32, month: &str) -> String {
+  format!("{} for {}", inr(amount.into()), month_label(month.trim()))
 }
 
 /// Add a record for `user_id`. Records added by non-admins are rent only and wait
@@ -465,7 +469,7 @@ pub async fn create(
   if !is_admin && valid.rent_type != RentType::Rent {
     return Err("Only admins can add electricity records".to_owned());
   }
-  let txn = db.begin().await.map_err(|e| db_error("begin", e))?;
+  let txn = db.begin().await.map_err(db_error("begin"))?;
   let created = rent_data::ActiveModel {
     amount: Set(valid.amount),
     date: Set(valid.date),
@@ -478,29 +482,17 @@ pub async fn create(
   }
   .insert(&txn)
   .await
-  .map_err(|e| db_error("insert record", e))?;
+  .map_err(db_error("insert record"))?;
   if !is_admin {
     verification_requests::ActiveModel {
       id: Set(created.id),
     }
     .insert(&txn)
     .await
-    .map_err(|e| db_error("insert verification request", e))?;
+    .map_err(db_error("insert verification request"))?;
   }
-  txn.commit().await.map_err(|e| db_error("commit", e))?;
-  Ok(format!(
-    "{} for {}",
-    inr(valid.amount.into()),
-    month_label(&valid.month)
-  ))
-}
-
-async fn find(db: &impl ConnectionTrait, id: i32) -> Result<rent_data::Model, String> {
-  rent_data::Entity::find_by_id(id)
-    .one(db)
-    .await
-    .map_err(|e| db_error("find record", e))?
-    .ok_or_else(|| "This record no longer exists".to_owned())
+  txn.commit().await.map_err(db_error("commit"))?;
+  Ok(describe(valid.amount, &valid.month))
 }
 
 /// Update every field of record `id`. Admins edit anything and the approval
@@ -513,13 +505,9 @@ pub async fn update(
   input: &RecordInput,
 ) -> Result<String, String> {
   let valid = input.validate()?;
-  let txn = db.begin().await.map_err(|e| db_error("begin", e))?;
-  let existing = find(&txn, id).await?;
-  let summary = format!(
-    "{} for {}",
-    inr(valid.amount.into()),
-    month_label(&valid.month)
-  );
+  let txn = db.begin().await.map_err(db_error("begin"))?;
+  let existing = by_id::<rent_data::Entity>(&txn, id, MISSING).await?;
+  let summary = describe(valid.amount, &valid.month);
   if !is_admin {
     if existing.rent_type != RentType::Rent {
       return Err("Only admins can edit electricity records".to_owned());
@@ -543,22 +531,22 @@ pub async fn update(
   active
     .update(&txn)
     .await
-    .map_err(|e| db_error("update record", e))?;
+    .map_err(db_error("update record"))?;
   let mut reopened = false;
   if !is_admin {
     let pending = verification_requests::Entity::find_by_id(id)
       .one(&txn)
       .await
-      .map_err(|e| db_error("find verification request", e))?;
+      .map_err(db_error("find verification request"))?;
     if pending.is_none() {
       verification_requests::ActiveModel { id: Set(id) }
         .insert(&txn)
         .await
-        .map_err(|e| db_error("insert verification request", e))?;
+        .map_err(db_error("insert verification request"))?;
       reopened = true;
     }
   }
-  txn.commit().await.map_err(|e| db_error("commit", e))?;
+  txn.commit().await.map_err(db_error("commit"))?;
   Ok(if reopened {
     format!("{summary}. It now awaits approval again.")
   } else {
@@ -568,30 +556,22 @@ pub async fn update(
 
 /// Delete record `id` (its verification request goes with it).
 pub async fn delete(db: &DatabaseConnection, id: i32) -> Result<String, String> {
-  let existing = find(db, id).await?;
+  let existing = by_id::<rent_data::Entity>(db, id, MISSING).await?;
   rent_data::Entity::delete_by_id(id)
     .exec(db)
     .await
-    .map_err(|e| db_error("delete record", e))?;
-  Ok(format!(
-    "{} for {}",
-    inr(existing.amount.into()),
-    month_label(existing.month.trim())
-  ))
+    .map_err(db_error("delete record"))?;
+  Ok(describe(existing.amount, &existing.month))
 }
 
 /// Approve record `id` (remove its verification request).
 pub async fn approve(db: &DatabaseConnection, id: i32) -> Result<String, String> {
-  let existing = find(db, id).await?;
+  let existing = by_id::<rent_data::Entity>(db, id, MISSING).await?;
   verification_requests::Entity::delete_by_id(id)
     .exec(db)
     .await
-    .map_err(|e| db_error("approve record", e))?;
-  Ok(format!(
-    "{} for {}",
-    inr(existing.amount.into()),
-    month_label(existing.month.trim())
-  ))
+    .map_err(db_error("approve record"))?;
+  Ok(describe(existing.amount, &existing.month))
 }
 
 #[cfg(test)]

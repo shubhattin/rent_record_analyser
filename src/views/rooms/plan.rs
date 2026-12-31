@@ -13,14 +13,16 @@ use topcoat::{
 };
 
 use crate::components::empty::empty;
+use crate::components::segments::segments;
 use crate::components::table::{
   table, table_body, table_cell, table_head, table_header, table_row,
 };
 use crate::features::auth::require_access;
 use crate::features::floor_plan::{FLOORS, SpaceKind, floor_name};
-use crate::features::rooms::{self, RoomInfo, RoomState, date_label};
+use crate::features::records::date_label;
+use crate::features::rooms::{self, RoomInfo, RoomState};
 use crate::state::AppState;
-use crate::views::rooms::widgets::{SEGMENT, rent_text, state_badge, state_icon};
+use crate::views::rooms::widgets::{rent_text, state_badge, state_icon};
 
 /// Room box colours per state (selected rooms get a ring).
 fn room_classes(state: RoomState) -> &'static str {
@@ -320,23 +322,7 @@ pub async fn rooms_table(
 
   Ok(view! {
     <div class="flex flex-col gap-3">
-        <div
-            class="inline-flex w-fit flex-wrap items-center gap-1 rounded-lg border bg-muted/60 p-1"
-            role="group"
-            aria-label="Show rooms"
-        >
-            for (value, text) in FILTERS {
-                let v = value.to_owned();
-                <button
-                    type="button"
-                    class=(SEGMENT)
-                    :aria-pressed=$(if filter.get() == value { "true" } else { "false" })
-                    @click=$(|_e: Event| filter.set(v.clone()))
-                >
-                    (text)
-                </button>
-            }
-        </div>
+        segments(label: "Show rooms", options: &FILTERS, value: &filter)
         <div class="overflow-hidden rounded-xl border bg-card shadow-xs">
             if let Some(error) = &error {
                 empty(

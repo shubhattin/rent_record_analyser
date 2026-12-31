@@ -34,11 +34,11 @@ sibling project `links_tool` uses the same stack and layout.
 - `src/features/`: server logic with no markup (`auth`, `permissions`, `records`,
   `rooms`, `floor_plan`, `theme`), the form `#[route]`s and the upload routes
   (`uploads`).
-- `src/entities/`: SeaORM models. `src/utils/`: env config, DB pool, R2
-  storage (`storage`).
+- `src/entities/`: SeaORM models. `src/utils/`: env config, DB pool and
+  query helpers (`db`: `by_id`, `db_error`, `now`), R2 storage (`storage`).
 - `src/components/`: Topcoat UI components (`topcoat ui add`, tracked in
   `components.toml`) plus app ones (`app_header`, `auth_screens`, `charts`,
-  `toast`, `empty`).
+  `toast`, `empty`, `form_dialog`, `segments`).
 
 ## Access
 
@@ -98,6 +98,12 @@ sibling project `links_tool` uses the same stack and layout.
   only that shard. Values read from signals are client input: clamp them.
 - Validation is server-side only (`records::RecordInput::validate`);
   procedures return `Result<Result<T, String>>` and dialogs show the inner `Err`.
+- Dialogs: use `components::form_dialog` (forms, and confirmations with
+  `alert: true`) with the `submit!` macro as the button's handler (busy state,
+  toast, `version` bump, error line). `dialog_frame` is the bare dialog;
+  `record_dialog` the two-step one for adding and editing records.
+- Writes in `features/rooms.rs` go through `Write`: `begin`, the queries on
+  `w.txn`, then `finish`, which logs to `room_activity` and commits.
 - Totals: electricity counts negatively (bills paid out of the rent).
 - Charts are plain HTML/CSS bars (`components/charts.rs`), one measure per
   chart.
@@ -155,6 +161,8 @@ us (here and in tsc-links):
 - `String::contains` wants `&str`: write `hay.contains(query.trim())`.
 - Every branch of an `if` must produce the same type; for text that differs
   by mode, render two `<span :hidden=…>` instead.
+- **Create each signal with its own `signal(…)` line.** A signal's identity is its
+  source location, so two created by one macro or helper call would be the same.
 - Procedure errors can't be inspected in the browser, so procedures return
   `Result<Result<T, String>>` and the inner `Err` is the user-facing message.
 
@@ -165,6 +173,8 @@ us (here and in tsc-links):
   into a `let` before `Ok(view! { … })`.
 - `:value=$(sig.get())` sets the live value whenever the signal changes; plain
   `value=` is only a default.
+- A `view! { … }` passed as a prop (`title`, `description`, `header`) moves what
+  it uses: borrow it first with a `let x = &x;` inside the outer `view!`.
 - **Never put a `display` utility (`flex`, `grid`, …) on a popover / dropdown
   panel's own `attrs`**: it overrides the browser's hidden state for closed
   `[popover]` elements, so the panel shows on every page load. Wrap the
