@@ -1,8 +1,10 @@
 //! Records tab: every payment in a table, newest first, with type and approval
 //! filters and "Load more". Admins get a per-row menu: approve (pending rows; alert
-//! dialog), edit (dialog with a confirmation step; Save only enabled after a
-//! change) and delete (alert dialog). Adders get Edit on rent rows linked to a
-//! renter; editing an approved row sends it back for approval (the dialog warns).
+//! dialog that compares an edit with the approved values and has a small "Reject"
+//! link to a second warning dialog), edit (dialog with a confirmation step; Save
+//! only enabled after a change) and delete (alert dialog). Adders get Edit on rent
+//! rows linked to a renter that they added themselves; editing an approved row
+//! sends it back for approval (the dialog warns).
 //!
 //! The table is a shard: the filters, the row limit and `version` are signals it
 //! reads on the server, so changing any of them re-renders it there.
@@ -96,11 +98,32 @@ async fn delete_record(cx: &Cx, id: i32) -> Result<std::result::Result<String, S
   Ok(records::delete(&state.db, id, Actor::from_viewer(viewer)).await)
 }
 
+/// `confirmed` is the dialog's "I understand" box.
 #[procedure]
-async fn approve_record(cx: &Cx, id: i32) -> Result<std::result::Result<String, String>> {
+async fn reject_record(
+  cx: &Cx,
+  id: i32,
+  seen: String,
+  confirmed: bool,
+) -> Result<std::result::Result<String, String>> {
+  let viewer = require_admin(cx).await?;
+  if !confirmed {
+    return Ok(Err("Tick the box to confirm".to_owned()));
+  }
+  let state = context::<AppState>(cx);
+  Ok(records::reject(&state.db, id, &seen, Actor::from_viewer(viewer)).await)
+}
+
+/// `seen` is the record's stamp when the dialog was opened.
+#[procedure]
+async fn approve_record(
+  cx: &Cx,
+  id: i32,
+  seen: String,
+) -> Result<std::result::Result<String, String>> {
   let viewer = require_admin(cx).await?;
   let state = context::<AppState>(cx);
-  Ok(records::approve(&state.db, id, Actor::from_viewer(viewer)).await)
+  Ok(records::approve(&state.db, id, &seen, Actor::from_viewer(viewer)).await)
 }
 
 // ---------------------------------------------------------------------------
@@ -140,9 +163,23 @@ pub async fn records_panel(
     eprintln!("loading records failed: {e}");
     "Database error, try again.".to_owned()
   });
-  let ids: Vec<&str> = rows.iter().map(|r| r.user_id.as_str()).collect();
+  let requesters = rows
+    .iter()
+    .filter_map(|r| r.review.as_ref()?.requested_by.as_deref());
+  let ids: Vec<&str> = rows
+    .iter()
+    .map(|r| r.user_id.as_str())
+    .chain(requesters)
+    .collect();
   let names = user_names(cx, &ids).await;
-  let renter_names = records::renter_names(db, rows.iter().filter_map(|r| r.renter_id))
+  let earlier_renters = rows
+    .iter()
+    .filter_map(|r| r.review.as_ref()?.previous.as_ref()?.renter_id);
+  let renter_ids = rows
+    .iter()
+    .filter_map(|r| r.renter_id)
+    .chain(earlier_renters);
+  let renter_names = records::renter_names(db, renter_ids)
     .await
     .unwrap_or_else(|e| {
       eprintln!("loading renter names failed: {e}");
@@ -195,6 +232,17 @@ pub async fn records_panel(
   let a_id = signal(cx, || 0i32);
   let a_summary = signal(cx, String::new);
   let a_added_by = signal(cx, String::new);
+  // An adder's edit of an approved payment: what changed, both ways.
+  let a_edit = signal(cx, || false);
+  let a_changes = signal(cx, String::new);
+  let a_restore = signal(cx, String::new);
+  let a_stamp = signal(cx, String::new);
+  let a_rejectable = signal(cx, || false);
+
+  // Reject (opened from the approve dialog).
+  let reject_open = signal(cx, || false);
+  let rejecting = signal(cx, || false);
+  let r_ack = signal(cx, || false);
 
   Ok(view! {
     <div class="flex flex-col gap-4">
@@ -314,9 +362,79 @@ pub async fn records_panel(
                                     .unwrap_or("Unknown")
                                     .to_owned();
                                 let pending = row.pending;
-                                // Unlinked payments are admin only, like electricity.
+                                // Who sent it for review: the adder who added or edited it.
+                                let requester = row
+                                    .review
+                                    .as_ref()
+                                    .and_then(|r| r.requested_by.as_ref())
+                                    .and_then(|id| names.get(id))
+                                    .and_then(|n| n.split_whitespace().next())
+                                    .map_or_else(|| added_by_first.clone(), str::to_owned);
+                                let previous = row
+                                    .review
+                                    .as_ref()
+                                    .filter(|r| r.edit)
+                                    .and_then(|r| r.previous.as_ref());
+                                let edited = previous.is_some();
+                                let changes = previous
+                                    .map(
+                                        |p| {
+                                            records::review_changes(
+                                                p,
+                                                row,
+                                                p
+                                                    .renter_id
+                                                    .and_then(|id| renter_names.get(&id))
+                                                    .map(String::as_str),
+                                                renter,
+                                            )
+                                        },
+                                    )
+                                    .unwrap_or_default();
+                                let changes_text = changes
+                                    .iter()
+                                    .map(
+                                        |c| format!("{}: {} → {}", c.field, c.before, c.after),
+                                    )
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                // Changed and then changed back: still awaits approval.
+                                let changes_text = if changes.is_empty() {
+                                    "No difference from the approved values (it was changed back)".to_owned(
+
+                                    )
+                                } else {
+                                    changes_text
+                                };
+                                let restore_text = changes
+                                    .iter()
+                                    .map(
+                                        |c| format!("{}: {} → {}", c.field, c.after, c.before),
+                                    )
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                let restore_text = if changes.is_empty() {
+                                    "Nothing changes; it only counts as approved again".to_owned(
+
+                                    )
+                                } else {
+                                    restore_text
+                                };
+                                let stamp = row.stamp.clone();
+                                let rejectable = row
+                                    .review
+                                    .as_ref()
+                                    .is_some_and(|r| r.rejectable);
+                                let amount_before = changes
+                                    .iter()
+                                    .find(|c| c.field == "Amount")
+                                    .map(|c| c.before.clone());
+                                // Unlinked payments are admin only, like electricity; adders
+                                // edit only what they added.
                                 let editable = if is_admin {
                                     true
+                                } else if row.user_id != viewer.user.id {
+                                    false
                                 } else {
                                     row.rent_type == RentType::Rent && row.renter_id.is_some()
                                 };
@@ -365,6 +483,20 @@ pub async fn records_panel(
                                                     "Electricity"
                                                 )
                                             }
+                                            if edited {
+                                                badge(
+                                                    variant: BadgeVariant::Outline,
+                                                    attrs: attributes! {
+                                                        class="gap-1 border-violet-500/30 bg-violet-500/10 text-violet-700 dark:text-violet-300"
+                                                        title="Changed after approval; awaiting approval again"
+                                                    },
+                                                    icon(
+                                                        data: iconify_icon!("lucide:pencil-line"),
+                                                        attrs: attributes! { class="size-3" }
+                                                    )
+                                                    "Edited"
+                                                )
+                                            }
                                         </div>
                                     )
                                     table_cell(
@@ -405,9 +537,19 @@ pub async fn records_panel(
                                                 (inr(row.amount.into()))
                                             </span>
                                         } else if row.pending {
-                                            <span class=(PENDING_MARK) title="Awaiting approval">
-                                                (inr(row.amount.into()))
-                                            </span>
+                                            <div class="flex flex-col items-end">
+                                                <span class=(PENDING_MARK) title="Awaiting approval">
+                                                    (inr(row.amount.into()))
+                                                </span>
+                                                if let Some(before) = &amount_before {
+                                                    <span
+                                                        class="text-xs font-normal text-muted-foreground line-through"
+                                                        title="Approved amount before the edit"
+                                                    >
+                                                        (before)
+                                                    </span>
+                                                }
+                                            </div>
                                         } else {
                                             (inr(row.amount.into()))
                                         }
@@ -447,7 +589,12 @@ pub async fn records_panel(
                                                                     @click=$(|_e: Event| {
                                                                         a_id.set(id);
                                                                         a_summary.set(summary.clone());
-                                                                        a_added_by.set(added_by_first.clone());
+                                                                        a_added_by.set(requester.clone());
+                                                                        a_edit.set(edited);
+                                                                        a_changes.set(changes_text.clone());
+                                                                        a_restore.set(restore_text.clone());
+                                                                        a_stamp.set(stamp.clone());
+                                                                        a_rejectable.set(rejectable);
                                                                         approve_open.set(true);
                                                                     })
                                                                 },
@@ -536,7 +683,7 @@ pub async fn records_panel(
     // ---------------- Edit ----------------
     // Borrowed: the nested `view!`s would move them.
     let (edit_confirming, e_added_by) = (&edit_confirming, &e_added_by);
-    let (a_summary, a_added_by) = (&a_summary, &a_added_by);
+    let (a_summary, a_added_by, a_edit) = (&a_summary, &a_added_by, &a_edit);
     let (d_summary, d_added_by) = (&d_summary, &d_added_by);
     record_dialog(
         prefix: "edit",
@@ -592,24 +739,24 @@ pub async fn records_panel(
         confirm_text: "Confirm",
         submit: attributes! {
             @click=(submit!(
-                  (edit_open, edit_saving, toast, version)
-                  update_record(
-                      e_id.get(),
-                      e_kind.get(),
-                      e_date.get(),
-                      e_month.get(),
-                      e_amount.get(),
-                      if e_renter_id.get() == BARE_VALUE {
-                          "".to_owned()
-                      } else {
-                          e_renter_id.get()
-                      },
-                      e_notes.get()
-                  );
-                  ok "Record updated";
-                  error edit_error;
-                  always { edit_confirming.set(false); }
-              ))
+                      (edit_open, edit_saving, toast, version)
+                      update_record(
+                          e_id.get(),
+                          e_kind.get(),
+                          e_date.get(),
+                          e_month.get(),
+                          e_amount.get(),
+                          if e_renter_id.get() == BARE_VALUE {
+                              "".to_owned()
+                          } else {
+                              e_renter_id.get()
+                          },
+                          e_notes.get()
+                      );
+                      ok "Record updated";
+                      error edit_error;
+                      always { edit_confirming.set(false); }
+                  ))
         },
         if !is_admin {
             <p
@@ -638,10 +785,14 @@ pub async fn records_panel(
         alert: true,
         tone: Tone::Success,
         badge: Some(iconify_icon!("lucide:badge-check")),
-        title: view! { "Approve this payment?" },
+        title: view! {
+            <span :hidden=$(a_edit.get())>"Approve this payment?"</span>
+            <span :hidden=$(!a_edit.get())>"Approve this edit?"</span>
+        },
         description: view! {
             <span class="font-medium text-foreground">$(a_summary.get())</span>
-            ", added by "
+            <span :hidden=$(a_edit.get())>", added by "</span>
+            <span :hidden=$(!a_edit.get())>", edited by "</span>
             <span class="font-medium text-foreground">$(a_added_by.get())</span>
             "."
         },
@@ -649,12 +800,125 @@ pub async fn records_panel(
         glyph: Some(iconify_icon!("lucide:check")),
         submit: attributes! {
             @click=(submit!(
-                  (approve_open, approving, toast, version)
-                  approve_record(a_id.get());
-                  ok "Record approved";
-                  failed "Could not approve"
-              ))
-        }
+                      (approve_open, approving, toast, version)
+                      approve_record(a_id.get(), a_stamp.get());
+                      ok "Record approved";
+                      failed "Could not approve";
+                      otherwise { version.increment(); }
+                  ))
+        },
+        <div
+            class="flex flex-col gap-1.5 rounded-lg border border-violet-500/30 bg-violet-500/5 px-3 py-2"
+            :hidden=$(!a_edit.get())
+        >
+            <p class="text-xs font-medium text-muted-foreground">
+                "Changed since it was approved (before → now)"
+            </p>
+            <p class="text-sm break-words whitespace-pre-line tabular-nums">
+                $(a_changes.get())
+            </p>
+        </div>
+        <div class="-mt-1 flex justify-end" :hidden=$(!a_rejectable.get())>
+            <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded text-xs text-muted-foreground underline-offset-4 hover:text-destructive hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/50 focus-visible:outline-none"
+                :disabled=$(approving.get())
+                @click=$(|_e: Event| {
+                    r_ack.set(false);
+                    approve_open.set(false);
+                    reject_open.set(true);
+                })
+            >
+                icon(
+                    data: iconify_icon!("lucide:undo-2"),
+                    attrs: attributes! { class="size-3" }
+                )
+                "Reject…"
+            </button>
+        </div>
+    )
+
+    // ---------------- Reject ----------------
+    form_dialog(
+        id: "reject-record-dialog",
+        open: &reject_open,
+        saving: &rejecting,
+        alert: true,
+        tone: Tone::Danger,
+        badge: Some(iconify_icon!("lucide:triangle-alert")),
+        title: view! {
+            <span :hidden=$(a_edit.get())>"Reject and delete this payment?"</span>
+            <span :hidden=$(!a_edit.get())>"Reject this edit?"</span>
+        },
+        description: view! {
+            <span class="font-medium text-foreground">$(a_summary.get())</span>
+            <span :hidden=$(a_edit.get())>", added by "</span>
+            <span :hidden=$(!a_edit.get())>", edited by "</span>
+            <span class="font-medium text-foreground">$(a_added_by.get())</span>
+            "."
+        },
+        submit_text: "Reject",
+        glyph: Some(iconify_icon!("lucide:undo-2")),
+        submit: attributes! {
+            // Dimmed until the box is ticked; the procedure checks it too.
+            :style=$(if r_ack.get() { "" } else { "pointer-events: none; opacity: 0.5" })
+            @click=(submit!(
+                      (reject_open, rejecting, toast, version)
+                      reject_record(a_id.get(), a_stamp.get(), r_ack.get());
+                      ok "Rejected";
+                      failed "Could not reject";
+                      otherwise { version.increment(); }
+                  ))
+        },
+        <div
+            class="flex flex-col gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+            role="note"
+        >
+            <p class="flex items-start gap-2" :hidden=$(a_edit.get())>
+                icon(
+                    data: iconify_icon!("lucide:triangle-alert"),
+                    attrs: attributes! { class="mt-0.5 size-4 shrink-0" }
+                )
+                <span>
+                    "The payment is "
+                    <span class="font-medium">"deleted permanently"</span>
+                    ". Only do this if the money was never received. To fix a wrong amount, month or renter, edit the payment instead."
+                </span>
+            </p>
+            <p class="flex items-start gap-2" :hidden=$(!a_edit.get())>
+                icon(
+                    data: iconify_icon!("lucide:triangle-alert"),
+                    attrs: attributes! { class="mt-0.5 size-4 shrink-0" }
+                )
+                <span>
+                    "The change is thrown away and the payment goes back to the values that were approved, and counts as approved again. Any change made since, by anyone, is undone too. To keep part of it, edit the payment instead."
+                </span>
+            </p>
+            <div class="flex flex-col gap-1 pl-6" :hidden=$(!a_edit.get())>
+                <p class="text-xs font-medium">
+                    "What is put back (now → after rejecting)"
+                </p>
+                <p class="break-words whitespace-pre-line text-foreground tabular-nums">
+                    $(a_restore.get())
+                </p>
+            </div>
+        </div>
+        <label class="flex cursor-pointer items-start gap-2 text-sm">
+            <input
+                type="checkbox"
+                class="mt-0.5 size-4 cursor-pointer accent-destructive"
+                :checked=$(r_ack.get())
+                @change=$(|e: Event| r_ack.set(e.target.checked))
+            >
+            <span>
+                <span :hidden=$(a_edit.get())>
+                    "I understand this payment will be deleted and cannot be restored."
+                </span>
+                <span :hidden=$(!a_edit.get())>
+                    "I understand this edit will be undone."
+                </span>
+            </span>
+        </label>
     )
 
     // ---------------- Delete ----------------
@@ -676,11 +940,11 @@ pub async fn records_panel(
         glyph: Some(iconify_icon!("lucide:trash-2")),
         submit: attributes! {
             @click=(submit!(
-                  (delete_open, deleting, toast, version)
-                  delete_record(d_id.get());
-                  ok "Record deleted";
-                  failed "Could not delete"
-              ))
+                      (delete_open, deleting, toast, version)
+                      delete_record(d_id.get());
+                      ok "Record deleted";
+                      failed "Could not delete"
+                  ))
         }
     )
 })

@@ -19,7 +19,8 @@ use super::dialog::{
 /// On success it closes the dialog, shows a toast (the title given with `ok`, the
 /// returned text below it) and bumps `version`. A failure is shown in the dialog
 /// (`error <signal>`, it stays open) or as a toast (`failed "<title>"`, it closes).
-/// `then { … }` runs after a success, `always { … }` in both cases.
+/// `then { … }` runs after a success, `always { … }` in both cases, and
+/// `otherwise { … }` after a failure shown as a toast.
 ///
 /// ```ignore
 /// submit: attributes! {
@@ -61,6 +62,7 @@ macro_rules! submit {
     ok $ok:tt;
     failed $failed:tt
     $(; then { $($then:tt)* })?
+    $(; otherwise { $($otherwise:tt)* })?
   ) => {
     topcoat::runtime::expr!(async |_e: topcoat::runtime::Event| {
       $saving.set(true);
@@ -83,6 +85,7 @@ macro_rules! submit {
           title: $failed.to_owned(),
           description: result.unwrap_err(),
         });
+        $($($otherwise)*)?
       }
     })
   };

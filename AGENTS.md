@@ -70,12 +70,20 @@ sibling project `links_tool` uses the same stack and layout.
   (`rent_data.renter_id`), and get a `verification_requests` row; admins approve
   them from the Records tab. Admins may still enter bare (`renter_id IS NULL`)
   rent records or electricity records.
-- Adders can edit renter-linked rent records (Records tab menu,
-  `records::update` with `is_admin = false`): an approved record they change
-  gets a `verification_requests` row again (the dialog warns first); pending
-  ones stay pending. Electricity records, type changes, and unlinked/bare
+- Adders can edit renter-linked rent records **they added themselves**
+  (`rent_data.user_id`; Records tab menu, `records::update` with
+  `is_admin = false`): an approved record they change gets a
+  `verification_requests` row again (`kind = 'edit'`, `previous` = the approved
+  values as a `records::Snapshot`, `requested_by`; the dialog warns first);
+  pending ones stay pending with their request untouched. New adder payments get
+  `kind = 'new'`. Electricity records, type changes, and unlinked/bare
   (`renter_id IS NULL`) records are admin only. Admin edits keep the approval
   status.
+- The Approve dialog compares a pending edit with `previous` (before → now) and
+  has a small "Reject…" link to a danger dialog with an "I understand" box (also
+  checked by the procedure). `records::reject` (admin only) deletes a `new`
+  payment, or puts back `previous` on an `edit` and marks it approved; logged as
+  `record.reject`.
 - Every write across payments, rooms, renters, stays, rent changes, adjustments,
   documents/files, and permissions writes a structured JSONB row to
   `audit_logs` in the same transaction (`features::audit::record`). Viewing
