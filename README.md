@@ -7,8 +7,8 @@ on PostgreSQL ([Neon](https://neon.tech/)), deployed on Vercel. No JavaScript or
 TypeScript in the repo: the few browser interactions are Rust runtime expressions
 that Topcoat compiles for the browser.
 
-Sign-in goes through the shared auth server (`PUBLIC_BETTER_AUTH_URL`, repo
-`my_auth`). Access:
+Sign-in is with Google, through the shared auth server (`PUBLIC_BETTER_AUTH_URL`,
+repo `my_auth`). Access:
 
 - **Admin** (auth-server role): everything, including edit, delete and approving records.
 - **Adder** (`user_permissions.role = 'adder'`): view and add rent payments; they wait for approval.

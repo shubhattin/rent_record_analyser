@@ -486,14 +486,12 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
                                     table_cell(
                                         <div class="flex flex-col">
                                             <span class="font-medium">(&name)</span>
-                                            <span class="text-xs text-muted-foreground">
-                                                if let Some(username) = &username {
+                                            if let Some(username) = &username {
+                                                <span class="text-xs text-muted-foreground">
                                                     "@"
                                                     (username)
-                                                } else {
-                                                    (t!(users_no_username))
-                                                }
-                                            </span>
+                                                </span>
+                                            }
                                         </div>
                                     )
                                     table_cell(
@@ -698,11 +696,11 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
         submit_text: &confirm_text,
         submit: attributes! {
             @click=(submit!(
-                        (open, saving, toast, refresh)
-                        set_user_access(c_id.get(), c_role.get());
-                        ok changed;
-                        failed change_failed
-                    ))
+                            (open, saving, toast, refresh)
+                            set_user_access(c_id.get(), c_role.get());
+                            ok changed;
+                            failed change_failed
+                        ))
         }
     )
 
@@ -731,11 +729,11 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
         submit_text: &confirm_text,
         submit: attributes! {
             @click=(submit!(
-                        (w_open, w_saving, toast, refresh)
-                        set_user_withhold(w_id.get(), w_allow.get());
-                        ok withhold_changed;
-                        failed withhold_failed
-                    ))
+                            (w_open, w_saving, toast, refresh)
+                            set_user_withhold(w_id.get(), w_allow.get());
+                            ok withhold_changed;
+                            failed withhold_failed
+                        ))
         }
     )
 
@@ -755,11 +753,11 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
         submit_text: &remove_text,
         submit: attributes! {
             @click=(submit!(
-                        (r_open, removing, toast, refresh)
-                        remove_user_access(r_id.get());
-                        ok removed;
-                        failed remove_failed
-                    ))
+                            (r_open, removing, toast, refresh)
+                            remove_user_access(r_id.get());
+                            ok removed;
+                            failed remove_failed
+                        ))
         }
     )
 
@@ -833,12 +831,12 @@ pub async fn users_panel(cx: &Cx, toast: Signal<Toast>) -> Result<impl View> {
         submit_text: &add_text,
         submit: attributes! {
             @click=(submit!(
-                        (pick_open, adding, toast, refresh)
-                        add_user_access(pick.get().id, pick_role.get());
-                        ok added;
-                        failed add_failed;
-                        then { add_open.set(false); }
-                    ))
+                            (pick_open, adding, toast, refresh)
+                            add_user_access(pick.get().id, pick_role.get());
+                            ok added;
+                            failed add_failed;
+                            then { add_open.set(false); }
+                        ))
         },
         <div class="flex flex-col gap-2">
             <p class="text-sm font-medium">(t!(header_access))</p>

@@ -9,11 +9,12 @@
 //!   or a `user_permissions` row (`adder` / `viewer`). Everyone else has no access.
 //! - [`require_access`] / [`require_adder`] / [`require_withholder`] / [`require_admin`]: guards
 //!   for every shard, procedure and form route.
-//! - `POST /api/auth/sign-in` / `POST /api/auth/sign-out`: form posts relayed to the auth server;
-//!   its `Set-Cookie` headers are passed back to the browser. Errors come back as
-//!   `/login?error=<code>`.
-//! - `GET /api/auth/google`: hands off to the auth server's Google sign-in flow, which
-//!   returns to `/`.
+//! - `GET /api/auth/google`: hands off to the auth server's Google sign-in flow (the only way to
+//!   sign in), which returns to `/`, or to `/login?error=<code>`.
+//! - `POST /api/auth/sign-out`: form post relayed to the auth server; its `Set-Cookie` headers
+//!   are passed back to the browser.
+//! - [`rename`] / [`sync_google`]: the user's own name and photo, changed on the auth server.
+//!   [`account_page_url`] is their account page there.
 
 use std::collections::HashMap;
 
@@ -24,11 +25,10 @@ use serde_json::json;
 use topcoat::{
   Result,
   context::{Cx, context, memoize},
-  cookie::{Cookies, SameSite, cookie_store, cookies, time::Duration},
   router::{
-    content::Form,
     error::{SeeOther, forbidden, internal_server_error, see_other, unauthorized},
-    request::headers,
+    query_params,
+    request::{headers, original_uri},
     response::response_headers,
     route,
   },
@@ -55,6 +55,19 @@ pub struct User {
   pub role: String,
   #[serde(default)]
   pub banned: Option<bool>,
+  /// Photo URL (usually copied from Google).
+  #[serde(default)]
+  pub image: Option<String>,
+}
+
+impl User {
+  /// The photo to show: only `https` URLs (plain `http` in local development).
+  pub fn photo(&self) -> Option<&str> {
+    self
+      .image
+      .as_deref()
+      .filter(|url| url.starts_with("https://") || url.starts_with("http://localhost"))
+  }
 }
 
 pub fn is_admin(user: &User) -> bool {
@@ -270,74 +283,27 @@ pub fn public_origin(cx: &Cx) -> String {
   format!("{proto}://{host}")
 }
 
-/// `/login?error=<code>`: the sign-in screen shows the code as a message.
-pub(crate) fn error_redirect(code: &str) -> SeeOther {
-  see_other(format!("/login?{}", query(&[("error", code)])))
-}
-
 /// `a=1&b=2`, percent-encoded.
 fn query(pairs: &[(&str, &str)]) -> String {
   let url = reqwest::Url::parse_with_params("http://localhost", pairs).expect("valid url");
   url.query().unwrap_or_default().to_owned()
 }
 
-/// The `?error=` codes with their own Hindi message; English shows every code
-/// as text (`invalid_credentials` → "invalid credentials").
-fn error_kind(code: &str) -> &'static str {
-  match code {
-    "too_many_attempts" => "too_many_attempts",
-    "auth_unavailable" => "auth_unavailable",
-    "email_not_verified" => "email_not_verified",
-    "invalid_credentials"
-    | "invalid_email_or_password"
-    | "invalid_username_or_password"
-    | "invalid_password"
-    | "invalid_email"
-    | "invalid_username"
-    | "user_not_found"
-    | "credential_account_not_found" => "invalid_credentials",
-    _ => "other",
-  }
-}
-
-/// The message for an `?error=` code in the request's language. In English it
-/// is the code as lower-case words (`INVALID_USERNAME_OR_PASSWORD` → "invalid
-/// username or password"); the screen capitalizes the first letter.
+/// The message for an `?error=` code (from the auth server's Google sign-in) in the
+/// request's language.
 pub fn error_message(cx: &Cx, code: &str) -> String {
   let code = code.to_lowercase();
-  let text = code.replace('_', " ");
-  t!(auth_error, kind: error_kind(&code), text)
+  let kind = match code.as_str() {
+    "access_denied" => "access_denied",
+    _ => "other",
+  };
+  t!(auth_error, kind, text: code.replace('_', " "))
     .resolve(cx)
     .into_owned()
 }
 
 // ---------------------------------------------------------------------------
-// Identifier prefill after a failed password sign-in
-// ---------------------------------------------------------------------------
-
-const IDENTIFIER_COOKIE: &str = "sign_in_email";
-
-#[derive(Serialize, Deserialize)]
-struct IdentifierPrefill(String);
-
-fn prefill_jar(cx: &Cx) -> impl Cookies + '_ {
-  cookies(cx)
-    .default_path("/")
-    .default_http_only(true)
-    .default_same_site(SameSite::Lax)
-    .default_max_age(Duration::minutes(5))
-}
-
-/// The email/username typed into the last failed sign-in, to refill the form.
-pub fn email_prefill(cx: &Cx) -> String {
-  match cookie_store::<IdentifierPrefill, _>(prefill_jar(cx), IDENTIFIER_COOKIE).parse() {
-    Ok(Some(store)) => store.read().0.clone(),
-    _ => String::new(),
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Form routes (relayed to the auth server)
+// Sign-in and sign-out (auth server)
 // ---------------------------------------------------------------------------
 
 /// Pass the auth server's `Set-Cookie` headers on to the browser.
@@ -348,72 +314,6 @@ fn relay_set_cookies(cx: &Cx, response: &reqwest::Response) {
       out.append(SET_COOKIE, value);
     }
   }
-}
-
-#[derive(Deserialize)]
-struct AuthError {
-  code: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SignInForm {
-  /// Email address or username.
-  email: String,
-  password: String,
-}
-
-/// `POST /api/auth/sign-in` (form: `email` (email or username), `password`).
-#[route(POST "/api/auth/sign-in")]
-pub async fn sign_in(cx: &Cx, Form(form): Form<SignInForm>) -> Result<SeeOther> {
-  let identifier = form.email.trim();
-  // Passwords pasted from a chat often carry a trailing space or newline.
-  let password = form.password.trim();
-  let (path, body) = if identifier.contains('@') {
-    (
-      "/api/auth/sign-in/email",
-      json!({ "email": identifier, "password": password }),
-    )
-  } else {
-    (
-      "/api/auth/sign-in/username",
-      json!({ "username": identifier, "password": password }),
-    )
-  };
-  let result = state(cx)
-    .http
-    .post(auth_url(cx, path))
-    .header(ORIGIN, public_origin(cx))
-    .json(&body)
-    .send()
-    .await;
-
-  let prefill = cookie_store::<IdentifierPrefill, _>(prefill_jar(cx), IDENTIFIER_COOKIE);
-  let code = match result {
-    Ok(response) if response.status().is_success() => {
-      relay_set_cookies(cx, &response);
-      prefill.remove();
-      return Ok(see_other("/"));
-    }
-    // The auth server allows a few sign-in attempts per 10 s; its 429 has no `code`.
-    Ok(response) if response.status() == http::StatusCode::TOO_MANY_REQUESTS => {
-      "too_many_attempts".to_owned()
-    }
-    Ok(response) => response
-      .json::<AuthError>()
-      .await
-      .ok()
-      .and_then(|e| e.code)
-      .unwrap_or_else(|| "invalid_credentials".to_owned()),
-    Err(e) => {
-      eprintln!("auth server sign-in failed: {e}");
-      "auth_unavailable".to_owned()
-    }
-  };
-  let typed: String = identifier.chars().take(320).collect();
-  if let Err(e) = prefill.set(IdentifierPrefill(typed)).commit() {
-    eprintln!("could not store sign-in identifier: {e}");
-  }
-  Ok(error_redirect(&code))
 }
 
 /// `POST /api/auth/sign-out`: end the session on the auth server and go to the sign-in page.
@@ -434,21 +334,144 @@ pub async fn sign_out(cx: &Cx) -> Result<SeeOther> {
   Ok(see_other("/login"))
 }
 
-/// Start `provider` sign-in on the auth server; it returns to `/` (on failure to
-/// `/login?error=<code>`).
-fn social_sign_in(cx: &Cx, provider: &str) -> SeeOther {
-  let origin = public_origin(cx);
-  let query = query(&[
-    ("callbackURL", &format!("{origin}/")),
-    ("errorCallbackURL", &format!("{origin}/login")),
-  ]);
-  see_other(auth_url(cx, &format!("/api/social/{provider}?{query}")))
+#[query_params]
+pub struct GoogleQuery {
+  /// `1`: ask for Google's consent again, so the auth server can read the
+  /// user's Google profile ([`SyncError::SignInAgain`]).
+  consent: Option<String>,
 }
 
-/// `GET /api/auth/google`: Google sign-in via the auth server.
+/// `GET /api/auth/google`: Google sign-in on the auth server; it returns to `/` (on
+/// failure to `/login?error=<code>`).
 #[route(GET "/api/auth/google")]
 pub async fn google(cx: &Cx) -> Result<SeeOther> {
-  Ok(social_sign_in(cx, "google"))
+  let origin = public_origin(cx);
+  let (home, login) = (format!("{origin}/"), format!("{origin}/login"));
+  let mut pairs = vec![
+    ("callbackURL", home.as_str()),
+    ("errorCallbackURL", login.as_str()),
+  ];
+  if let Ok(q) = query_params::<GoogleQuery>(cx)
+    && q.consent.as_deref() == Some("1")
+  {
+    pairs.push(("consent", "1"));
+  }
+  let query = query(&pairs);
+  Ok(see_other(auth_url(
+    cx,
+    &format!("/api/social/google?{query}"),
+  )))
+}
+
+// ---------------------------------------------------------------------------
+// The user's own profile (auth server)
+// ---------------------------------------------------------------------------
+
+/// The auth server's limit, in UTF-16 units.
+pub const NAME_MAX: usize = 100;
+
+/// The user's account page on the auth server, with a link back to this page.
+pub fn account_page_url(cx: &Cx) -> String {
+  let uri = original_uri(cx);
+  let path = uri.path_and_query().map_or("/", |p| p.as_str());
+  let back = format!("{}{path}", public_origin(cx));
+  auth_url(cx, &format!("/?{}", query(&[("returnTo", &back)])))
+}
+
+/// Trimmed, or why the auth server would refuse it.
+fn clean_name(raw: &str) -> std::result::Result<&str, Msg> {
+  let name = raw.trim();
+  if name.is_empty() {
+    return Err(msg!(account_err_name_empty));
+  }
+  if name.encode_utf16().count() > NAME_MAX {
+    return Err(msg!(account_err_name_long, max: NAME_MAX.to_string()));
+  }
+  Ok(name)
+}
+
+/// Change the signed-in user's name on the auth server.
+///
+/// The session cookie caches the name, so the response's cookies are passed on.
+pub async fn rename(cx: &Cx, name: &str) -> std::result::Result<Msg, Msg> {
+  let name = clean_name(name)?;
+  let Some(cookie) = request_cookie(cx) else {
+    return Err(msg!(auth_err_signed_out));
+  };
+  let response = state(cx)
+    .http
+    .post(auth_url(cx, "/api/auth/update-user"))
+    .header(ORIGIN, public_origin(cx))
+    .header(COOKIE, cookie)
+    .json(&json!({ "name": name }))
+    .send()
+    .await
+    .and_then(|r| r.error_for_status())
+    .map_err(|e| {
+      eprintln!("renaming the user failed: {e}");
+      if e.status() == Some(http::StatusCode::UNAUTHORIZED) {
+        msg!(auth_err_signed_out)
+      } else {
+        msg!(auth_err_unreachable)
+      }
+    })?;
+  relay_set_cookies(cx, &response);
+  Ok(msg!(account_name_saved))
+}
+
+/// Why [`sync_google`] failed.
+pub enum SyncError {
+  /// Google's permission has run out: sign in again with `consent=1`.
+  SignInAgain,
+  Other(Msg),
+}
+
+#[derive(Deserialize)]
+struct AuthError {
+  code: Option<String>,
+}
+
+/// Copy the signed-in user's `name` or `image` from their Google account.
+pub async fn sync_google(cx: &Cx, field: &str) -> std::result::Result<Msg, SyncError> {
+  let field = match field {
+    "image" => "image",
+    _ => "name",
+  };
+  let Some(cookie) = request_cookie(cx) else {
+    return Err(SyncError::Other(msg!(auth_err_signed_out)));
+  };
+  let response = state(cx)
+    .http
+    .post(auth_url(cx, "/api/account/sync-profile"))
+    .header(COOKIE, cookie)
+    .json(&json!({ "provider": "google", "fields": [field] }))
+    .send()
+    .await
+    .map_err(|e| {
+      eprintln!("profile sync failed: {e}");
+      SyncError::Other(msg!(auth_err_unreachable))
+    })?;
+  if response.status().is_success() {
+    relay_set_cookies(cx, &response);
+    return Ok(msg!(account_synced, field));
+  }
+  let status = response.status();
+  let code = response
+    .json::<AuthError>()
+    .await
+    .ok()
+    .and_then(|e| e.code)
+    .unwrap_or_default();
+  Err(match code.as_str() {
+    "REAUTH_REQUIRED" => SyncError::SignInAgain,
+    "NOT_CONNECTED" => SyncError::Other(msg!(account_err_not_connected)),
+    "FIELD_UNAVAILABLE" => SyncError::Other(msg!(account_err_no_field, field)),
+    _ if status == http::StatusCode::UNAUTHORIZED => SyncError::Other(msg!(auth_err_signed_out)),
+    _ => {
+      eprintln!("profile sync failed: {status} {code}");
+      SyncError::Other(msg!(auth_err_unreachable))
+    }
+  })
 }
 
 // ---------------------------------------------------------------------------
@@ -604,25 +627,27 @@ mod tests {
   fn error_codes_read_as_text() {
     use crate::features::lang::{Lang, plain, test_cx};
     let cx = &test_cx(Lang::En);
-    assert_eq!(
-      plain(error_message(cx, "invalid_credentials")),
-      "invalid credentials"
-    );
-    assert_eq!(
-      plain(error_message(cx, "INVALID_USERNAME_OR_PASSWORD")),
-      "invalid username or password"
-    );
-    assert!(error_message(cx, "too_many_attempts").contains("Wait 10 seconds"));
+    assert!(plain(error_message(cx, "access_denied")).contains("cancelled"));
+    assert!(plain(error_message(cx, "STATE_MISMATCH")).contains("state mismatch"));
     let hi = &test_cx(Lang::Hi);
-    assert!(!plain(error_message(hi, "invalid_credentials")).contains("invalid"));
+    assert!(!plain(error_message(hi, "access_denied")).contains("denied"));
+  }
+
+  #[test]
+  fn names_are_trimmed_and_limited() {
+    assert_eq!(clean_name("  Asha \n").ok(), Some("Asha"));
+    assert!(clean_name("   ").is_err());
+    assert!(clean_name(&"अ".repeat(NAME_MAX)).is_ok());
+    assert!(clean_name(&"a".repeat(NAME_MAX + 1)).is_err());
   }
 
   #[test]
   fn session_user_parses() {
-    let raw = r#"{"session":{},"user":{"id":"u1","name":"A","email":"a@b.c","emailVerified":true,"role":"admin","banned":false,"image":null}}"#;
+    let raw = r#"{"session":{},"user":{"id":"u1","name":"A","email":"a@b.c","emailVerified":true,"role":"admin","banned":false,"image":"javascript:x"}}"#;
     let SessionPayload { user } = serde_json::from_str(raw).unwrap();
     assert!(is_admin(&user));
     assert!(user.email_verified);
+    assert!(user.photo().is_none());
     let none: Option<SessionPayload> = serde_json::from_str("null").unwrap();
     assert!(none.is_none());
   }

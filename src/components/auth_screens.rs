@@ -1,22 +1,18 @@
 //! Sign-in and "no access" screens (`/login`).
 //!
 //! Plain HTML against the shared auth server: the Google button links to
-//! `/api/auth/google`, and the email-or-username / password form posts to
-//! `/api/auth/sign-in`. Errors come back as `/login?error=<code>`.
+//! `/api/auth/google`. Errors come back as `/login?error=<code>`.
 
 use topcoat::{
   Result,
   context::Cx,
   icon::{icon, iconify::iconify_icon},
   router::href,
-  runtime::{Event, signal},
   view::{Child, View, attributes, component, view},
 };
 
 use super::app_header::{lang_menu, theme_menu};
 use super::button::{ButtonSize, ButtonVariant, button, button_variants};
-use super::input::input;
-use super::label::label;
 use crate::features::auth::User;
 use crate::t;
 
@@ -97,11 +93,9 @@ pub async fn auth_shell(cx: &Cx, #[default] child: Child<'_>) -> Result<impl Vie
 })
 }
 
-/// Google button plus the email-or-username/password form.
+/// The Google button, the only way to sign in.
 #[component]
-pub async fn sign_in_card(cx: &Cx, error: Option<&str>, email: &str) -> Result<impl View> {
-  let pending = signal(cx, || false);
-
+pub async fn sign_in_card(cx: &Cx, error: Option<&str>) -> Result<impl View> {
   Ok(view! {
     <div class="flex flex-col gap-6">
         <div class="flex flex-col items-center gap-3">
@@ -112,87 +106,24 @@ pub async fn sign_in_card(cx: &Cx, error: Option<&str>, email: &str) -> Result<i
             href=(href!(crate::features::auth::google))
             class=(topcoat::view::class!(
                 button_variants(ButtonVariant::Outline, ButtonSize::Md),
-                "h-10 w-full gap-2 bg-card shadow-xs",
+                "h-11 w-full gap-2 bg-card shadow-xs",
             ))
         >
             google_icon()
             (t!(auth_google))
         </a>
-        <div class="flex items-center gap-3 text-xs text-muted-foreground uppercase">
-            <span class="h-px flex-1 bg-border"></span>
-            (t!(auth_or))
-            <span class="h-px flex-1 bg-border"></span>
-        </div>
-        <form
-            method="post"
-            action=(href!(crate::features::auth::sign_in))
-            class="flex flex-col gap-4"
-            @submit=$(|_e: Event| pending.set(true))
-        >
-            <div class="flex flex-col gap-2">
-                label(attrs: attributes! { for="email" }, (t!(auth_identifier)))
-                input(
-                    attrs: attributes! {
-                        id="email"
-                        name="email"
-                        type="text"
-                        class="h-10"
-                        placeholder="you@example.com"
-                        autocomplete="username"
-                        autocapitalize="none"
-                        spellcheck="false"
-                        required=""
-                        value=(email)
-                    }
+        if let Some(error) = error {
+            <p
+                class="flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+                role="alert"
+            >
+                icon(
+                    data: iconify_icon!("lucide:circle-alert"),
+                    attrs: attributes! { class="size-4 shrink-0" }
                 )
-            </div>
-            <div class="flex flex-col gap-2">
-                label(attrs: attributes! { for="password" }, (t!(auth_password)))
-                input(
-                    attrs: attributes! {
-                        id="password"
-                        name="password"
-                        type="password"
-                        class="h-10"
-                        autocomplete="current-password"
-                        required=""
-                    }
-                )
-            </div>
-            if let Some(error) = error {
-                <p
-                    class="flex items-center gap-2 rounded-lg border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive first-letter:uppercase"
-                    role="alert"
-                >
-                    icon(
-                        data: iconify_icon!("lucide:circle-alert"),
-                        attrs: attributes! { class="size-4 shrink-0" }
-                    )
-                    <span class="first-letter:uppercase">(error)</span>
-                </p>
-            }
-            button(
-                attrs: attributes! {
-                    type="submit"
-                    class="h-10 w-full"
-                    :disabled=$(pending.get())
-                },
-                <span class="contents" :hidden=$(!pending.get())>
-                    icon(
-                        data: iconify_icon!("lucide:loader-circle"),
-                        attrs: attributes! { class="size-4 animate-spin" }
-                    )
-                    (t!(auth_signing_in))
-                </span>
-                <span class="contents" :hidden=$(pending.get())>
-                    (t!(auth_sign_in))
-                    icon(
-                        data: iconify_icon!("lucide:arrow-right"),
-                        attrs: attributes! { class="size-4" }
-                    )
-                </span>
-            )
-        </form>
+                <span>(error)</span>
+            </p>
+        }
     </div>
 })
 }

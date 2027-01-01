@@ -9,11 +9,11 @@ use topcoat::{
 };
 
 use crate::components::auth_screens::{auth_shell, no_access, sign_in_card};
-use crate::features::auth::{Gate, email_prefill, error_message, gate};
+use crate::features::auth::{Gate, error_message, gate};
 
 #[query_params]
 pub struct LoginQuery {
-  /// Sign-in error code from `/api/auth/*` redirects.
+  /// Error code of a failed Google sign-in.
   error: Option<String>,
 }
 
@@ -27,7 +27,6 @@ pub async fn login(cx: &Cx) -> Result<impl View> {
     Ok(q) => q.error.as_deref().map(|code| error_message(cx, code)),
     Err(_) => None,
   };
-  let email = email_prefill(cx);
 
   Ok(view! {
     auth_shell(
@@ -36,7 +35,7 @@ pub async fn login(cx: &Cx) -> Result<impl View> {
                 no_access(user: user)
             }
             _ => {
-                sign_in_card(error: error.as_deref(), email: &email)
+                sign_in_card(error: error.as_deref())
             }
         }
     )
