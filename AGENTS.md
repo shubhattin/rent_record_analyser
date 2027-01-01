@@ -40,7 +40,7 @@ sibling project `links_tool` uses the same stack and layout.
 - `src/entities/`: SeaORM models. `src/utils/`: env config, DB pool and
   query helpers (`db`: `by_id`, `db_error`, `now`), R2 storage (`storage`).
 - `src/components/`: Topcoat UI components (`topcoat ui add`, tracked in
-  `components.toml`) plus app ones (`app_header`, `auth_screens`, `charts`,
+  `components.toml`) plus app ones (`app_header`, `account_menu`, `auth_screens`, `charts`,
   `toast`, `empty`, `form_dialog`, `segments`).
 
 ## Access
@@ -259,12 +259,20 @@ us (here and in tsc-links):
 
 - The session cookie is on the parent domain (`.shubhattin.in`), so the app
   must be served from a subdomain of it (localhost in dev).
-- `/api/auth/sign-in` / `/api/auth/sign-out` are form posts relayed to the
-  auth server (with this app's `Origin`); its `Set-Cookie` headers are passed
-  back. Errors go to `/login?error=<code>`. `/api/auth/google` starts Google
-  sign-in on the auth server and returns to `/`.
-- Cookies can only be set before the response streams; only form routes set
-  them.
+- Google is the only way to sign in (no passwords). `/api/auth/google` starts it
+  on the auth server and returns to `/`, or to `/login?error=<code>`.
+  `/api/auth/sign-out` is a form post relayed to the auth server (with this
+  app's `Origin`); its `Set-Cookie` headers are passed back.
+- A user's `username` is an optional leftover: show it only when there is one.
+- The account popover (`components/account_menu.rs`) changes the user's own name
+  and copies their name or photo from Google, through procedures that call the
+  auth server (`auth::rename`, `auth::sync_google`) with the user's cookie. They
+  must pass its `Set-Cookie` headers on, since the session cookie caches the name
+  and photo. Afterwards the page reruns. When Google's permission has run out
+  (`SyncError::SignInAgain`), the popover links to `/api/auth/google?consent=1`.
+  "Account settings" opens the auth server's account page with a link back.
+- Cookies can only be set before the response streams: in form routes and
+  procedures, not in pages or shards.
 - Display names for "Added by" come from the auth server's
   `/api/users/names` (cookie forwarded).
 

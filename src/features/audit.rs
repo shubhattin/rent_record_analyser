@@ -178,6 +178,7 @@ mod tests {
           email_verified: true,
           role: String::new(),
           banned: None,
+          image: None,
         },
         access,
         can_withhold: false,

@@ -16,6 +16,7 @@ pub mod table;
 pub mod tabs;
 
 // App-specific components (not from the Topcoat UI registry).
+pub mod account_menu;
 pub mod app_header;
 pub mod auth_screens;
 pub mod charts;

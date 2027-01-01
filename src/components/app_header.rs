@@ -1,7 +1,7 @@
 //! Sticky top bar: brand, Ledger / Rooms links, language and theme menus, account
-//! popover (admins also get "Manage users" and "Audit logs").
+//! popover ([`account_menu`]).
 //!
-//! Theme changes and sign-out are plain form POSTs (no client code). The language
+//! Theme changes are plain form POSTs (no client code). The language
 //! menu switches in place: see [`lang_menu`].
 
 use topcoat::{
@@ -13,13 +13,11 @@ use topcoat::{
   view::{View, attributes, component, element_id, view},
 };
 
+use super::account_menu::account_menu;
 use super::auth_screens::brand_mark;
-use super::badge::{BadgeVariant, badge};
-use super::button::{ButtonSize, ButtonVariant, button, button_variants};
+use super::button::{ButtonSize, ButtonVariant, button_variants};
 use super::dropdown_menu::{dropdown_menu, dropdown_menu_content, dropdown_menu_trigger};
 use super::floating::FloatingAlign;
-use super::popover::{popover, popover_content, popover_trigger};
-use super::separator::separator;
 use crate::features::auth::Viewer;
 use crate::features::lang::{Lang, lang};
 use crate::features::theme::{Theme, theme};
@@ -216,7 +214,6 @@ pub async fn app_header(
   #[default]
   wide: bool,
 ) -> Result<impl View> {
-  let account_menu = element_id(cx);
   let path = original_uri(cx).path().to_owned();
   // Narrow phones: less padding below 380px, icons only below 360px, so the
   // language and theme buttons still fit.
@@ -229,8 +226,6 @@ pub async fn app_header(
   };
   let ledger_class = nav_link("/");
   let rooms_class = nav_link("/rooms");
-  let user = &viewer.user;
-  let initials = initials(&user.name);
 
   Ok(view! {
     <header
@@ -287,96 +282,7 @@ pub async fn app_header(
                 </a>
                 lang_menu()
                 theme_menu()
-                popover(
-                    popover_trigger(
-                        target: &account_menu,
-                        attrs: attributes! {
-                            aria-label=(t!(header_account))
-                            class="ml-1 inline-flex size-9 cursor-pointer items-center justify-center rounded-full bg-secondary text-xs font-semibold text-secondary-foreground ring-offset-background transition-shadow outline-none hover:ring-2 hover:ring-ring/30 focus-visible:ring-[3px] focus-visible:ring-ring/50"
-                        },
-                        (&initials)
-                    )
-                    popover_content(
-                        id: &account_menu,
-                        align: FloatingAlign::End,
-                        attrs: attributes! { class="w-72 p-0" },
-                        <div class="flex flex-col">
-                            <div class="flex items-center gap-3 p-4">
-                                <span
-                                    class="brand-gradient inline-flex size-10 shrink-0 items-center justify-center rounded-full text-sm font-semibold text-primary-foreground"
-                                >
-                                    (&initials)
-                                </span>
-                                <div class="flex min-w-0 flex-col gap-0.5">
-                                    <p class="truncate leading-tight font-medium">
-                                        (&user.name)
-                                    </p>
-                                    <p class="truncate text-xs text-muted-foreground">
-                                        (&user.email)
-                                    </p>
-                                </div>
-                            </div>
-                            separator()
-                            <div
-                                class="flex items-center justify-between px-4 py-3 text-sm"
-                            >
-                                <span class="text-muted-foreground">
-                                    (t!(header_access))
-                                </span>
-                                badge(
-                                    variant: BadgeVariant::Secondary,
-                                    (viewer.access.label())
-                                )
-                            </div>
-                            separator()
-                            if viewer.access.is_admin() {
-                                <div class="flex flex-col gap-0.5 p-2 pb-0">
-                                    <a
-                                        href="/users"
-                                        class=(topcoat::view::class!(
-                                            button_variants(ButtonVariant::Ghost, ButtonSize::Md),
-                                            "w-full justify-start gap-2",
-                                        ))
-                                    >
-                                        icon(
-                                            data: iconify_icon!("lucide:users"),
-                                            attrs: attributes! { class="size-4" }
-                                        )
-                                        (t!(header_manage_users))
-                                    </a>
-                                    <a
-                                        href="/audit"
-                                        class=(topcoat::view::class!(
-                                            button_variants(ButtonVariant::Ghost, ButtonSize::Md),
-                                            "w-full justify-start gap-2",
-                                        ))
-                                    >
-                                        icon(
-                                            data: iconify_icon!("lucide:scroll-text"),
-                                            attrs: attributes! { class="size-4" }
-                                        )
-                                        (t!(header_audit_logs))
-                                    </a>
-                                </div>
-                            }
-                            <form
-                                method="post"
-                                action=(href!(crate::features::auth::sign_out))
-                                class="p-2"
-                            >
-                                button(
-                                    variant: ButtonVariant::Ghost,
-                                    attrs: attributes! { type="submit" class="w-full justify-start gap-2" },
-                                    icon(
-                                        data: iconify_icon!("lucide:log-out"),
-                                        attrs: attributes! { class="size-4" }
-                                    )
-                                    (t!(header_sign_out))
-                                )
-                            </form>
-                        </div>
-                    )
-                )
+                account_menu(viewer: viewer)
             </nav>
         </div>
     </header>
